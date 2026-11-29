@@ -706,8 +706,14 @@ fingerprint, then every recorded node against the committed
 `session_error` log event, the sim pauses behind a full-screen message, and no
 tool or task works. There is no default pack. Error codes: `bad_session_config`,
 `pack_unavailable`, `pack_mismatch`, `hash_mismatch`, `tools_version_unsupported`,
-`map_mismatch`, `map_not_loaded`, `road_graph_missing`. `content.map.apply('synth-town-01')`
-stages the map's scene config (reload). Sessions start at the map's start node.
+`map_mismatch`, `map_not_loaded`, `map_start_offset`, `road_graph_missing`.
+`content.map.apply('synth-town-01')` stages the map's scene config (reload).
+Sessions start at the map's start node. `map_start_offset` means the sim resumed a
+previous drive mid-route instead of starting at the map's start node; the saved
+progress is reset when it is reported, so reloading and loading the session again
+fixes it. A session that loads a map also resets that saved progress and stops
+saving it for the rest of the page, so a study drive never leaves a resume point
+for the next one.
 
 **Tools.** `content.tools.list(format)` returns the 12 definitions —
 `'openai'` (OpenAI-compatible `tools`, e.g. GPT-oss), `'gemini'` (function
@@ -898,7 +904,7 @@ Every field addressable via `get`/`set`, with its class. **S** = static (needs
 | Path | Type | Class | Values / range |
 | --- | --- | --- | --- |
 | `scene.seed` | string | **S** | any seed string; change reloads |
-| `scene.startNode` | integer | **S** | ≥ 0 |
+| `scene.startNode` | integer | **S** | ≥ 0. Without it the sim resumes where the last drive on the same seed/scene/topography stopped (saved per map in localStorage). |
 | `scene.sceneName` | enum | **S** | `Hills`, `Planet` |
 | `scene.topography` | enum | **S** | `straight`, `casual`, `easy`, `normal`, `hard` |
 | `scene.season` | enum | **S+D** | `spring`, `summer`, `fall`, `winter` (Hills). The palette/skin. |

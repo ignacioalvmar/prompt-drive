@@ -827,6 +827,17 @@ function commitStagedField(path, value) {
     } catch (_e) { return false; }
   }
 
+  // The engine's real start node is its per-map saved progress
+  // (`<seed>_<sceneName>_<topography>_node`, SceneConfig.loadProgress), which it
+  // rewrites on every node change and resumes from on the next load. The legacy
+  // `start-node` key (still written below) feeds a variable nothing reads, so
+  // write the progress key for the map this config will load.
+  if (path === 'scene.startNode') {
+    try {
+      localStorage.setItem(progressNodeKey(), String(Math.max(0, value | 0)));
+    } catch (_e) { return false; }
+  }
+
   const key = STAGE_STORAGE[path];
   if (!key) return false; // e.g. scene.dayNightCycle has no persistent store
   try {
@@ -835,6 +846,23 @@ function commitStagedField(path, value) {
     if (extra) for (const k in extra) localStorage.setItem(k, JSON.stringify(extra[k]));
   } catch (_e) { return false; }
   return true;
+}
+
+// SceneConfig.getConfigKey() + "_node" for the scene the next load will use:
+// staged values first, then what is stored, then the engine defaults.
+function progressNodeKey() {
+  const pick = (path, storageKey, dflt) => {
+    if (_pending[path] != null) return String(_pending[path]);
+    try {
+      const raw = localStorage.getItem(storageKey);
+      if (raw != null && raw !== '') return raw;
+    } catch (_e) {}
+    return dflt;
+  };
+  const seed = pick('scene.seed', 'seed', '');
+  const sceneName = pick('scene.sceneName', 'config-scene-name', 'Hills');
+  const topography = pick('scene.topography', 'config-scene-topography', 'normal');
+  return seed + '_' + sceneName + '_' + topography + '_node';
 }
 
 function applyStatic(opts) {

@@ -136,11 +136,20 @@ export class ContentService {
           return this._fail('road_graph_missing', `Road graph for ${entry.map_id} ${entry.map_version} not found`);
         }
         const live = await this._waitForMap(entry);
+        if (!live.ok && live.code === 'map_start_offset') {
+          // Clear the saved progress so the next load starts at node 0.
+          this._resetDriveProgress();
+          return this._fail('map_start_offset', live.message + '. Saved progress was reset: reload the page and load the session again.', live.detail);
+        }
         if (!live.ok) return this._fail(live.code === 'map_pending' || live.code === 'map_not_loaded' ? 'map_not_loaded' : 'map_mismatch', live.message, live.detail);
         this.road.seed(graph);
         const again = checkLiveMap(entry, this.h, this.road);
         if (!again.ok) return this._fail('map_mismatch', again.message, again.detail);
         this.mapEntry = entry;
+        // A study drive must not leave a resume point behind: the engine saves
+        // its node on every change and the next load on this map would start
+        // there (see map_start_offset). Reset it and stop saving for this page.
+        this._resetDriveProgress();
       }
       // 5. Build the resolver index once.
       this.pack = pack;
@@ -252,6 +261,14 @@ export class ContentService {
       }
     }
     return out;
+  }
+
+  /** SceneConfig.revertProgress(): saved node/progress -> 0, no more saves this page. */
+  _resetDriveProgress() {
+    try {
+      const sc = this.h && this.h.sceneConfig;
+      if (sc && typeof sc.revertProgress === 'function') sc.revertProgress();
+    } catch (_e) {}
   }
 
   async _waitForMap(entry) {

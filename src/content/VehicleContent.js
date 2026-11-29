@@ -143,8 +143,16 @@ const VehicleContent = {
       if (!m) return vcErr('unknown_map', `No map ${mapId} ${mapVersion || ''} in this build`);
       const api = typeof window !== 'undefined' ? window.PromptDrive : null;
       if (!api || !api.config) return vcErr('unavailable', 'PromptDrive API not loaded');
-      const staged = api.config.set({ scene: { seed: m.scene.seed, sceneName: m.scene.sceneName, topography: m.scene.topography, startNode: m.scene.startNode } });
-      if (!staged || staged.ok === false) return staged;
+      // config.set takes flat dotted paths and answers per path.
+      const staged = api.config.set({
+        'scene.seed': m.scene.seed,
+        'scene.sceneName': m.scene.sceneName,
+        'scene.topography': m.scene.topography,
+        'scene.startNode': m.scene.startNode,
+      });
+      for (const path in staged || {}) {
+        if (staged[path] && staged[path].ok === false) return staged[path];
+      }
       return api.config.apply();
     },
   },
