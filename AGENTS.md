@@ -25,6 +25,13 @@ Edit the **source**, then rebuild:
 The built files **are committed to the repo**, so after editing source you must
 rebuild and commit the regenerated `static/js/*.js` too.
 
+**Caching (`vercel.json`).** Everything under `/static` is served
+`must-revalidate`; only upstream files whose name ends in an 8-hex content hash
+before the extension (`static/css|media/<name>.<hash>.<ext>`) are `immutable`.
+Our bundles keep fixed names (`main.ca6b3355.chunk.js` is re-patched on every
+build under the same name), so never add a per-file `immutable` rule, and give
+new unhashed assets plain names — they will be revalidated automatically.
+
 ## Dev environment
 
 - No install step for running: it's a static site. `npm run dev` serves it on
