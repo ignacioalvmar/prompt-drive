@@ -66,6 +66,20 @@ export function checkLiveMap(entry, handles, roadGraph) {
       };
     }
   }
+  // The engine resumes from its saved per-map progress (localStorage
+  // `<seed>_<scene>_<topography>_node`) and discards every node behind that
+  // start while loading, so the fingerprint nodes would never appear. Report it
+  // at once instead of waiting for geometry that cannot come.
+  let startNode = null;
+  try { startNode = h.sceneConfig.initialNode; } catch (_e) { startNode = null; }
+  if (entry.scene.startNode != null && startNode != null && Number(startNode) !== Number(entry.scene.startNode)) {
+    return {
+      ok: false,
+      code: 'map_start_offset',
+      message: `Map ${entry.map_id} ${entry.map_version} must start at node ${entry.scene.startNode}, the sim resumed a previous drive at node ${startNode}`,
+      detail: { expected: entry.scene.startNode, live: Number(startNode) },
+    };
+  }
   const pts = entry.fingerprint.points || [];
   if (!pts.length) return { ok: false, code: 'map_unpinned', message: `Map ${entry.map_id} ${entry.map_version} has no geometry fingerprint in this build` };
   const fp = roadGraph.fingerprint(pts.map((p) => p[0]));
