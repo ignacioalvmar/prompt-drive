@@ -17,6 +17,7 @@ const files = [
   'packages/world-plan/src/deco.js',
   'src/world/registry.js',
   'src/world/store.js',
+  'src/world/WorldPanel.js',
   'src/world/WorldRoads.js',
 ];
 for (const f of files) {

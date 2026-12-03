@@ -160,6 +160,12 @@ test('invalid worlds are rejected with a code and leave the stored world alone',
   const cases = [
     ['highway', 'kind_unavailable'],
     ['map', 'kind_unavailable'],
+    ['map:ingolstadt-01@2027.01', 'unknown_map'],
+    [{ kind: 'map', map: 'x@1' }, 'unknown_map'],
+    ['map:Ingolstadt', 'bad_spec'],
+    ['map:ingolstadt-01@', 'bad_spec'],
+    [{ kind: 'map', map: 5 }, 'bad_config'],
+    [{ kind: 'test', test: 'basic', map: 'x@1' }, 'bad_config'],
     ['boat', 'unknown_kind'],
     ['test:zzz', 'unknown_test'],
     ['test:', 'bad_spec'],
@@ -271,6 +277,64 @@ test('the engine lifecycle reports attach, route end once, and reset', () => {
   assert.equal(typeof WR.on('nope', () => {}), 'function');
 });
 
+test('the first unusable steer of a load is announced once', () => {
+  const { WR } = load({ search: '?world=test:basic' });
+  const seen = [];
+  WR.on('steerError', (e) => seen.push(host(e)));
+  WR._engineSteerError(41, NaN);
+  WR._engineSteerError(42, 'boom');
+  assert.deepEqual(seen, [{ world: 'test:basic', node: 42, detail: 'NaN' }]);
+  assert.equal(WR.live().steerErrors, 2);
+});
+
+test('check() validates like set() without storing', () => {
+  const page = load({ search: '?world=test:turns' });
+  const seen = [];
+  page.WR.subscribe((cfg) => seen.push(cfg));
+  const good = host(page.WR.check('test:seg:10x0,5x0.25;lanes:15x2+2'));
+  assert.deepEqual(good, {
+    ok: true,
+    value: { kind: 'test', segments: [[10, 0], [5, 0.25]], lanes: [[15, { forward: 2, backward: 2, width: null, vmax: null }]] },
+    spec: 'test:seg:10x0,5x0.25;lanes:15x2+2',
+    id: good.id,
+    suffix: '_world-' + good.id.replace(/[^A-Za-z0-9_-]/g, '-'),
+    guided: true,
+    lanes: true,
+    deco: false,
+  });
+  assert.deepEqual(host(page.WR.check('rural')), {
+    ok: true, value: { kind: 'rural' }, spec: 'rural', id: 'rural', suffix: '', guided: false, lanes: false, deco: false,
+  });
+  assert.equal(page.WR.check('test:deco').deco, true);
+  const bad = host(page.WR.check('map:ingolstadt-01@2027.01'));
+  assert.equal(bad.ok, false);
+  assert.equal(bad.code, 'unknown_map');
+  assert.match(bad.message, /ingolstadt-01@2027\.01/);
+  assert.match(bad.message, /content\.map\.apply/);
+  assert.deepEqual(host(page.WR.get()), { kind: 'test', test: 'turns' }, 'nothing stored');
+  assert.equal(seen.length, 0, 'no change event');
+  assert.equal(page.storage.getItem('pd-world-config'), JSON.stringify({ kind: 'test', test: 'turns' }));
+});
+
+test('?map= is short for ?world=map: and an unknown map is reported', () => {
+  const stored = load({ search: '?world=test:basic' });
+  const page = load({ storage: stored.storage, search: '?autostart=1&map=ingolstadt-01@2027.01' });
+  assert.equal(page.WR.active().id, 'test:basic', 'the stored world stays');
+  const e = host(page.WR.error());
+  assert.equal(e.code, 'unknown_map');
+  assert.equal(e.source, 'query');
+  assert.equal(e.spec, 'map:ingolstadt-01@2027.01');
+  assert.ok(page.warnings.some((w) => /\?map=ingolstadt-01@2027\.01 rejected/.test(w)));
+  // ?world= wins over ?map=.
+  const both = load({ storage: stored.storage, search: '?world=test:turns&map=ingolstadt-01@2027.01' });
+  assert.equal(both.WR.active().id, 'test:turns');
+  assert.equal(both.WR.error(), null);
+  assert.ok(both.warnings.some((w) => /\?map= ignored/.test(w)));
+  // A later set drops ?map= with ?world= so the reload is not overridden.
+  assert.equal(page.WR.reset().ok, true);
+  assert.equal(page.location.search, '?autostart=1');
+});
+
 test('a guided world serves its own terrain profile as a fresh copy', async () => {
   const { WR } = load({ search: '?world=test:basic' });
   assert.equal(WR.active().terrain, 'gentle');
@@ -299,6 +363,7 @@ test('list() names every kind and the built-in test tables', () => {
   assert.deepEqual(l.kinds.filter((k) => k.available).map((k) => k.kind), ['rural', 'test']);
   assert.deepEqual(l.kinds.map((k) => k.terrain), [null, 'gentle', 'gentle', 'gentle', 'gentle', 'gentle']);
   assert.deepEqual(l.terrains.map((t) => t.name), ['gentle']);
+  assert.deepEqual(l.maps, [], 'no map world ships yet');
   assert.deepEqual(l.tests.map((t) => [t.spec, t.nodes, t.lanes, t.deco]), [
     ['test:basic', 162, false, false], ['test:turns', 114, false, false], ['test:loop', 85, false, false], ['test:long', 5000, false, false],
     ['test:lanes', 276, true, false], ['test:deco', 702, true, true],

@@ -4,7 +4,7 @@ The integration API lets an external service **read** the full simulation
 configuration and **submit** two kinds of change:
 
 - **Static config** — setup baked at world/vehicle generation (seed, scene,
-  topography, vehicle type — Roadster / Truck / driverless Shuttle — initial
+  topography, world (rural road or a guided world), vehicle type — Roadster / Truck / driverless Shuttle — initial
   season / time of day / weather, lanes, antialias). Applying it reloads the
   sim so the engine regenerates the world.
 - **Dynamic config** — live changes a running sim applies without a restart
@@ -36,6 +36,8 @@ mechanism as `LaneRoads`, `DrivingMetrics`, and `InstrumentCluster`.
   - [Introspection — `schema()`, `get()`](#introspection)
   - [Dynamic config — `dynamic.*`](#dynamic-config--dynamic)
   - [Static config — `config.*`](#static-config--config)
+  - [Worlds — `world.*`](#worlds--world)
+  - [Engine health — `health()`](#engine-health--health)
   - [Telemetry — `telemetry.*`](#telemetry--telemetry)
   - [Traffic — `traffic.*`](#traffic--traffic)
   - [Steering wheel — `wheel.*`](#steering-wheel--wheel)
@@ -120,10 +122,16 @@ ready                         // Promise, resolves with the facade once handles 
 schema()                      // full config descriptor (self-documenting)
 get(path?)                    // resolved snapshot, or one value by dot-path
 
-config.set(partial)           // stage static fields
+config.set(partial)           // stage static fields (incl. world.*)
 config.pending()              // staged-but-not-applied diff
+config.clear()                // drop everything staged
 config.apply({ mode })        // 'reload' (default) | 'ahead'
 config.autostart(bool)        // bypass the "begin" splash on next load
+
+world.get()  world.list()     // active / stored / staged world; what this build can load
+world.set(spec)  world.reset()  world.apply()  world.check(spec)
+world.info()  world.position()  // active world's tables; car's route coordinate
+health()                      // engine 'loading' | 'running' | 'error' (Critical Error)
 
 dynamic.set(partial)          // apply many live fields at once
 dynamic.season(name)  dynamic.timeOfDay(t)  dynamic.weather(w)  // three independent axes
@@ -327,16 +335,123 @@ PromptDrive.config.apply({ mode: 'reload' }); // commit + reload → starts in w
 ```
 
 - `config.set(partial)` validates and stages; returns per-path
-  `{ ok, value, staged:true }`. Nothing is written or reloaded yet.
+  `{ ok, value, staged:true }`. Nothing is written or reloaded yet. A seed the
+  engine would refuse (empty, or containing `?` or whitespace) returns
+  `bad_value` with a `message` instead of loading into the engine's
+  "Bad seed" screen.
 - `config.pending()` returns the staged-but-not-applied diff.
+- `config.clear()` drops everything staged (including a staged world) →
+  `{ ok, value:{ cleared:[paths] } }`.
 - `config.apply({ mode })`:
   - `'reload'` (default) — writes staged fields to `localStorage` and reloads.
     String fields (`seed`, `sceneName`, `topography`, vehicle `type`) are written
     raw; the rest as JSON, matching exactly how the engine reads them back.
+    The engine prefers `?seed=`, `?node=` and `?topo=` over `localStorage`, so
+    when this apply commits `scene.seed`, `scene.startNode` or
+    `scene.topography`, the matching query parameter is removed from the
+    address bar first and listed in the result's `droppedQuery`.
   - `'ahead'` — for `lanes` only: stamps the new layout onto the road ahead
     (the `LaneRoads` rebuild-ahead model) without a reload. Returns
-    `world_controlled` while a guided world with a lane table runs.
+    `world_controlled` while a guided world with a lane table runs, and
+    `requires_apply` (`applyMode:'reload'`) while a world is staged.
 - `config.autostart(bool)` — see [auto-start](#auto-start-bypass-the-begin-splash).
+
+**Choosing the world.** The `world.*` keys stage which world the next load
+runs (see [Worlds](#worlds--world)). The keys given in one `config.set` call
+describe one world and are checked together, at stage time, against what this
+build can load:
+
+```js
+PromptDrive.config.set({ 'world.kind': 'test', 'world.test': 'lanes', 'scene.seed': 'demo7' });
+PromptDrive.config.apply();                       // reloads into test:lanes on seed demo7
+
+PromptDrive.config.set({ 'world.spec': 'test:seg:60x0,40x0.5,200x0' }); // whole spec, alone
+PromptDrive.config.set({ 'world.kind': 'rural' }); // back to the native road
+PromptDrive.config.set({ 'world.map': 'ingolstadt-01@2027.01' });
+// → { 'world.map': { ok:false, error:'unknown_map', message:'no map world … in this build (none ships yet) …' } }
+```
+
+`world.test` implies `world.kind: 'test'` and `world.map` implies `'map'`.
+`world.spec` describes the whole world and must come alone (`bad_config`
+otherwise). On success each given key answers `{ ok, value, staged:true,
+world:'<spec>' }`, and a new world replaces any staged before. On failure
+every given key carries the same world error code (see
+[Validation & error codes](#validation--error-codes)) and nothing is staged.
+Staged `lanes` are ignored by a world with its own lane table; staging such a
+world after them adds a `warning`, staging `lanes` after it returns
+`world_controlled`. Saved progress and `scene.startNode` are kept per world.
+
+### Worlds — `world.*`
+
+The road a load runs: the native rural generator, or a guided world that
+follows a precomputed layout (design: [`worlds-plan.md`](worlds-plan.md);
+mechanics: [Guided worlds](#guided-worlds-preview)). A world is read once per
+load, so every change applies on reload. Everything here works before the
+sim starts, except `position()`.
+
+| Call | Returns |
+| --- | --- |
+| `world.get()` | `{ active, stored, storedSpec, pending, error, live }`: the world this page runs (`id`, `kind`, `label`, `guided`, `nodes`, `terrain`, `lanes`, `deco`, …), the one stored for the next load and its spec, the one staged with `config.set` (spec or `null`), why a `?world=` / `?map=` was refused (or `null`), and the live drive state (`vehicleIndex`, `routeEndNode`, `routeEnded`, …). |
+| `world.list()` | What this build can load: `kinds` (with `available`), `tests` (built-in tables), `maps` (empty until map worlds ship), terrain and decoration profiles. |
+| `world.check(spec)` | Validates a spec string or config object without storing it → `{ ok, value, spec, id, guided, lanes, deco }` or the error `set` would return. |
+| `world.set(spec)` | Stores the world for the next load → `{ ok, value, spec, appliesOn:'reload' }`. |
+| `world.reset()` | Stores the rural road for the next load. |
+| `world.apply()` | Same as `config.apply({ mode:'reload' })`: commits anything staged and reloads. |
+| `world.info()` | `active()` plus the active tables: `segments` (steer), `laneTable`, `decoTable`, `terrainProfile`, `live`, `error`. |
+| `world.position()` | Where the car is along the road (below). `not_ready` until the car is on the road. |
+| `world.toLocal()` / `world.toWgs84()` | `no_geo`: no world in this build has a geographic reference. Map worlds bring one (worlds-plan.md WP15). |
+
+**`world.position()`** finds the nearest of the road's 1 m sub-samples around
+the car's node and refines it along the local tangent:
+
+```js
+{
+  world: 'test:basic', kind: 'test',
+  node: 57, t: 0.34, s: 57.34,  // route coordinate: s = node + t (10 m per node)
+  x, y, z, heading,             // engine frame, metres / radians
+  lateral: -1.42,               // m from the road midline, + = driver's right
+  onRoad: true,
+  routeEndNode: 162,            // last table node (null on rural)
+  onRunout: false,              // s ≥ routeEndNode: the endless straight run-out
+  edge: null, lat: null, lon: null  // map worlds only (later)
+}
+```
+
+Multi-lane roads keep left-hand traffic today, so the autopilot's usual
+`lateral` is about −1.4 m. Over a test drive `s` and `lateral` matched an
+independent projection onto the node polyline within 0.005 node and 2 cm.
+
+**Query parameters.** `?world=<spec>` and `?map=<mapId>@<version>` (short for
+`?world=map:…`) choose the world for one load and are persisted, like
+`?seed=`. A spec the build cannot load is refused, logged, reported by
+`world.get().error` and the `worldError` event, and the stored world is kept.
+
+**Panel.** The in-game settings sidebar has a **world** section: the world
+running now, a kind / test table / custom spec picker for the next load
+(kinds this build cannot load are greyed out), **Load world** and **Back to
+rural**.
+
+### Engine health — `health()`
+
+The engine reports a failed load or generation only on screen ("Critical
+Error") and stops, while the API keeps answering and the last `tick` stays
+in place. `health()` tells the caller:
+
+```js
+PromptDrive.health();
+// → { ok:true, value:{ engine:'running', attached:true, error:null, loadError:null } }
+// after a Critical Error:
+// → { ok:true, value:{ engine:'error', attached:true,
+//      error:{ title:'Critical Error', message:'Apologies - please click below …', at:13.3 } } }
+```
+
+`engine` is `'loading'` until the handles attach, `'running'` after, and
+`'error'` once the error screen shows (the `simError` event fires once).
+`loadError` keeps the first uncaught page error before the engine attached,
+for a load that died without the error screen. To recover, stage a fresh
+static config and apply it: the API still works on a failed sim, e.g.
+`config.set({ 'scene.seed': 'a1b2c3d4', 'scene.startNode': 0, 'world.kind': 'rural' })`
+then `config.apply()`.
 
 You can stage `both`-class fields via `config.set` too; on `apply({reload})`
 they are applied live before the reload so they also persist.
@@ -364,10 +479,16 @@ they are applied live before the reload so they also persist.
   weather,      // "clear" | "rain" | "snow" | "fog" (null off the Hills grid)
   agent,        // voice-agent interaction state (see feedback.*), when the feedback layer is loaded
   lane,         // { forward, backward } under the car, when multi-lane roads are active
+  road,         // { node, maxspeedKmh, edge, name, junction, lat, lon } — the road node under
+                // the car and its speed limit (km/h) when a guided world's lane table sets one,
+                // else null; edge / name / junction / lat / lon stay null until map worlds
   traffic       // { count, lead: { gap, speed, lane, id } | null } when traffic is active —
                 // the ego's lead vehicle (bumper gap in m, speed m/s), for THW/TTC measures
 }
 ```
+
+For the car's position along the road (route coordinate, lateral offset)
+use [`world.position()`](#worlds--world).
 
 **`telemetry.metrics()`** / **`telemetry.report()`** — the structured
 driving-performance report from the metrics subsystem (SDLP, lateral position,
@@ -871,6 +992,10 @@ PromptDrive.subscribe((event, payload) => { … }); // every event
 | `applied` | `{ path, value }` | API — fired for each successful dynamic change. |
 | `ended` | `{ report, downloaded }` | API — fired by `end()` when the sim is finalized. |
 | `tick` | ego `state()` | API — ~10 Hz while there is a listener (the “live feed”). |
+| `simError` | `{ title, message, at }` | API — the engine showed its "Critical Error" screen and stopped (see [`health()`](#engine-health--health)). Fired once. |
+| `worldReady` | `world.get().active` | World — the world's road is loaded and the car is on it (rural: when the engine attaches; guided: when the engine attaches to the world, again after a regeneration). |
+| `worldError` | `{ kind, code, message, … }` | World — `kind:'rejected'`: a `?world=` / `?map=` was refused at load (`code` as for `world.set`); `kind:'steer'`, `code:'bad_steer'`: the first unusable steer of this load (`world`, `node`, `detail`), the road continues straight. |
+| `worldRouteEnd` | `{ world, node, routeEndNode }` | World — the car passed the last table node; the endless run-out follows. Fired once per load. |
 | `vehicleState` | `{ changed, snapshot }` | Vehicle — fired for each `vehicle.set`. |
 | `vehicleReset` | `{ snapshot }` | Vehicle — fired by `vehicle.reset`. |
 | `vehicleBenchmark` | `{ on }` | Vehicle — benchmark mode engaged/released. |
@@ -913,7 +1038,7 @@ Every field addressable via `get`/`set`, with its class. **S** = static (needs
 
 | Path | Type | Class | Values / range |
 | --- | --- | --- | --- |
-| `scene.seed` | string | **S** | any seed string; change reloads |
+| `scene.seed` | string | **S** | any non-empty string without `?` or whitespace (the engine refuses those); change reloads |
 | `scene.startNode` | integer | **S** | ≥ 0. Without it the sim resumes where the last drive on the same seed/scene/topography stopped (saved per map in localStorage). |
 | `scene.sceneName` | enum | **S** | `Hills`. The engine's Off-world scene (`Planet`) is not offered: its assets are not shipped in `static/media/` and loading it hangs. `Planet` returns `bad_value`, and a stored `Planet` loads as `Hills`. |
 | `scene.topography` | enum | **S** | `straight`, `casual`, `easy`, `normal`, `hard` |
@@ -924,6 +1049,10 @@ Every field addressable via `get`/`set`, with its class. **S** = static (needs
 | `scene.weatherIndex` | integer | **S+D** | *Advanced.* Raw weather-list index; prefer `scene.timeOfDay` + `scene.weather`. On Hills = `timeIdx*4 + weatherIdx`. |
 | `scene.dayNightCycle` | enum | **S+D** | `0` off, `1`=180 s, `2`=480 s, `3`=900 s |
 | `scene.antialias` | boolean | **S** | renderer init flag |
+| `world.kind` | enum | **S** | `rural`, `test`, `map`; `highway`, `suburban`, `urban` answer `kind_unavailable` until they ship. See [Worlds](#worlds--world). |
+| `world.test` | string | **S** | built-in test table (`basic`, `turns`, `loop`, `long`, `lanes`, `deco`); implies `world.kind: 'test'` |
+| `world.map` | string | **S** | `<mapId>@<version>`; implies `world.kind: 'map'`. No map world ships yet: every name answers `unknown_map`. |
+| `world.spec` | string | **S** | the whole world as a spec string (`rural`, `test:<name>`, `test:seg:…[;lanes:…][;deco:…]`, `map:<mapId>@<version>`); give it alone |
 | `lanes` | object | **S+D** | `{ forward 1–5, backward 0–5, width 2.4–3.75|null }`; live ±1/direction; `world_controlled` on a guided world with a lane table |
 | `traffic` | object | **S** | `{ enabled, density 0–16, speed 2–45 m/s, oncoming, seed }`; the stopped-vehicle event is live via [`traffic.spawnStopped`](#traffic--traffic) |
 | `wheel` | object | **D** | Steering-wheel rig `{ enabled, deviceId, axes, steering, pedals, pushToTalk, bindings }` — applies live; see [`wheel.*`](#steering-wheel--wheel) |
@@ -1151,9 +1280,9 @@ Default is **off**, so the normal app still shows the splash.
 The road can follow a precomputed layout instead of the native rural generator
 (design: [`worlds-plan.md`](worlds-plan.md)). This build ships the mechanism
 and development steer tables; highway, suburban, urban and OpenStreetMap map
-worlds arrive later, and so does the `world.*` config domain on
-`PromptDrive`. Until then the facade is `window.WorldRoads`
-(`src/world/` → `static/js/world.js`).
+worlds arrive later. Agents use [`PromptDrive.world.*`](#worlds--world) and the
+`world.*` config keys; underneath, the facade is `window.WorldRoads`
+(`src/world/` → `static/js/world.js`), described here.
 
 - **Query params:** `?world=rural`, `?world=test:<name>` (`basic`, `turns`,
   `loop`, `long`, `lanes`, `deco`) or `?world=test:seg:<count>x<steer>,…`
@@ -1162,16 +1291,20 @@ worlds arrive later, and so does the `world.*` config domain on
   `;lanes:<count>x<forward>+<backward>[w<width>][v<vmax>],…` for a lane table
   (see *Lanes and speed limits*) and `;deco:<count>x<profile>,…` for a
   decoration table (see *Roadside decoration*), each at most once, in either
-  order. `&worldPose=x,z,heading` places node 0.
+  order. `&worldPose=x,z,heading` places node 0. `?world=map:<mapId>@<version>`,
+  or `?map=<mapId>@<version>` for short, names a map world; none ships yet, so
+  it answers `unknown_map` (with both `?world=` and `?map=`, `?map=` is
+  ignored).
   A valid `?world=` is persisted (`localStorage['pd-world-config']`) like
   `?seed=`; an invalid one is logged and the stored world is kept.
 - **Script:** `WorldRoads.set('test:basic')` → `{ ok, value }` or
   `{ ok:false, code, message }` (`bad_spec`, `unknown_kind`,
-  `kind_unavailable`, `unknown_test`, `bad_table`, `bad_lanes`, `bad_deco`,
-  `bad_pose`, `bad_config`), then `WorldRoads.apply()` reloads.
-  `WorldRoads.reset()` returns to rural. `set`/`reset` also drop `?world=`
-  from the address bar, so the reload is not overridden by the old URL. An
-  object works too:
+  `kind_unavailable`, `unknown_test`, `unknown_map`, `bad_table`,
+  `bad_lanes`, `bad_deco`, `bad_pose`, `bad_config`), then
+  `WorldRoads.apply()` reloads. `WorldRoads.check(spec)` validates the same
+  way without storing. `WorldRoads.reset()` returns to rural. `set`/`reset`
+  also drop `?world=` and `?map=` from the address bar, so the reload is not
+  overridden by the old URL. An object works too:
   `set({ kind: 'test', segments: [[60, 0], …], lanes: [[60, { forward: 1, backward: 1 }], …], deco: [[60, 'rural'], [100, 'urban']] })`.
 - **Read:** `active()` (the world this page runs: `id`, `guided`, `nodes`,
   `pose0`, `terrain`, `lanes`, `deco`), `get()` (stored for the next load),
@@ -1185,7 +1318,7 @@ worlds arrive later, and so does the `world.*` config domain on
   that world point), `terrain()` (the active profile's heightmap parameters,
   `roadWidth` and `smoothWindow`; `null` on rural), `live()` (`vehicleIndex`,
   `routeEndNode`, `routeEnded`, `steerErrors`, `clearCells`), `error()`,
-  `on('attach' | 'routeEnd' | 'reset', fn)`.
+  `on('attach' | 'routeEnd' | 'reset' | 'steerError', fn)`.
 - **Terrain:** a guided world brings its own ground. Every guided kind uses
   the `gentle` profile: rolling ground about 30-70 m high, with no water, sea
   walls or bridges, and road grades under 8 % (about 4 % typical). The
@@ -1257,11 +1390,17 @@ All mutating calls return `{ ok, … }`. Failures carry an `error` code:
 | --- | --- |
 | `unknown_key` | The path is not in the schema. |
 | `bad_value` | Wrong type, or an enum value outside the declared set. |
-| `requires_apply` | A static field was sent via `dynamic.set`; response includes `applyMode` (`"reload"`). Use `config.set` + `config.apply` instead. |
+| `requires_apply` | A static field was sent via `dynamic.set`, or `config.apply({ mode:'ahead' })` was called with a world staged; response includes `applyMode` (`"reload"`). Use `config.set` + `config.apply` instead. |
 | `engine_rejected` | The engine's own setter threw (e.g. a weather index past the active skin's list, or the sim isn't live yet). Includes `message`. |
 | `no_metrics` | A `run.*` call was made but the metrics subsystem is absent. |
 | `unavailable` | A dependency (e.g. `LaneRoads`, `localStorage`) is missing. |
 | `world_controlled` | The guided world sets this itself: `lanes` while a world with a lane table is active (or, for `config.set`, stored). Includes `path`, `world` and `message`. See *Guided worlds*. |
+| `unknown_map` | `world.map` / `map:` names a map world this build does not have (none ships yet). Content maps on the native road load with `content.map.apply`. |
+| `kind_unavailable` | `world.kind` names a kind that arrives later (`highway`, `suburban`, `urban`). |
+| `unknown_kind`, `unknown_test` | Not a world kind / not a built-in test table. |
+| `bad_spec`, `bad_table`, `bad_lanes`, `bad_deco`, `bad_pose`, `bad_config` | A world spec or config that does not parse or validate; `message` says why (e.g. `world.spec` given with other `world.*` keys is `bad_config`). |
+| `not_ready` | `world.position()` before the car is on the road. |
+| `no_geo` | `world.toLocal` / `world.toWgs84` in a world without a geographic reference (all of them, until map worlds). |
 | `disabled` | The feature is turned off — e.g. a `console.*` action while `vehicle.showConsole` is `false`. |
 | `unsupported_apply_mode` | `config.apply` was called with an unknown `mode`. |
 | `unknown_op` | (WebSocket transport) the requested `op` is not a facade method. |
@@ -1288,9 +1427,12 @@ telemetry/event streams, no game rendering.
 
 It is organised into six tabs plus a persistent live-feed footer:
 
-- **① Static config** — grouped to mirror the in-game settings: *World & launch*
-  (seed, node, scene, topography, **vehicle type** Roadster / Truck / Shuttle,
-  antialias, and the **Auto-start / bypass “begin”** toggle), *General
+- **① Static config** — grouped to mirror the in-game settings: *Map & world*
+  (seed with a **random** button, start node, road complexity, and the
+  **world**: rural, a test table, a custom spec or a map world; highway,
+  suburban and urban are listed greyed out until they ship), *Launch*
+  (**Auto-start / bypass “begin”**, scene, **vehicle type** Roadster / Truck /
+  Shuttle, antialias), *General
   settings* (units, road worm, barriers, and the **Hide menu icons**
   participant-lockdown switch), *Graphics* (view distance, detail, render
   scale), *Atmosphere* (initial **season / time of day / weather**), *Vehicle*
@@ -1319,6 +1461,20 @@ It is organised into six tabs plus a persistent live-feed footer:
   API *Open* / *Close*; the feedback-layer switch and feature list.
 - **Footer** — a live telemetry readout (incl. vehicle, season / time of day /
   weather and agent state) and a scrolling event/response log.
+
+**Map & world in one click.** *Load map now* stages only the Map & world
+fields (`config.clear`, `config.set`, `config.apply`) and reloads the sim; a
+rejected field (a bad seed, `unknown_map`, …) is shown and nothing reloads.
+*Recover* stages the rural world on Hills, the `normal` road, a new random
+seed and start node 0, and reloads: use it when the sim is stuck on
+"Critical Error" or a bad seed. Both work whenever the sim page answers,
+even when its engine is not running. *World info* and *Position* call
+`world.info()` and `world.position()`; the line under the buttons shows the
+world running now.
+
+The badge also reports a broken sim: `sim error: use Recover` after the
+engine's Critical Error (`health()` / `simError`), and `sim answers, engine
+not running` when the page answers but never attached.
 
 Groups are **draggable** — grab a group's header (⠿) and drop it to reorder the
 cards within a tab; each drop snaps to the nearest grid position and the layout
@@ -1349,6 +1505,7 @@ straight into a live sim.
 | `src/wheel/` | Steering-wheel & pedal subsystem (`window.WheelControls`) behind `wheel.*`. |
 | `src/console/` | In-cabin center stack (`window.CenterConsole`) behind `console.*`. |
 | `src/feedback/` | Cabin feedback layer (`window.CabinFeedback`) behind `feedback.*`. |
+| `src/world/` | Guided worlds (`window.WorldRoads`) and the in-game world panel, behind `world.*`. |
 | `scripts/build-api.js` | Bundles `src/api/` → `static/js/api.js`. |
 | `scripts/build-vehicle.js` | Bundles `src/vehicle/` → `static/js/vehicle.js`. |
 | `scripts/test_socket.py`, `scripts/test-socket-sim.js` | WebSocket transport integration test. |

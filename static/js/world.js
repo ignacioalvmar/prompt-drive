@@ -550,6 +550,12 @@ function createClearRaster(cellSize) {
  *
  * Every guided kind also brings its own terrain profile (seam S4): the
  * engine builds the heightmap from it instead of the scene's topography.
+ *
+ * A map world names a pinned route through an OpenStreetMap pack,
+ * '<mapId>@<version>' like the content maps under maps/<mapId>/<version>/:
+ * { kind: 'map', map: 'ingolstadt-01@2027.01' }, string form
+ * 'map:ingolstadt-01@2027.01' (`?map=ingolstadt-01@2027.01`). No map world
+ * ships yet (WORLD_MAPS is empty), so a well-formed name answers unknown_map.
  */
 
 
@@ -559,8 +565,18 @@ function createClearRaster(cellSize) {
 /** Every kind the design knows about (worlds-plan.md §4.4). */
 const WORLD_KINDS = ['rural', 'highway', 'suburban', 'urban', 'map', 'test'];
 
-/** Kinds this build can load. The rest arrive with WP7-WP19. */
+/** Kinds this build can load. The rest arrive with WP9-WP19. */
 const WORLD_AVAILABLE = { rural: true, test: true };
+
+/**
+ * Map worlds this build can load, by '<mapId>@<version>' (worlds-plan.md
+ * WP12-WP15). Content maps pinned on the native road (synth-town-01) are not
+ * map worlds: PromptDrive.content.map.apply loads them.
+ */
+const WORLD_MAPS = {};
+
+/** '<mapId>@<version>': lower-case id, version of letters, digits and . _ - */
+const WORLD_MAP_NAME = /^[a-z0-9][a-z0-9-]{0,63}@[0-9A-Za-z][0-9A-Za-z._-]{0,31}$/;
 
 const WORLD_KIND_LABELS = {
   rural: 'Rural (native road)',
@@ -794,6 +810,7 @@ function parseWorldSpec(text) {
   const colon = spec.indexOf(':');
   const kind = (colon < 0 ? spec : spec.slice(0, colon)).toLowerCase();
   const rest = colon < 0 ? '' : spec.slice(colon + 1);
+  if (kind === 'map' && rest) return { ok: true, value: { kind: 'map', map: rest.trim() } };
   if (kind !== 'test') {
     if (rest) return worldError('bad_spec', 'world "' + kind + '" takes no parameter');
     return { ok: true, value: { kind: kind } };
@@ -827,8 +844,8 @@ function parseWorldSpec(text) {
 /**
  * Turn a spec string or a config object into a canonical config, or an error
  * { ok: false, code, message } with code one of bad_spec, unknown_kind,
- * kind_unavailable, unknown_test, bad_table, bad_lanes, bad_deco, bad_pose,
- * bad_config.
+ * kind_unavailable, unknown_map, unknown_test, bad_table, bad_lanes,
+ * bad_deco, bad_pose, bad_config.
  */
 function normaliseWorld(input) {
   let cfg = input;
@@ -843,6 +860,23 @@ function normaliseWorld(input) {
   const kind = cfg.kind;
   if (WORLD_KINDS.indexOf(kind) < 0) {
     return worldError('unknown_kind', 'unknown world kind "' + kind + '"; known: ' + WORLD_KINDS.join(', '));
+  }
+  if (cfg.map != null && kind !== 'map') {
+    return worldError('bad_config', 'only a map world takes map');
+  }
+  // A named map is looked up before the kind's availability, so a caller
+  // learns that this map is missing rather than that no map loads at all.
+  if (kind === 'map' && cfg.map != null) {
+    if (typeof cfg.map !== 'string') return worldError('bad_config', 'map must be a string "<mapId>@<version>"');
+    if (!WORLD_MAP_NAME.test(cfg.map)) {
+      return worldError('bad_spec', 'a map is named <mapId>@<version>, e.g. ingolstadt-01@2027.01');
+    }
+    if (!hasOwn(WORLD_MAPS, cfg.map)) {
+      const known = Object.keys(WORLD_MAPS);
+      return worldError('unknown_map', 'no map world ' + cfg.map + ' in this build (' +
+        (known.length ? 'known: ' + known.join(', ') : 'none ships yet') +
+        '); content maps on the native road load with PromptDrive.content.map.apply');
+    }
   }
   if (!WORLD_AVAILABLE[kind]) {
     return worldError('kind_unavailable', 'world kind "' + kind + '" is not available in this build yet');
@@ -1008,6 +1042,7 @@ function listWorlds() {
     })),
     terrains: Object.keys(TERRAIN_PROFILES).map((name) => ({ name: name, label: TERRAIN_PROFILES[name].label })),
     decoProfiles: Object.keys(DECO_PROFILES).map((name) => Object.assign({ name: name }, DECO_PROFILES[name])),
+    maps: Object.keys(WORLD_MAPS).map((name) => ({ spec: 'map:' + name, map: name, label: WORLD_MAPS[name].label })),
     tests: Object.keys(WORLD_TEST_TABLES).map((name) => ({
       spec: 'test:' + name,
       label: WORLD_TEST_TABLES[name].label,
@@ -1118,6 +1153,299 @@ class WorldStore {
 }
 
 
+/* --- WorldPanel.js --- */
+/**
+ * World selection UI, injected into the game's settings sidebar as a
+ * collapsible "world" section (worlds-plan.md WP7).
+ *
+ * Mirrors LanePanel: the React-rendered settings list mounts and unmounts as
+ * the user opens and closes it, so the section is (re)injected by a
+ * MutationObserver and copies the native collapsible markup.
+ *
+ * The section shows the world this page runs and stores another one for the
+ * next load. A world is read once per load, so "Load world" stores it and
+ * reloads. The seed, season and weather stay in the engine's scene menu: a
+ * guided world takes its terrain from the seed but follows its own table, so
+ * the road complexity setting has no effect on it.
+ *
+ * `wr` is the WorldRoads facade. Shares one scope with registry.js, store.js
+ * and WorldRoads.js in world.js, so top-level names carry a WP_ / wp prefix.
+ */
+
+const WP_STYLE_ID = 'pd-world-style';
+const WP_SECTION_ID = 'pd-world-section';
+const WP_CONTENT_ID = 'pd-world-content';
+const WP_CUSTOM = '__custom__';
+
+const WP_CSS = `
+#${WP_SECTION_ID}{background:#222;border-bottom:0.57px solid #111;cursor:pointer}
+#${WP_SECTION_ID} .collapsible-cross{float:right}
+#${WP_CONTENT_ID}{background:#1c1c1c;border-bottom:0.57px solid #111;
+  font-family:Jura,system-ui,sans-serif;color:rgba(255,255,255,.7);
+  padding:6px 10px 12px;display:none}
+#${WP_CONTENT_ID}.open{display:block}
+#${WP_CONTENT_ID} .pd-fam{color:#888;font-size:11px;letter-spacing:2px;
+  text-transform:uppercase;margin:10px 0 4px}
+#${WP_CONTENT_ID} .pd-wnow{font-size:13px;color:#eafffb;line-height:1.4}
+#${WP_CONTENT_ID} .pd-wnow small{display:block;color:#8aa0a0;font-size:11px}
+#${WP_CONTENT_ID} .pd-wrow{display:flex;align-items:center;justify-content:space-between;
+  gap:8px;padding:4px 0;font-size:13px}
+#${WP_CONTENT_ID} .pd-wrow.hidden{display:none}
+#${WP_CONTENT_ID} select,#${WP_CONTENT_ID} input{flex:1 1 auto;min-width:0;max-width:62%;
+  font:12px Jura,system-ui;background:#2a2a2a;color:#eafffb;border:1px solid #3a3a3a;
+  border-radius:5px;padding:5px 6px}
+#${WP_CONTENT_ID} input{max-width:none}
+#${WP_CONTENT_ID} select:focus,#${WP_CONTENT_ID} input:focus{outline:none;border-color:#3ec6b5}
+#${WP_CONTENT_ID} .pd-wbtns{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px;
+  border-top:1px solid #333;padding-top:10px}
+#${WP_CONTENT_ID} .pd-wbtns button{flex:1 1 auto;font:600 12px Jura,system-ui;
+  background:#2a2a2a;color:#cfe9e6;border:1px solid #3a3a3a;border-radius:5px;
+  padding:7px 8px;cursor:pointer;letter-spacing:1px}
+#${WP_CONTENT_ID} .pd-wbtns button:hover{border-color:#3ec6b5}
+#${WP_CONTENT_ID} .pd-wbtns button.apply{background:#1d3a36;border-color:#3ec6b5;color:#eafffb}
+#${WP_CONTENT_ID} .pd-wbtns button:disabled{opacity:.5;cursor:default}
+#${WP_CONTENT_ID} .pd-note{font-size:11px;color:#8aa0a0;margin-top:10px;line-height:1.4}
+#${WP_CONTENT_ID} .pd-note b{color:#cfe9e6}
+#${WP_CONTENT_ID} .pd-werr{font-size:11px;color:#ff9a8a;margin-top:6px;line-height:1.4}
+`;
+
+class WorldPanel {
+  constructor(wr) {
+    this.wr = wr;
+    this.expanded = false;
+    this.busy = false;
+    this._injectStyle();
+    this._buildSection();
+    this._loadForm();
+    this._scheduled = false;
+    this._observer = new MutationObserver(() => this._schedule());
+    this._observer.observe(document.body, { childList: true, subtree: true });
+    this._tryInject();
+    this._unsub = wr.subscribe(() => {
+      this._loadForm();
+      this._render();
+    });
+  }
+
+  _injectStyle() {
+    if (document.getElementById(WP_STYLE_ID)) return;
+    const s = document.createElement('style');
+    s.id = WP_STYLE_ID;
+    s.textContent = WP_CSS;
+    document.head.appendChild(s);
+  }
+
+  _schedule() {
+    if (this._scheduled) return;
+    this._scheduled = true;
+    requestAnimationFrame(() => {
+      this._scheduled = false;
+      this._tryInject();
+    });
+  }
+
+  _tryInject() {
+    const list = document.querySelector('.settings-input-list');
+    if (!list) return;
+    if (list.contains(this.header) && list.contains(this.content)) return;
+    list.appendChild(this.header);
+    list.appendChild(this.content);
+    this._render();
+  }
+
+  _buildSection() {
+    this.header = wpEl('div', 'settings-input-row settings-input-list_section collapsible');
+    this.header.id = WP_SECTION_ID;
+    this.cross = wpEl('div', 'collapsible-cross', '+');
+    this.header.append(wpEl('div', 'collapsible-title', 'world'), this.cross);
+    this.header.addEventListener('click', () => this._toggle());
+
+    this.content = wpEl('div');
+    this.content.id = WP_CONTENT_ID;
+    // Keys typed here must not reach the game (pause, camera, driving).
+    for (const type of ['keydown', 'keyup', 'keypress']) {
+      this.content.addEventListener(type, (e) => e.stopPropagation());
+    }
+
+    this.content.appendChild(wpEl('div', 'pd-fam', 'running now'));
+    this.now = wpEl('div', 'pd-wnow');
+    this.content.appendChild(this.now);
+
+    this.content.appendChild(wpEl('div', 'pd-fam', 'next load'));
+    const list = this.wr.list();
+
+    this.kindRow = wpEl('label', 'pd-wrow');
+    this.kindRow.appendChild(wpEl('span', null, 'Kind'));
+    this.kindSel = wpEl('select');
+    for (const k of list.kinds) {
+      const o = wpEl('option', null, k.available ? k.label : k.label + ' (later)');
+      o.value = k.kind;
+      o.disabled = !k.available;
+      this.kindSel.appendChild(o);
+    }
+    this.kindRow.appendChild(this.kindSel);
+
+    this.testRow = wpEl('label', 'pd-wrow');
+    this.testRow.appendChild(wpEl('span', null, 'Table'));
+    this.testSel = wpEl('select');
+    for (const t of list.tests) {
+      const o = wpEl('option', null, t.spec.slice(5) + ' (' + t.nodes + ' nodes)');
+      o.value = t.spec;
+      o.title = t.label;
+      this.testSel.appendChild(o);
+    }
+    const custom = wpEl('option', null, 'custom spec…');
+    custom.value = WP_CUSTOM;
+    this.testSel.appendChild(custom);
+    this.testRow.appendChild(this.testSel);
+
+    this.specRow = wpEl('label', 'pd-wrow');
+    this.specIn = wpEl('input');
+    this.specIn.type = 'text';
+    this.specIn.spellcheck = false;
+    this.specIn.placeholder = 'test:seg:40x0,3x-1.13;lanes:20x1+1';
+    this.specRow.appendChild(this.specIn);
+
+    this.err = wpEl('div', 'pd-werr');
+    this.content.append(this.kindRow, this.testRow, this.specRow, this.err);
+
+    const stop = (fn) => (e) => {
+      e.stopPropagation();
+      fn();
+    };
+    for (const ctl of [this.kindSel, this.testSel, this.specIn]) {
+      ctl.addEventListener('click', (e) => e.stopPropagation());
+    }
+    this.kindSel.addEventListener('change', () => this._render());
+    this.testSel.addEventListener('change', () => this._render());
+    this.specIn.addEventListener('input', () => this._render());
+
+    const btns = wpEl('div', 'pd-wbtns');
+    this.loadBtn = wpEl('button', 'apply', 'Load world');
+    this.loadBtn.addEventListener('click', stop(() => this._load()));
+    this.ruralBtn = wpEl('button', null, 'Back to rural');
+    this.ruralBtn.addEventListener('click', stop(() => this._rural()));
+    btns.append(this.loadBtn, this.ruralBtn);
+    this.content.appendChild(btns);
+
+    this.note = wpEl('div', 'pd-note');
+    this.content.appendChild(this.note);
+    this._applyExpanded();
+  }
+
+  /** Put the stored world into the form. */
+  _loadForm() {
+    const cfg = this.wr.get();
+    const spec = this.wr.spec() || 'rural';
+    this.kindSel.value = cfg.kind;
+    if (cfg.kind === 'test') {
+      const builtin = cfg.test && !cfg.pose ? 'test:' + cfg.test : null;
+      this.testSel.value = builtin || WP_CUSTOM;
+      if (!builtin) this.specIn.value = spec;
+    }
+  }
+
+  /** The world the form describes: a spec string, or null with no input yet. */
+  _formSpec() {
+    const kind = this.kindSel.value;
+    if (kind !== 'test') return kind;
+    if (this.testSel.value !== WP_CUSTOM) return this.testSel.value;
+    const text = this.specIn.value.trim();
+    return text || null;
+  }
+
+  _load() {
+    if (this.busy) return;
+    const spec = this._formSpec();
+    if (!spec) return;
+    // A custom spec of the stored world keeps its pose (the form has no pose).
+    const stored = this.wr.get();
+    const keep = stored.pose && this.wr.spec() === spec ? Object.assign(this.wr.check(spec).value || {}, { pose: stored.pose }) : spec;
+    const res = this.wr.set(keep);
+    if (!res.ok) {
+      this.err.textContent = res.code + ': ' + res.message;
+      return;
+    }
+    this._reload();
+  }
+
+  _rural() {
+    if (this.busy) return;
+    this.wr.reset();
+    this._reload();
+  }
+
+  _reload() {
+    this.busy = true;
+    this.loadBtn.disabled = true;
+    this.ruralBtn.disabled = true;
+    this.loadBtn.textContent = 'Loading…';
+    this.wr.apply();
+  }
+
+  _toggle() {
+    this.expanded = !this.expanded;
+    this._applyExpanded();
+  }
+
+  _applyExpanded() {
+    this.cross.textContent = this.expanded ? '−' : '+';
+    this.content.classList.toggle('open', this.expanded);
+  }
+
+  _render() {
+    if (!this.now) return;
+    const a = this.wr.active();
+    const bootErr = this.wr.error();
+    const extras = [a.terrain ? a.terrain + ' terrain' : null, a.lanes ? 'own lanes' : null, a.deco ? 'own roadside' : null].filter(Boolean);
+    this.now.innerHTML =
+      wpEsc(a.guided ? a.spec : 'Rural (native road)') +
+      '<small>' + wpEsc(a.guided ? a.label + (extras.length ? ' · ' + extras.join(', ') : '') : 'The engine plans the road from the seed') + '</small>';
+
+    const kind = this.kindSel.value;
+    const isTest = kind === 'test';
+    const isCustom = isTest && this.testSel.value === WP_CUSTOM;
+    this.testRow.classList.toggle('hidden', !isTest);
+    this.specRow.classList.toggle('hidden', !isCustom);
+
+    const spec = this._formSpec();
+    const res = spec ? this.wr.check(spec) : null;
+    this.err.textContent = res && !res.ok ? res.code + ': ' + res.message : '';
+    this.loadBtn.disabled = this.busy || !res || !res.ok;
+    this.ruralBtn.disabled = this.busy || (!a.guided && this.wr.get().kind === 'rural');
+
+    const stored = this.wr.spec() || 'rural';
+    const notes = [];
+    if (bootErr) notes.push('The address bar asked for <b>' + wpEsc(bootErr.spec) + '</b>, which was refused (' + wpEsc(bootErr.code) + ').');
+    if (stored !== a.spec) notes.push('Stored for the next load: <b>' + wpEsc(stored) + '</b>.');
+    notes.push(
+      'A world is read when the page loads: <b>Load world</b> stores it and reloads. ' +
+        'Seed, season and weather stay in the scene menu; a guided world takes its terrain from the seed ' +
+        'but follows its own road, so road complexity has no effect. Each world keeps its own saved progress.'
+    );
+    this.note.innerHTML = notes.join(' ');
+  }
+
+  dispose() {
+    if (this._observer) this._observer.disconnect();
+    if (this._unsub) this._unsub();
+    if (this.header) this.header.remove();
+    if (this.content) this.content.remove();
+  }
+}
+
+function wpEl(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text != null) n.textContent = text;
+  return n;
+}
+
+function wpEsc(s) {
+  return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+}
+
+
 /* --- WorldRoads.js --- */
 /**
  * Public facade for guided worlds, exposed as `window.WorldRoads`
@@ -1142,8 +1470,11 @@ class WorldStore {
  *   WorldRoads.set(specOrConfig)  -> { ok, value } | { ok: false, code, message }
  *   WorldRoads.reset()            -> back to the rural road (next load)
  *   WorldRoads.apply()            -> reload so the stored world takes effect
+ *   WorldRoads.check(specOrConfig)-> validate without storing: { ok, value,
+ *                                    spec, id, suffix, lanes, deco } or the
+ *                                    error set() would return
  *   WorldRoads.subscribe(fn)      -> fn(cfg) when the stored world changes
- *   WorldRoads.list()             -> { kinds: [...], terrains: [...], tests: [...] }
+ *   WorldRoads.list()             -> { kinds, terrains, decoProfiles, maps, tests }
  *   WorldRoads.active()           -> the world this page runs (always an object;
  *                                    guided: false and terrain: null for rural;
  *                                    lanes: true when it stamps its own lanes;
@@ -1173,14 +1504,19 @@ class WorldStore {
  *   WorldRoads.error()            -> why ?world= was rejected, or null
  *   WorldRoads.progressSuffix(c?) -> saved-progress key suffix of the stored
  *                                    world (or of config c)
- *   WorldRoads.on(type, fn)       -> 'attach' | 'routeEnd' | 'reset'; returns
+ *   WorldRoads.on(type, fn)       -> 'attach' | 'routeEnd' | 'reset' |
+ *                                    'steerError' (first one per load); returns
  *                                    an unsubscribe function
  *
  * Query parameters (persisted like ?seed=):
- *   ?world=rural | test:<name> | test:seg:<count>x<steer>,...
+ *   ?world=rural | test:<name> | test:seg:<count>x<steer>,... | map:<id>@<ver>
+ *   ?map=<id>@<ver>               short for ?world=map:<id>@<ver>
  *   &worldPose=x,z,heading        pose of node 0, test worlds only
- * A later set() / reset() removes both from the address bar, so the reload
+ * A later set() / reset() removes them from the address bar, so the reload
  * that applies the new world is not overridden by the old URL.
+ *
+ * In a page with a document, a "world" section in the settings sidebar
+ * (WorldPanel) shows the active world and stores another one.
  *
  * Engine contract (underscore members, read by patched engine code; see
  * scripts/build-main.js):
@@ -1221,14 +1557,19 @@ function readWorldQuery() {
   }
 }
 
-/** Resolve the world for this page: ?world= (persisted) or the stored one. */
+/** Resolve the world for this page: ?world= / ?map= (persisted) or the stored one. */
 function bootWorld(store) {
   const qs = readWorldQuery();
-  const spec = qs ? qs.get('world') : null;
+  const mapText = qs ? qs.get('map') : null;
+  let spec = qs ? qs.get('world') : null;
   const poseText = qs ? qs.get('worldPose') : null;
   let error = null;
   if (qs && qs.get('worldSpike') != null) {
     console.warn('WorldRoads: ?worldSpike= was replaced by ?world=test:<name>; ignored');
+  }
+  if (mapText != null) {
+    if (spec == null) spec = 'map:' + mapText;
+    else console.warn('WorldRoads: both ?world= and ?map= given; ?map= ignored');
   }
   if (spec != null) {
     let res = parseWorldSpec(spec);
@@ -1240,7 +1581,7 @@ function bootWorld(store) {
     if (res.ok) res = store.set(res.value);
     if (!res.ok) {
       error = { code: res.code, message: res.message, source: 'query', spec: spec };
-      console.warn('WorldRoads: ?world=' + spec + ' rejected (' + res.code + ': ' + res.message + '); keeping the stored world');
+      console.warn('WorldRoads: ' + (mapText != null && spec === 'map:' + mapText ? '?map=' + mapText : '?world=' + spec) + ' rejected (' + res.code + ': ' + res.message + '); keeping the stored world');
     }
   } else if (poseText != null) {
     console.warn('WorldRoads: worldPose needs ?world=test:...; ignored');
@@ -1253,16 +1594,18 @@ function bootWorld(store) {
 }
 
 /**
- * After the stored world changes, drop ?world= / &worldPose= from the address
- * bar. They were persisted at boot, so nothing is lost, and leaving them would
- * make the next reload (apply(), content map.apply()) re-select the old world.
+ * After the stored world changes, drop ?world= / ?map= / &worldPose= from the
+ * address bar. They were persisted at boot, so nothing is lost, and leaving
+ * them would make the next reload (apply(), content map.apply()) re-select
+ * the old world.
  */
 function dropWorldQuery() {
   try {
     if (typeof window === 'undefined' || !window.history || !window.history.replaceState) return;
     const url = new URL(window.location.href);
-    if (!url.searchParams.has('world') && !url.searchParams.has('worldPose')) return;
+    if (!url.searchParams.has('world') && !url.searchParams.has('map') && !url.searchParams.has('worldPose')) return;
     url.searchParams.delete('world');
+    url.searchParams.delete('map');
     url.searchParams.delete('worldPose');
     window.history.replaceState(window.history.state, '', url.toString());
   } catch (_e) {
@@ -1302,7 +1645,24 @@ const worldClear = createClearRaster();
 const CLEAR_KEEP_BEHIND = 300;
 let worldClearPrunedAt = -Infinity;
 
-const worldListeners = { attach: new Set(), routeEnd: new Set(), reset: new Set() };
+const worldListeners = { attach: new Set(), routeEnd: new Set(), reset: new Set(), steerError: new Set() };
+
+/** Validate a spec or config without storing it (see header). */
+function checkWorld(input) {
+  const res = normaliseWorld(input);
+  if (!res.ok) return res;
+  const world = resolveWorld(res.value);
+  return {
+    ok: true,
+    value: res.value,
+    spec: worldSpec(res.value),
+    id: world.id,
+    suffix: world.suffix,
+    guided: world.guided,
+    lanes: !!world.lanes,
+    deco: !!world.deco,
+  };
+}
 
 function emitWorld(type, payload) {
   for (const fn of worldListeners[type]) {
@@ -1394,6 +1754,7 @@ const WorldRoads = {
   apply: () => {
     if (typeof location !== 'undefined') location.reload();
   },
+  check: (input) => checkWorld(input),
   subscribe: (fn) => worldStore.subscribe(fn),
   list: () => listWorlds(),
   /** Canonical spec string of the stored world (or of config / spec `input`). */
@@ -1494,6 +1855,7 @@ const WorldRoads = {
     worldLive.steerErrors += 1;
     if (!worldLive.firstSteerError) {
       worldLive.firstSteerError = { node: k + 1, detail: String(detail) };
+      emitWorld('steerError', { world: worldActive.id, node: k + 1, detail: String(detail) });
     }
   },
 };
@@ -1501,5 +1863,8 @@ const WorldRoads = {
 if (typeof window !== 'undefined') {
   window.WorldRoads = WorldRoads;
 }
+
+// Settings-sidebar section (worlds-plan.md WP7). No document in Node tests.
+const worldPanel = typeof document !== 'undefined' && typeof MutationObserver !== 'undefined' ? new WorldPanel(WorldRoads) : null;
 
 })();

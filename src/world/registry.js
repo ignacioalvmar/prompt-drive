@@ -38,6 +38,12 @@
  *
  * Every guided kind also brings its own terrain profile (seam S4): the
  * engine builds the heightmap from it instead of the scene's topography.
+ *
+ * A map world names a pinned route through an OpenStreetMap pack,
+ * '<mapId>@<version>' like the content maps under maps/<mapId>/<version>/:
+ * { kind: 'map', map: 'ingolstadt-01@2027.01' }, string form
+ * 'map:ingolstadt-01@2027.01' (`?map=ingolstadt-01@2027.01`). No map world
+ * ships yet (WORLD_MAPS is empty), so a well-formed name answers unknown_map.
  */
 
 import { TERRAIN_PROFILES } from '../../packages/world-plan/src/terrain.js';
@@ -47,8 +53,18 @@ import { DECO_PROFILES, checkDecoSegments, compileDeco } from '../../packages/wo
 /** Every kind the design knows about (worlds-plan.md §4.4). */
 const WORLD_KINDS = ['rural', 'highway', 'suburban', 'urban', 'map', 'test'];
 
-/** Kinds this build can load. The rest arrive with WP7-WP19. */
+/** Kinds this build can load. The rest arrive with WP9-WP19. */
 const WORLD_AVAILABLE = { rural: true, test: true };
+
+/**
+ * Map worlds this build can load, by '<mapId>@<version>' (worlds-plan.md
+ * WP12-WP15). Content maps pinned on the native road (synth-town-01) are not
+ * map worlds: PromptDrive.content.map.apply loads them.
+ */
+const WORLD_MAPS = {};
+
+/** '<mapId>@<version>': lower-case id, version of letters, digits and . _ - */
+const WORLD_MAP_NAME = /^[a-z0-9][a-z0-9-]{0,63}@[0-9A-Za-z][0-9A-Za-z._-]{0,31}$/;
 
 const WORLD_KIND_LABELS = {
   rural: 'Rural (native road)',
@@ -282,6 +298,7 @@ function parseWorldSpec(text) {
   const colon = spec.indexOf(':');
   const kind = (colon < 0 ? spec : spec.slice(0, colon)).toLowerCase();
   const rest = colon < 0 ? '' : spec.slice(colon + 1);
+  if (kind === 'map' && rest) return { ok: true, value: { kind: 'map', map: rest.trim() } };
   if (kind !== 'test') {
     if (rest) return worldError('bad_spec', 'world "' + kind + '" takes no parameter');
     return { ok: true, value: { kind: kind } };
@@ -315,8 +332,8 @@ function parseWorldSpec(text) {
 /**
  * Turn a spec string or a config object into a canonical config, or an error
  * { ok: false, code, message } with code one of bad_spec, unknown_kind,
- * kind_unavailable, unknown_test, bad_table, bad_lanes, bad_deco, bad_pose,
- * bad_config.
+ * kind_unavailable, unknown_map, unknown_test, bad_table, bad_lanes,
+ * bad_deco, bad_pose, bad_config.
  */
 function normaliseWorld(input) {
   let cfg = input;
@@ -331,6 +348,23 @@ function normaliseWorld(input) {
   const kind = cfg.kind;
   if (WORLD_KINDS.indexOf(kind) < 0) {
     return worldError('unknown_kind', 'unknown world kind "' + kind + '"; known: ' + WORLD_KINDS.join(', '));
+  }
+  if (cfg.map != null && kind !== 'map') {
+    return worldError('bad_config', 'only a map world takes map');
+  }
+  // A named map is looked up before the kind's availability, so a caller
+  // learns that this map is missing rather than that no map loads at all.
+  if (kind === 'map' && cfg.map != null) {
+    if (typeof cfg.map !== 'string') return worldError('bad_config', 'map must be a string "<mapId>@<version>"');
+    if (!WORLD_MAP_NAME.test(cfg.map)) {
+      return worldError('bad_spec', 'a map is named <mapId>@<version>, e.g. ingolstadt-01@2027.01');
+    }
+    if (!hasOwn(WORLD_MAPS, cfg.map)) {
+      const known = Object.keys(WORLD_MAPS);
+      return worldError('unknown_map', 'no map world ' + cfg.map + ' in this build (' +
+        (known.length ? 'known: ' + known.join(', ') : 'none ships yet') +
+        '); content maps on the native road load with PromptDrive.content.map.apply');
+    }
   }
   if (!WORLD_AVAILABLE[kind]) {
     return worldError('kind_unavailable', 'world kind "' + kind + '" is not available in this build yet');
@@ -496,6 +530,7 @@ function listWorlds() {
     })),
     terrains: Object.keys(TERRAIN_PROFILES).map((name) => ({ name: name, label: TERRAIN_PROFILES[name].label })),
     decoProfiles: Object.keys(DECO_PROFILES).map((name) => Object.assign({ name: name }, DECO_PROFILES[name])),
+    maps: Object.keys(WORLD_MAPS).map((name) => ({ spec: 'map:' + name, map: name, label: WORLD_MAPS[name].label })),
     tests: Object.keys(WORLD_TEST_TABLES).map((name) => ({
       spec: 'test:' + name,
       label: WORLD_TEST_TABLES[name].label,

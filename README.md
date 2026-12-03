@@ -151,7 +151,10 @@ integration map are in
   changes made through the API are stored for roads without a table. A world can also
   decorate its own roadside, zone by zone (`?world=test:deco`): urban, suburban, motorway
   and industrial zones drop the engine's walls, guardrails and warning signs, and keep a
-  band beside the road free of grass and trees.
+  band beside the road free of grass and trees. The **world** section of the settings
+  sidebar shows the world running now and loads another one (a test table or a custom
+  spec) or goes back to the rural road; agents use `PromptDrive.world.*` and the
+  `world.*` config keys ([`API.md`](API.md#worlds--world)).
 - **Width range** — very wide carriageways (≳18 m) forced onto hilly terrain bank steeply
   and look uneven, so lane width is capped to a well-behaved range; 1+1, 2+2 and one-way
   layouts render cleanly.
@@ -337,7 +340,9 @@ same extension pattern as the subsystems above: an IIFE bundle (`src/api/` →
 `scripts/build-main.js`.
 
 - **Facade** — `window.PromptDrive`: `schema()`, `get(path?)`, `config.*`
-  (static: `set`/`pending`/`apply`/`autostart`), `dynamic.*` (live: season,
+  (static: `set`/`pending`/`clear`/`apply`/`autostart`, including the `world.*`
+  keys), `world.*` (which world runs, which loads next, the car's position along
+  the road), `health()` (did the engine stop on "Critical Error"), `dynamic.*` (live: season,
   time of day, weather — three independent axes — plus lanes, drive mode,
   grip/speed, autodrive, headlights, camera, cruise, FOV, units, general
   settings, and programmatic drive `input`), `telemetry.*`,
@@ -352,7 +357,9 @@ same extension pattern as the subsystems above: an IIFE bundle (`src/api/` →
 - **Test console** — [`api-test.html`](api-test.html): a **standalone** page
   (configuration + telemetry only, no game rendering) that drives a simulation
   running normally at `localhost:3000` over the `BroadcastChannel` transport.
-  Six tabs: **static** config (incl. vehicle type Roadster/Truck/Shuttle,
+  Six tabs: **static** config (incl. a **Map & world** group whose *Load map now*
+  loads a chosen seed, start node and world in one click and whose *Recover*
+  restarts a sim stuck on "Critical Error", vehicle type Roadster/Truck/Shuttle,
   passenger seat, initial season/time of day/weather), **dynamic** config
   (atmosphere axes, steering-wheel card with live button view and push to
   talk), metrics & logs, center console, vehicle state, and **agent & cabin

@@ -94,7 +94,11 @@ profiles and raster) shared by tools and tests: plain ES modules, no
 dependencies, no I/O. `scripts/build-world.js` also bundles
 `packages/world-plan/src/terrain.js`, `stamps.js` and `deco.js` into
 `world.js`, in one scope with `src/world/`, so keep those files free of
-imports and their top-level names distinct. `stamps.js` reproduces the engine's `laneSync` /
+imports and their top-level names distinct (`src/world/WorldPanel.js`, the
+settings-sidebar section, prefixes its names `WP_` / `wp`). The API side
+(`world.*` config keys, `PromptDrive.world.*`, world events) delegates to the
+facade: validation lives in `src/world/registry.js` (`WorldRoads.check`), not
+in `src/api/`. `stamps.js` reproduces the engine's `laneSync` /
 `laneRestampAhead` math bit for bit; its test compares the two, so change both
 together. The engine seams (`WR_*` helpers and the patches after
 them in `build-main.js`) must leave the rural path byte-identical: with no

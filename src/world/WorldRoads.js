@@ -21,8 +21,11 @@
  *   WorldRoads.set(specOrConfig)  -> { ok, value } | { ok: false, code, message }
  *   WorldRoads.reset()            -> back to the rural road (next load)
  *   WorldRoads.apply()            -> reload so the stored world takes effect
+ *   WorldRoads.check(specOrConfig)-> validate without storing: { ok, value,
+ *                                    spec, id, suffix, lanes, deco } or the
+ *                                    error set() would return
  *   WorldRoads.subscribe(fn)      -> fn(cfg) when the stored world changes
- *   WorldRoads.list()             -> { kinds: [...], terrains: [...], tests: [...] }
+ *   WorldRoads.list()             -> { kinds, terrains, decoProfiles, maps, tests }
  *   WorldRoads.active()           -> the world this page runs (always an object;
  *                                    guided: false and terrain: null for rural;
  *                                    lanes: true when it stamps its own lanes;
@@ -52,14 +55,19 @@
  *   WorldRoads.error()            -> why ?world= was rejected, or null
  *   WorldRoads.progressSuffix(c?) -> saved-progress key suffix of the stored
  *                                    world (or of config c)
- *   WorldRoads.on(type, fn)       -> 'attach' | 'routeEnd' | 'reset'; returns
+ *   WorldRoads.on(type, fn)       -> 'attach' | 'routeEnd' | 'reset' |
+ *                                    'steerError' (first one per load); returns
  *                                    an unsubscribe function
  *
  * Query parameters (persisted like ?seed=):
- *   ?world=rural | test:<name> | test:seg:<count>x<steer>,...
+ *   ?world=rural | test:<name> | test:seg:<count>x<steer>,... | map:<id>@<ver>
+ *   ?map=<id>@<ver>               short for ?world=map:<id>@<ver>
  *   &worldPose=x,z,heading        pose of node 0, test worlds only
- * A later set() / reset() removes both from the address bar, so the reload
+ * A later set() / reset() removes them from the address bar, so the reload
  * that applies the new world is not overridden by the old URL.
+ *
+ * In a page with a document, a "world" section in the settings sidebar
+ * (WorldPanel) shows the active world and stores another one.
  *
  * Engine contract (underscore members, read by patched engine code; see
  * scripts/build-main.js):
@@ -100,14 +108,19 @@ function readWorldQuery() {
   }
 }
 
-/** Resolve the world for this page: ?world= (persisted) or the stored one. */
+/** Resolve the world for this page: ?world= / ?map= (persisted) or the stored one. */
 function bootWorld(store) {
   const qs = readWorldQuery();
-  const spec = qs ? qs.get('world') : null;
+  const mapText = qs ? qs.get('map') : null;
+  let spec = qs ? qs.get('world') : null;
   const poseText = qs ? qs.get('worldPose') : null;
   let error = null;
   if (qs && qs.get('worldSpike') != null) {
     console.warn('WorldRoads: ?worldSpike= was replaced by ?world=test:<name>; ignored');
+  }
+  if (mapText != null) {
+    if (spec == null) spec = 'map:' + mapText;
+    else console.warn('WorldRoads: both ?world= and ?map= given; ?map= ignored');
   }
   if (spec != null) {
     let res = parseWorldSpec(spec);
@@ -119,7 +132,7 @@ function bootWorld(store) {
     if (res.ok) res = store.set(res.value);
     if (!res.ok) {
       error = { code: res.code, message: res.message, source: 'query', spec: spec };
-      console.warn('WorldRoads: ?world=' + spec + ' rejected (' + res.code + ': ' + res.message + '); keeping the stored world');
+      console.warn('WorldRoads: ' + (mapText != null && spec === 'map:' + mapText ? '?map=' + mapText : '?world=' + spec) + ' rejected (' + res.code + ': ' + res.message + '); keeping the stored world');
     }
   } else if (poseText != null) {
     console.warn('WorldRoads: worldPose needs ?world=test:...; ignored');
@@ -132,16 +145,18 @@ function bootWorld(store) {
 }
 
 /**
- * After the stored world changes, drop ?world= / &worldPose= from the address
- * bar. They were persisted at boot, so nothing is lost, and leaving them would
- * make the next reload (apply(), content map.apply()) re-select the old world.
+ * After the stored world changes, drop ?world= / ?map= / &worldPose= from the
+ * address bar. They were persisted at boot, so nothing is lost, and leaving
+ * them would make the next reload (apply(), content map.apply()) re-select
+ * the old world.
  */
 function dropWorldQuery() {
   try {
     if (typeof window === 'undefined' || !window.history || !window.history.replaceState) return;
     const url = new URL(window.location.href);
-    if (!url.searchParams.has('world') && !url.searchParams.has('worldPose')) return;
+    if (!url.searchParams.has('world') && !url.searchParams.has('map') && !url.searchParams.has('worldPose')) return;
     url.searchParams.delete('world');
+    url.searchParams.delete('map');
     url.searchParams.delete('worldPose');
     window.history.replaceState(window.history.state, '', url.toString());
   } catch (_e) {
@@ -181,7 +196,24 @@ const worldClear = createClearRaster();
 const CLEAR_KEEP_BEHIND = 300;
 let worldClearPrunedAt = -Infinity;
 
-const worldListeners = { attach: new Set(), routeEnd: new Set(), reset: new Set() };
+const worldListeners = { attach: new Set(), routeEnd: new Set(), reset: new Set(), steerError: new Set() };
+
+/** Validate a spec or config without storing it (see header). */
+function checkWorld(input) {
+  const res = normaliseWorld(input);
+  if (!res.ok) return res;
+  const world = resolveWorld(res.value);
+  return {
+    ok: true,
+    value: res.value,
+    spec: worldSpec(res.value),
+    id: world.id,
+    suffix: world.suffix,
+    guided: world.guided,
+    lanes: !!world.lanes,
+    deco: !!world.deco,
+  };
+}
 
 function emitWorld(type, payload) {
   for (const fn of worldListeners[type]) {
@@ -273,6 +305,7 @@ const WorldRoads = {
   apply: () => {
     if (typeof location !== 'undefined') location.reload();
   },
+  check: (input) => checkWorld(input),
   subscribe: (fn) => worldStore.subscribe(fn),
   list: () => listWorlds(),
   /** Canonical spec string of the stored world (or of config / spec `input`). */
@@ -373,6 +406,7 @@ const WorldRoads = {
     worldLive.steerErrors += 1;
     if (!worldLive.firstSteerError) {
       worldLive.firstSteerError = { node: k + 1, detail: String(detail) };
+      emitWorld('steerError', { world: worldActive.id, node: k + 1, detail: String(detail) });
     }
   },
 };
@@ -380,5 +414,8 @@ const WorldRoads = {
 if (typeof window !== 'undefined') {
   window.WorldRoads = WorldRoads;
 }
+
+// Settings-sidebar section (worlds-plan.md WP7). No document in Node tests.
+const worldPanel = typeof document !== 'undefined' && typeof MutationObserver !== 'undefined' ? new WorldPanel(WorldRoads) : null;
 
 export default WorldRoads;

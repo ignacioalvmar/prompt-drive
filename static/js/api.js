@@ -38,6 +38,21 @@ const DRIVE_MODES = ['AWD', 'FWD', 'RWD'];
 const INPUT_MODES = ['keyboard', 'mouse', 'gamepad'];
 const VEHICLES = ['Roadster', 'Truck', 'Shuttle'];
 const DAY_NIGHT_SECONDS = [0, 180, 480, 900]; // qs (deobfuscated.js, day-night cycle)
+// World kinds (src/world/registry.js WORLD_KINDS). Which of them this build can
+// load is WorldRoads' answer, not the schema's: see PromptDrive.world.list().
+const WORLD_KIND_VALUES = ['rural', 'highway', 'suburban', 'urban', 'map', 'test'];
+
+/**
+ * The engine refuses a seed that is empty or holds "?" or a space
+ * (deobfuscated.js Ue) and then keeps the old one; whitespace of any kind is
+ * refused here too, since a seed travels in ?seed=.
+ */
+function seedProblem(seed) {
+  if (seed.length === 0) return 'a seed must not be empty';
+  if (seed.indexOf('?') >= 0) return 'a seed must not contain "?"';
+  if (/\s/.test(seed)) return 'a seed must not contain spaces';
+  return null;
+}
 
 // --- Season / Time of day / Weather (prompt-drive-weather-season) -------------
 // The engine models scene atmosphere as skin (season) × weatherIndex (a flat
@@ -77,7 +92,7 @@ function decodeWeatherIndex(weatherIndex) {
  */
 const FIELDS = [
   // --- world & scene (3.1) ---
-  { path: 'scene.seed', type: FieldType.String, cls: 'static', desc: 'Procedural generation seed; change reloads.' },
+  { path: 'scene.seed', type: FieldType.String, cls: 'static', desc: 'Procedural generation seed; change reloads. Must not be empty or contain "?" or whitespace.' },
   { path: 'scene.startNode', type: FieldType.Integer, cls: 'static', min: 0, desc: 'Where along the route the drive begins.' },
   { path: 'scene.sceneName', type: FieldType.Enum, cls: 'static', values: SCENES, desc: 'Whole-world swap, baked at generation.' },
   { path: 'scene.topography', type: FieldType.Enum, cls: 'static', values: TOPOGRAPHIES, desc: 'Height/road-width profile, baked into terrain.' },
@@ -91,6 +106,14 @@ const FIELDS = [
   { path: 'scene.weatherIndex', type: FieldType.Integer, cls: 'both', min: 0, desc: 'Raw index into the active skin\'s weather list (advanced); prefer scene.timeOfDay + scene.weather. On Hills this is timeIdx*4 + weatherIdx.' },
   { path: 'scene.dayNightCycle', type: FieldType.Enum, cls: 'both', values: [0, 1, 2, 3], labels: DAY_NIGHT_SECONDS.map((s) => (s ? s + 's' : 'off')), desc: 'Day-night cycle length index (auto-advances time of day when on).' },
   { path: 'scene.antialias', type: FieldType.Boolean, cls: 'static', desc: 'Renderer init flag.' },
+
+  // --- world (worlds-plan.md §4.4) — delegated to window.WorldRoads ---
+  // The world.* keys given in one config.set call describe one world and
+  // replace any world staged before; they are checked together at stage time.
+  { path: 'world.kind', type: FieldType.Enum, cls: 'static', values: WORLD_KIND_VALUES, desc: 'Kind of world: rural (native road), highway, suburban, urban, map or test. See world.list() for what this build can load.' },
+  { path: 'world.test', type: FieldType.String, cls: 'static', desc: 'Built-in test table (implies world.kind "test"); see world.list().tests.' },
+  { path: 'world.map', type: FieldType.String, cls: 'static', desc: 'Map world "<mapId>@<version>" (implies world.kind "map"); an unknown map answers unknown_map.' },
+  { path: 'world.spec', type: FieldType.String, cls: 'static', desc: 'Whole world as a spec string: rural, test:<name>, test:seg:<count>x<steer>,...[;lanes:...][;deco:...] or map:<mapId>@<version>. Overrides the other world.* keys.' },
 
   // --- lanes (3.1) — delegated to window.LaneRoads, live changes clamped ±1 ---
   { path: 'lanes', type: FieldType.Object, cls: 'both', desc: 'Lane layout { forward 1-5, backward 0-5, width 2.4-3.75|null }. Live changes clamp to ±1/direction.' },
@@ -186,8 +209,15 @@ function validateField(path, value) {
     case FieldType.Boolean:
       return { ok: true, value: !!value };
 
-    case FieldType.String:
-      return { ok: true, value: String(value) };
+    case FieldType.String: {
+      if (value == null || typeof value === 'object') return { ok: false, error: 'bad_value', path };
+      const s = String(value);
+      if (path === 'scene.seed') {
+        const problem = seedProblem(s);
+        if (problem) return { ok: false, error: 'bad_value', path, message: problem };
+      }
+      return { ok: true, value: s };
+    }
 
     case FieldType.Integer:
     case FieldType.Float: {
@@ -508,8 +538,29 @@ function snapshot() {
       hideMenu: (typeof window !== 'undefined' && window.PromptDriveHideMenu)
         ? window.PromptDriveHideMenu.state() : false,
     },
+    world: worldSnapshot(),
     console: consoleSnapshot(),
   };
+}
+
+// World state for get(): what this page runs, what the next load runs and
+// what is staged; null when world.js is not loaded.
+function worldSnapshot() {
+  const wr = worldRoads();
+  if (!wr) return null;
+  try {
+    return {
+      active: wr.active(),
+      stored: wr.spec(),
+      pending: _pendingWorld ? wr.spec(_pendingWorld) : null,
+    };
+  } catch (_e) {
+    return null;
+  }
+}
+
+function worldRoads() {
+  return typeof window !== 'undefined' && window.WorldRoads ? window.WorldRoads : null;
 }
 
 // Center-console state for get(); null until the sim has created the instance.
@@ -598,16 +649,19 @@ function encodeAtmosphereChange(sceneName, cur, axis, value) {
 
 // A guided world with a lane table stamps every node's lanes itself, so a
 // lane layout cannot reach its road (WorldRoads seam S3, worlds-plan.md WP5).
-// `which` is 'active' (this page) or 'stored' (the world the next load runs).
+// `which` is 'active' (this page) or 'stored' (the world the next load runs:
+// the staged world if there is one, else the stored one).
 // Returns a world_controlled error for `path`, or null when lanes are free.
 function laneWorldError(which, path) {
   try {
-    const wr = typeof window !== 'undefined' ? window.WorldRoads : null;
+    const wr = worldRoads();
     if (!wr) return null;
     let world = null;
     if (which === 'active') {
       const a = wr.active();
       if (a && a.lanes) world = a.id;
+    } else if (_pendingWorld) {
+      if (wr.stampsLanes(_pendingWorld)) world = wr.spec(_pendingWorld);
     } else if (wr.stampsLanes && wr.stampsLanes()) {
       world = wr.spec();
     }
@@ -772,10 +826,63 @@ function setDynamic(partial) {
 
 // --- static config staging + apply ------------------------------------------
 const _pending = {};
+// Canonical world config staged by the world.* keys (WorldRoads.check), or
+// null. Committed with WorldRoads.set on apply.
+let _pendingWorld = null;
+
+const WORLD_PATHS = ['world.kind', 'world.test', 'world.map', 'world.spec'];
+
+// The world.* keys of one config.set call describe one world: validate them
+// together and stage the canonical config, replacing any world staged before.
+// Every given key gets the same verdict (an error carries the world's code:
+// unknown_map, kind_unavailable, unknown_test, bad_spec, ...).
+function stageWorld(partial, results) {
+  const given = WORLD_PATHS.filter((p) => Object.prototype.hasOwnProperty.call(partial, p));
+  if (!given.length) return;
+  const all = (r) => { for (const p of given) results[p] = Object.assign({}, r, { path: p }); };
+  const vals = {};
+  for (const p of given) {
+    const v = validateField(p, partial[p]);
+    if (!v.ok) {
+      all(err('bad_value', { message: 'world not staged: ' + p + ' is not valid' }));
+      results[p] = v;
+      return;
+    }
+    vals[p] = v.value;
+  }
+  const wr = worldRoads();
+  if (!wr || !wr.check) { all(err('unavailable', { message: 'world layer not loaded (static/js/world.js)' })); return; }
+  let input;
+  if (given.indexOf('world.spec') >= 0) {
+    if (given.length > 1) { all(err('bad_config', { message: 'world.spec describes the whole world; give it alone' })); return; }
+    input = vals['world.spec'];
+  } else {
+    const kind = vals['world.kind'] != null ? vals['world.kind']
+      : vals['world.test'] != null ? 'test'
+        : vals['world.map'] != null ? 'map' : undefined;
+    input = { kind };
+    if (vals['world.test'] != null) input.test = vals['world.test'];
+    if (vals['world.map'] != null) input.map = vals['world.map'];
+  }
+  const res = wr.check(input);
+  if (!res.ok) { all(err(res.code || 'bad_value', { message: res.message })); return; }
+  for (const p of WORLD_PATHS) delete _pending[p];
+  _pendingWorld = res.value;
+  const extra = { staged: true, world: res.spec };
+  // Lanes staged before this world would be ignored by its lane table.
+  if (res.lanes && _pending.lanes) extra.warning = 'the staged lanes are ignored: ' + res.spec + ' sets the lanes of every road node';
+  for (const p of given) {
+    _pending[p] = vals[p];
+    results[p] = ok(vals[p], extra);
+  }
+}
 
 function stageStatic(partial) {
   const results = {};
+  if (partial == null || typeof partial !== 'object') return results;
+  stageWorld(partial, results);
   for (const path in partial) {
+    if (WORLD_PATHS.indexOf(path) >= 0) continue; // staged together above
     const f = FIELD_BY_PATH[path];
     if (!f) { results[path] = err('unknown_key', { path }); continue; }
     const v = validateField(path, partial[path]);
@@ -830,6 +937,13 @@ function commitStagedField(path, value) {
     return false;
   }
   if (path.indexOf('metrics.') === 0) return true; // handled by the metrics namespace directly
+
+  // The world.* keys stage one canonical world; storing it is idempotent.
+  if (WORLD_PATHS.indexOf(path) >= 0) {
+    const wr = worldRoads();
+    if (!wr || !_pendingWorld) return false;
+    return !!wr.set(_pendingWorld).ok;
+  }
 
   // Atmosphere axes are desugared to scene.skin + scene.weatherIndex at stage
   // time (stageStatic), which persist on their own; nothing to write here.
@@ -899,20 +1013,52 @@ function progressNodeKey() {
   const sceneName = pick('scene.sceneName', 'config-scene-name', 'Hills');
   const topography = pick('scene.topography', 'config-scene-topography', 'normal');
   // Guided worlds save progress under their own key (WorldRoads seam S6). The
-  // next load runs the stored world, so use its suffix; rural has none.
+  // next load runs the staged world, else the stored one; rural has none.
   let world = '';
   try {
-    const wr = typeof window !== 'undefined' ? window.WorldRoads : null;
-    const s = wr && wr.progressSuffix ? wr.progressSuffix() : '';
+    const wr = worldRoads();
+    const s = wr && wr.progressSuffix ? (_pendingWorld ? wr.progressSuffix(_pendingWorld) : wr.progressSuffix()) : '';
     if (typeof s === 'string') world = s;
   } catch (_e) {}
   return seed + '_' + sceneName + '_' + topography + world + '_node';
+}
+
+// Drop the engine's own query overrides for fields this apply commits: the
+// engine prefers ?seed=, ?node= and ?topo= over localStorage, so a stale one
+// would undo the staged value on the reload (and keep a bad seed stuck).
+const QUERY_OVERRIDES = { 'scene.seed': 'seed', 'scene.startNode': 'node', 'scene.topography': 'topo' };
+function dropQueryOverrides(applied) {
+  try {
+    if (typeof window === 'undefined' || !window.history || !window.history.replaceState) return [];
+    const url = new URL(window.location.href);
+    const dropped = [];
+    for (const path in QUERY_OVERRIDES) {
+      const name = QUERY_OVERRIDES[path];
+      if (Object.prototype.hasOwnProperty.call(applied, path) && url.searchParams.has(name)) {
+        url.searchParams.delete(name);
+        dropped.push(name);
+      }
+    }
+    if (dropped.length) window.history.replaceState(window.history.state, '', url.toString());
+    return dropped;
+  } catch (_e) {
+    return [];
+  }
+}
+
+function clearStaged() {
+  const cleared = Object.keys(_pending);
+  for (const k of cleared) delete _pending[k];
+  _pendingWorld = null;
+  return ok({ cleared });
 }
 
 function applyStatic(opts) {
   const mode = (opts && opts.mode) || 'reload';
 
   if (mode === 'ahead') {
+    // A world is read once per load: it cannot be built ahead of the car.
+    if (_pendingWorld) return err('requires_apply', { applyMode: 'reload', path: 'world', message: 'a staged world applies on reload' });
     // Lane-style rebuild-ahead — only lanes support it today.
     if (_pending.lanes && typeof window !== 'undefined' && window.LaneRoads) {
       const locked = laneWorldError('active', 'lanes');
@@ -950,8 +1096,9 @@ function applyStatic(opts) {
   if (!_pending['controls.autodrive']) {
     try { localStorage.removeItem('has-autodrive'); } catch (_e) {}
   }
+  const droppedQuery = dropQueryOverrides(applied);
   if (typeof location !== 'undefined') location.reload();
-  return ok({ mode: 'reload', applied, skipped });
+  return ok({ mode: 'reload', applied, skipped }, droppedQuery.length ? { droppedQuery } : undefined);
 }
 
 // --- telemetry ---------------------------------------------------------------
@@ -989,6 +1136,24 @@ function telemetryState() {
       out.lane = window.LaneRoads.applied ? window.LaneRoads.applied() : null;
     }
   } catch (_e) {}
+  // Road under the car: node index and the node's speed limit when a guided
+  // world stamps one. edge / name / junction / lat / lon stay null until map
+  // worlds carry a road network (worlds-plan.md WP15).
+  try {
+    const vn = h.roadState && h.roadState.vehicleNode;
+    if (vn) {
+      const vmax = typeof vn.vmax === 'number' && isFinite(vn.vmax) && vn.vmax > 0 ? vn.vmax : null;
+      out.road = {
+        node: vn.i,
+        edge: null,
+        name: null,
+        maxspeedKmh: vmax == null ? null : Math.round(vmax * 36) / 10,
+        junction: null,
+        lat: null,
+        lon: null,
+      };
+    }
+  } catch (_e) {}
   // Traffic summary: actor count + the ego's lead vehicle (gap in metres,
   // speed m/s), when traffic is active — the basis for THW/TTC-style measures.
   try {
@@ -1001,6 +1166,84 @@ function telemetryState() {
     }
   } catch (_e) {}
   return out;
+}
+
+// --- world position ------------------------------------------------------------
+// Where the car is along the road. The engine keeps 1 m sub-samples (ps) and
+// their unit normals (ns, pointing to the driver's right) on every node; the
+// nearest sample around the vehicle node, refined along its local tangent,
+// gives the route coordinate s = node + t and the signed lateral offset.
+function worldPosition() {
+  const b = typeof window !== 'undefined' ? window.PromptDriveBridge : null;
+  const h = b && b.handles;
+  const si = h && h.roadState;
+  const ego = h && h.ego;
+  if (!si || !si.vehicleNode || !ego || !ego.position) return err('not_ready', { message: 'the car is not on the road yet (await PromptDrive.ready)' });
+  const x = ego.position.x;
+  const z = ego.position.z;
+  let n = si.vehicleNode;
+  for (let k = 0; k < 4 && n.prev; k++) n = n.prev;
+  let best = Infinity;
+  let hit = null;
+  for (let k = 0; k < 10 && n; k++, n = n.next) {
+    const ps = n.ps;
+    const ns = n.ns;
+    if (!ps || !ns || !ps.length) continue;
+    for (let j = 0; j < ps.length; j++) {
+      const dx = x - ps[j].x;
+      const dz = z - ps[j].z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 < best) { best = d2; hit = { node: n, j }; }
+    }
+  }
+  const wr = worldRoads();
+  const live = wr && wr.live ? wr.live() : null;
+  const active = wr ? wr.active() : null;
+  const out = {
+    world: active ? active.id : 'rural',
+    kind: active ? active.kind : 'rural',
+    node: si.vehicleNode.i,
+    t: 0,
+    s: si.vehicleNode.i,
+    x,
+    y: ego.position.y,
+    z,
+    heading: ego.heading,
+    lateral: null,
+    onRoad: !!ego.onRoad,
+    routeEndNode: live ? live.routeEndNode : null,
+    onRunout: false,
+    edge: null,
+    lat: null,
+    lon: null,
+  };
+  if (hit) {
+    const nd = hit.node;
+    const ps = nd.ps;
+    const p = ps[hit.j];
+    const nrm = nd.ns[hit.j];
+    // Tangent from the neighbouring samples (across the node boundary).
+    const nextP = hit.j + 1 < ps.length ? ps[hit.j + 1] : (nd.next && nd.next.ps && nd.next.ps.length ? nd.next.ps[0] : null);
+    const prevP = hit.j > 0 ? ps[hit.j - 1] : (nd.prev && nd.prev.ps && nd.prev.ps.length ? nd.prev.ps[nd.prev.ps.length - 1] : null);
+    let along = 0;
+    const a = prevP || p;
+    const c = nextP || p;
+    const tx = c.x - a.x;
+    const tz = c.z - a.z;
+    const span = Math.sqrt(tx * tx + tz * tz);
+    if (span > 1e-9) {
+      const step = span / ((prevP ? 1 : 0) + (nextP ? 1 : 0) || 1);
+      along = ((x - p.x) * tx + (z - p.z) * tz) / span / (step > 1e-9 ? step : 1);
+      along = Math.max(-0.5, Math.min(0.5, along));
+    }
+    const s = nd.i + (hit.j + along) / ps.length;
+    out.node = Math.floor(s);
+    out.t = s - out.node;
+    out.s = s;
+    out.lateral = (x - p.x) * nrm.x + (z - p.z) * nrm.z;
+  }
+  if (out.routeEndNode != null) out.onRunout = out.s >= out.routeEndNode;
+  return ok(out);
 }
 
 function metricsSnapshot() {
@@ -1137,9 +1380,15 @@ const PromptDrive = {
 
   get: (path) => getPath(path),
 
+  // { engine: 'loading' | 'running' | 'error', attached, error } — answers
+  // while the engine is down, so a caller can tell a stuck sim from a slow one.
+  health: () => ok(engineHealth()),
+
   config: {
     set: (partial) => stageStatic(partial),
     pending: () => Object.assign({}, _pending),
+    // Drop everything staged (including a staged world) without applying it.
+    clear: () => clearStaged(),
     apply: (opts) => applyStatic(opts),
     // Bypass the "begin" splash on the next load: a static, remote-settable
     // launch option (read by autostart.js). Returns the resulting flag state.
@@ -1465,6 +1714,52 @@ const PromptDrive = {
     };
   })(),
 
+  // Guided worlds (window.WorldRoads, src/world/; worlds-plan.md §4.4). A world
+  // is read once per load: set() stores it for the next load, apply() commits
+  // anything staged and reloads (same as config.apply()). config.set with the
+  // world.* keys stages one instead. Works pre-launch, except position().
+  world: (() => {
+    const need = (fn) => (...args) => {
+      const wr = worldRoads();
+      if (!wr) return err('unavailable', { message: 'world layer not loaded (static/js/world.js)' });
+      try { return fn(wr, ...args); } catch (e) { return err('exception', { message: String((e && e.message) || e) }); }
+    };
+    const fail = (r) => err(r.code || 'bad_value', { message: r.message });
+    const noGeo = () => err('no_geo', { message: 'this world has no geographic reference; map worlds bring one (worlds-plan.md WP15)' });
+    return {
+      get: need((wr) => ok({
+        active: wr.active(),
+        stored: wr.get(),
+        storedSpec: wr.spec(),
+        pending: _pendingWorld ? wr.spec(_pendingWorld) : null,
+        error: wr.error(),
+        live: wr.live(),
+      })),
+      set: need((wr, input) => {
+        const r = wr.set(input);
+        return r.ok ? ok(r.value, { spec: wr.spec(), appliesOn: 'reload' }) : fail(r);
+      }),
+      reset: need((wr) => ok(wr.reset().value, { spec: 'rural', appliesOn: 'reload' })),
+      apply: need(() => applyStatic({ mode: 'reload' })),
+      check: need((wr, input) => {
+        const r = wr.check(input);
+        return r.ok ? ok(r.value, { spec: r.spec, id: r.id, guided: r.guided, lanes: r.lanes, deco: r.deco }) : fail(r);
+      }),
+      list: need((wr) => ok(wr.list())),
+      info: need((wr) => ok(Object.assign(wr.active(), {
+        segments: wr.segments(),
+        laneTable: wr.lanes(),
+        decoTable: wr.deco(),
+        terrainProfile: wr.terrain(),
+        live: wr.live(),
+        error: wr.error(),
+      }))),
+      position: () => worldPosition(),
+      toLocal: () => noGeo(),
+      toWgs84: () => noGeo(),
+    };
+  })(),
+
   // Driving-metrics selection (which families/metrics are computed). Works live
   // and pre-launch (staged to localStorage the metrics subsystem reads on load).
   metrics: {
@@ -1574,6 +1869,64 @@ if (typeof window !== 'undefined' && window.document) {
   window.document.addEventListener('keyup', handleRawKey);
 }
 
+// --- engine health -------------------------------------------------------------
+// The engine reports a failed load or generation only on screen ("Critical
+// Error", #game-error-title) and stops; the API keeps answering. Watch for that
+// screen so callers can tell and recover (config.set + config.apply).
+// An uncaught error before the engine attaches can leave the page blank with
+// no error screen; it is kept as loadError.
+let _simError = null;
+let _loadError = null;
+function engineHealth() {
+  const b = typeof window !== 'undefined' ? window.PromptDriveBridge : null;
+  const attached = !!(b && b.attached);
+  return {
+    engine: _simError ? 'error' : attached ? 'running' : 'loading',
+    attached,
+    error: _simError ? Object.assign({}, _simError) : null,
+    loadError: !attached && _loadError ? Object.assign({}, _loadError) : null,
+  };
+}
+if (typeof window !== 'undefined' && window.document && typeof setInterval === 'function') {
+  window.addEventListener('error', (e) => {
+    try {
+      if (window.PromptDriveBridge && window.PromptDriveBridge.attached) return;
+      if (!_loadError) _loadError = { message: String((e && e.message) || 'error') };
+    } catch (_e) {}
+  });
+  const simErrorWatch = setInterval(() => {
+    try {
+      const title = window.document.getElementById('game-error-title');
+      if (!title) return;
+      const msg = window.document.getElementById('game-error-message');
+      _simError = {
+        title: String(title.textContent || ''),
+        message: msg ? String(msg.textContent || '') : '',
+        at: (typeof performance !== 'undefined' ? performance.now() : 0) / 1000,
+      };
+      clearInterval(simErrorWatch);
+      if (window.PromptDriveBridge) window.PromptDriveBridge.emit('simError', Object.assign({}, _simError));
+    } catch (_e) {}
+  }, 1000);
+}
+
+// World events (worlds-plan.md §4.4), subscribed at load because the engine
+// generates road before it attaches. A guided world is ready once the car
+// sits on its road (WorldRoads 'attach', again after a regeneration); the
+// first unusable steer arrives as worldError; the car passing the last table
+// node as worldRouteEnd.
+if (typeof window !== 'undefined' && window.PromptDriveBridge && worldRoads() && worldRoads().on) {
+  const wr = worldRoads();
+  const b = window.PromptDriveBridge;
+  wr.on('attach', (desc) => b.emit('worldReady', desc));
+  wr.on('steerError', (e) => b.emit('worldError', Object.assign({
+    kind: 'steer',
+    code: 'bad_steer',
+    message: 'unusable steer for node ' + e.node + ' (' + e.detail + '); the road continues straight',
+  }, e)));
+  wr.on('routeEnd', (e) => b.emit('worldRouteEnd', e));
+}
+
 // Resolve `ready` and start a throttled telemetry tick once handles attach.
 if (typeof window !== 'undefined' && window.PromptDriveBridge) {
   window.PromptDriveBridge.whenAttached(() => {
@@ -1582,6 +1935,16 @@ if (typeof window !== 'undefined' && window.PromptDriveBridge) {
     window.PromptDriveBridge.on('cameraChange', (mode) => {
       window.PromptDriveBridge._lastCamera = normalizeCameraKey(mode);
     });
+    // The rural road is ready when the engine attaches; a ?world= / ?map= the
+    // facade refused is reported once a client can be listening.
+    const wr = worldRoads();
+    if (wr && wr.on) {
+      const b = window.PromptDriveBridge;
+      const active = wr.active();
+      if (!active.guided) b.emit('worldReady', active);
+      const bootErr = wr.error();
+      if (bootErr) b.emit('worldError', Object.assign({ kind: 'rejected' }, bootErr));
+    }
     // ~10 Hz tick — only does work while someone is listening for 'tick'.
     setInterval(() => {
       const b = window.PromptDriveBridge;

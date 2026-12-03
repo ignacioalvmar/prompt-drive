@@ -1,6 +1,6 @@
 # Worlds plan — highway, suburban, urban and OpenStreetMap map worlds
 
-**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 onward not started.
+**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 onward not started.
 **Audience:** AI coding agents implementing and verifying the work packages in §6. Every claim is anchored to a file (and line where load-bearing). `D` = `src-extracted/deobfuscated.js`. Verify anchors before patching — line numbers drift.
 
 Companion docs: [`AGENTS.md`](AGENTS.md) (build pipeline, extension pattern, engine symbol map), [`API.md`](API.md) (integration API), [`docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md`](docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md) (content packs; names `wgs84` / OSM as the future extension point).
@@ -294,11 +294,12 @@ Sizes are T-shirt sizes. Every WP ends with `npm run build`, the tests, and the 
 - **Acceptance:** an urban flag gives zero walls, signs, trees and grass inside the footprint; rural worlds are unchanged.
 - **Note from WP5:** drystone walls (`getDistFromGradient` = `Yt + 1`, D:6151), their caps (`Yt + 1.1`, D:6114) and the wall segment distance (`Lo = Yt + 1.25`, fixed at 4.25 m when the module loads, D:9775) use the global half-width, not the node's `w`. On a stamped section wider than the topography's road (a 2+2 at 6.4 m) a drystone wall would stand inside the carriageway, and traffic clamps to `rWallDist`. A check after loading `test:lanes` found no drystone segment near the car, but walls were not watched during the drives. The same holds for rural multi-lane roads today. S5 must place walls from the node's `w`.
 
-### WP7 — API and panel — **M**
+### WP7 — API and panel — **M** — done (J)
 
 - **Goal:** §4.4.
 - **Files (modified):** `src/api/config.js`, `src/api/PromptDriveApi.js`, `api-test.html`, `API.md`, `README.md`. **New:** `src/world/WorldPanel.js`. **Depends on:** WP3.
 - **Acceptance:** `PromptDrive.config.set({ 'world.kind': 'highway' })` + `apply()` loads the world; `PromptDrive.world.position()` is correct; unknown map returns `unknown_map` at stage time; the `api-test.html` map controls (§4.4) load a chosen seed and world in one click, and recover a sim stuck on "Critical Error".
+- **Note:** highway ships in WP9/WP10, so `world.kind: 'highway'` answers `kind_unavailable` at stage time; the same staging and apply path was verified with test worlds (J.3).
 
 ### WP8 — Scenery base — **M**
 
@@ -874,3 +875,87 @@ Done on 2026-12-03, same harness and settings as Appendix E (seed `3b2f86cd`).
 - A saved-progress key set before a reload is overwritten when the page unloads. Set it from a `pagehide` / `beforeunload` listener added after the game's.
 - The rural hashes are taken when loading completes (head 0, tail 2001). Once the pump runs on, the tail grows to 2005 and node heights near the old tail change, so pause the pump on "Loading complete" before hashing.
 - The wall controller's staged segment lists can hold entries without a start node; skip them when sampling.
+
+## Appendix J — WP7 results
+
+Done on 2026-12-03, same harness as Appendix E. The main bundle is unchanged: WP7 adds no engine patch.
+
+### J.1 What changed
+
+**Config domain** (`src/api/config.js`, `src/api/PromptDriveApi.js`):
+
+- Static keys `world.kind` (`rural | highway | suburban | urban | map | test`), `world.test` (implies `test`), `world.map` (`<mapId>@<version>`, implies `map`) and `world.spec` (the whole spec string, given alone). The keys of one `config.set` call describe one world: they are validated together at stage time by `WorldRoads.check`, every given key gets the same verdict, and a new world replaces any staged before. Errors carry the world's own code (`unknown_map`, `kind_unavailable`, `unknown_test`, `bad_spec`, `bad_config`, …).
+- `config.apply()` commits the staged world through `WorldRoads.set`. The saved-progress key and `scene.startNode` follow the staged world. `config.apply({ mode: 'ahead' })` with a world staged answers `requires_apply`. Staging a world with a lane table after staged `lanes` adds a `warning`; staging `lanes` after it answers `world_controlled`.
+- `config.clear()` drops everything staged.
+- `scene.seed` is refused at stage time when the engine would refuse it (empty, `?`, whitespace), with a `message`.
+- The engine prefers `?seed=`, `?node=` and `?topo=` over `localStorage` (D:2753, D:13172), so a stale query parameter undid a staged seed on the reload and kept a bad seed stuck. `config.apply()` now removes the parameters of the fields it commits (`history.replaceState`) and lists them in `droppedQuery`.
+- `get()` gains `world: { active, stored, pending }`.
+
+**`PromptDrive.world`**: `get`, `set`, `reset`, `apply`, `check`, `list`, `info`, `position`, `toLocal`, `toWgs84`. It does not touch `content.map.*`. `position()` finds the nearest 1 m road sub-sample (`ps`) over the car's node −4 … +5, refines it along the local tangent (±½ sample) and returns `node`, `t`, `s = node + t`, `x, y, z`, `heading`, `lateral` (along `ns`, + = driver's right), `onRoad`, `routeEndNode`, `onRunout`, and `edge`, `lat`, `lon` as `null`.
+
+**Telemetry** `road = { node, edge, name, maxspeedKmh, junction, lat, lon }`: `node` and `maxspeedKmh` (from the node's `vmax`, else `null`) are live; the rest stay `null` until map worlds.
+
+**Events**: `worldReady` (rural: on attach; guided: on `WorldRoads` `attach`), `worldError` (`kind: 'rejected'` for a refused `?world=` / `?map=`, emitted on attach; `kind: 'steer'`, `code: 'bad_steer'` for the first unusable steer, from the new `WorldRoads` `steerError` event), `worldRouteEnd`.
+
+**Engine health**: `PromptDrive.health()` → `{ engine: 'loading' | 'running' | 'error', attached, error, loadError }`. A 1 s watch spots the engine's error screen (`#game-error-title`), records title and message, emits `simError` once and stops. `loadError` keeps the first uncaught page error before the engine attaches.
+
+**Facade** (`src/world/`): `map:<mapId>@<version>` specs and `?map=` (short for `?world=map:…`; with both, `?map=` is ignored and logged). `WORLD_MAPS` is empty, so every map answers `unknown_map`, which also points to `content.map.apply` for content maps on the native road. `WorldRoads.check(spec)` validates without storing; `list()` gains `maps`; `set` / `reset` also drop `?map=`.
+
+**Panel** (`src/world/WorldPanel.js`, bundled before `WorldRoads.js`, names prefixed `WP_` / `wp`): a **world** section in the settings sidebar with the running world, a kind picker for the next load (kinds this build cannot load greyed out, "(later)"), the test tables plus a custom spec field with live validation, **Load world** and **Back to rural**, and a note when the stored world differs from the running one or a `?world=` was refused. Keys typed in the section do not reach the game.
+
+**Test console** (`api-test.html`): a **Map & world** group (seed with a random button, start node, road complexity, world: keep / rural / test table / custom spec / map, with highway, suburban and urban greyed out), **Load map now** (`config.clear`, `config.set` of these fields only, `config.apply`; a rejected field is shown and nothing reloads), **Recover** (rural, Hills, `normal`, a new random seed, start node 0), **World info**, **Position**, and a line with the running world. The other launch fields moved to a **Launch** group. The console counts the sim as reachable when it answers at all (any reply but a timeout), polls `health()` every 3 s, and shows `sim error: use Recover` or `sim answers, engine not running` in the badge. Telemetry rows for the road node and its limit.
+
+**Tests**: `test/world/api.test.js` (10 tests: the built `world.js` and `api.js` in one VM with a stub bridge) covers staging and apply (stored config, progress key, `droppedQuery`), `world.spec` alone, error codes, seed refusal, lanes against a lane-stamping world, `config.clear`, calls before attach, `position()` on a synthetic road (including across a node boundary), telemetry `road`, the events and `get('world')`. `test/world/facade.test.js` gains the map cases, `check()`, `?map=` and the `steerError` event.
+
+### J.2 Acceptance
+
+| Criterion | Result |
+| --- | --- |
+| `config.set({ 'world.kind': … })` + `apply()` loads the world | **Pass with a test world.** `config.set({ 'world.kind': 'test', 'world.test': 'basic' })` + `apply()` reloaded into `test:basic` (162 nodes, gentle terrain). `'highway'` answers `kind_unavailable` at stage time until WP9/WP10 |
+| `world.position()` correct | **Pass** (J.3) |
+| Unknown map → `unknown_map` at stage time | **Pass.** `config.set({ 'world.map': 'ingolstadt-01@2027.01' })` → `unknown_map` on path `world.map`; nothing staged |
+| Console loads a chosen seed and world in one click | **Pass.** World = test, table = lanes, random seed, *Load map now*: the sim reloaded into `test:lanes` on seed `2ffe77e8`, `health()` running, badge `live feed ✓`, running-world line updated |
+| Console recovers a sim stuck on "Critical Error" | **Pass.** See J.3 |
+
+### J.3 Verification in the browser
+
+| Check | Result |
+| --- | --- |
+| Stage-time refusals | `world.map` unknown → `unknown_map`; `world.kind: 'highway'` → `kind_unavailable`; `scene.seed: 'a b'` → `bad_value` "a seed must not contain spaces"; `pending()` stays empty after each |
+| `position()` over an autopilot drive on `test:basic` to node 175 (4,842 frames) | Against an independent projection onto the node polyline: max \|Δs\| 0.0051 node, max \|Δlateral\| 0.019 m. `ns` matches the polyline's right normal (min dot 0.9991). `node` = `live().vehicleIndex` in 4,839 frames (±1 at node boundaries in 3). `onRunout` false before node 162 and true after. Mean lateral −1.42 m (left-hand traffic). 0 off-road frames, 0 NaN |
+| `worldRouteEnd` | Fired once: `{ world: 'test:basic', node: 162, routeEndNode: 162 }` |
+| `worldReady` | Logged by the console for `test:basic` and for rural |
+| Real "Critical Error" | Reproduced by making the world's grid and scene loaders throw, then changing the topography live. `health()` went from `running` to `error` (title "Critical Error", the engine's message); the console logged `simError` and showed `sim error: use Recover`. *Load map now* (test:lanes, random seed) loaded a working sim from there |
+| Blank-page failure | A bogus stored topography on the rural road throws at engine init (uncaught `TypeError`), with no error screen and no attach. The console showed `sim answers, engine not running`; *Recover* reloaded into rural, Hills, `normal`, a new seed, node 0, and loading completed |
+| Panel | Injected into a `.settings-input-list`; highway, suburban, urban and map greyed out; test tables and custom spec listed; an invalid custom spec shows the `bad_table` message and disables **Load world**, a valid one enables it; a keydown in the spec field does not reach `document` |
+| Rural unchanged | Seed `b4e6eba7`, no world: `content.map.check('synth-town-01', '2026.11')` → `map_pending` right after load, then `{ ok: true }` within 262 ms |
+| Build and tests | `npm run build` (only `api.js` and `world.js` change; the main bundle is byte-identical); `test:world` 75 (13 new), `test:build` 6, `test:content` 35, all pass |
+
+### J.4 Changes from the plan
+
+1. **Highway is not loadable yet**, so the first acceptance criterion was checked with test worlds; `highway` answers `kind_unavailable` (as do `suburban` and `urban`).
+2. **Two more keys**: `world.test` and `world.spec`, so the API reaches every world the facade can load. `world.kind` also takes `test`.
+3. **`worldEdge` is not emitted.** There are no edges until map worlds carry a road network (WP15); the same holds for `road.edge` / `name` / `junction` / `lat` / `lon` and `position().edge` / `lat` / `lon`.
+4. **`toLocal` / `toWgs84` answer `no_geo`.** No world has a geographic reference yet; map worlds bring one.
+5. **`scene.startNode` is not clamped to the route.** Every route ends in an endless run-out, so every node exists; the start node is kept per world.
+6. **The panel adds a world section; it does not replace the engine's scene menu.** Seed and road complexity stay where they are. Taking them over can come with the WP16 picker.
+7. **Added:** `config.clear()`, `world.check()`, `health()` and `simError`, query-parameter dropping on apply (`droppedQuery`), and `WorldRoads` `steerError`. The console needed the health check: after a Critical Error the API keeps answering and the last telemetry stays in place, so the console showed `live feed ✓` on a dead sim.
+
+### J.5 Not verified
+
+- Screenshots of the panel in the game sidebar and of the console; both were checked through the DOM.
+- The `postMessage` and WebSocket transports with `world.*` and the world events; only the in-page facade and the console's `BroadcastChannel` were used.
+- `worldError` in the browser: the steer and rejected forms are covered by unit tests only.
+- `position()` on multi-lane roads and tight turns: only `test:basic` was driven.
+- A `?world=` refused at load, shown in the panel's note.
+
+### J.6 Pre-existing findings (not WP7)
+
+1. **A bogus stored topography breaks the rural road** with an uncaught error at init and a blank page, not the error screen (J.3). A guided world is not affected (S4 replaces the terrain). `health().loadError` records it; the console's *Recover* fixes it.
+2. **A weather index past the skin's list is stored and tolerated** (99 loaded without an error).
+
+### J.7 Harness notes
+
+- To reproduce "Critical Error": replace `PromptDriveBridge.handles.world.{farGridLoader, nearGridLoader, postGridLoader, sceneLoader}` with functions that throw, then `handles.sceneConfig.set('topography', …)`; the error screen appears within a few seconds.
+- Restore `localStorage` from a non-engine page on the same origin (e.g. `/README.md`) after closing the engine tab: the engine writes saved progress when its page unloads.
+- The Browser `navigate` tool sometimes fails with a "denied or failed" error page; retrying works.
