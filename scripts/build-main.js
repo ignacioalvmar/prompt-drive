@@ -4,6 +4,9 @@
  */
 const fs = require('fs');
 const path = require('path');
+// Every patch below goes through replaceOnce, which fails the build when its
+// anchor is missing or matches more than once (scripts/lib/replace-once.js).
+const { replaceOnce } = require('./lib/replace-once');
 
 const root = path.join(__dirname, '..');
 const sourcePath = path.join(root, 'src-extracted/deobfuscated.js');
@@ -13,13 +16,6 @@ const outPath = path.join(root, 'static/js/main.ca6b3355.chunk.js');
 // `\n`, so a CRLF checkout (e.g. Windows with core.autocrlf=true) would
 // otherwise fail to match every multi-line anchor.
 let src = fs.readFileSync(sourcePath, 'utf8').replace(/\r\n/g, '\n');
-
-function replaceOnce(haystack, needle, replacement, label) {
-  if (!haystack.includes(needle)) {
-    throw new Error(`Patch failed: could not find anchor for "${label}"`);
-  }
-  return haystack.replace(needle, replacement);
-}
 
 // --- Patch: throttleDisplay in VehicleController constructor ---
 src = replaceOnce(
@@ -1391,6 +1387,229 @@ src = replaceOnce(
         }
       });`,
   'driverless autopilot on load',
+);
+
+// ---------------------------------------------------------------------------
+// Guided worlds (window.WorldRoads, src/world/ -> static/js/world.js).
+// See worlds-plan.md §4.3. The engine keeps its single linked-list road; when
+// a world is active the midline generator takes its steering scalar from
+// WorldRoads instead of the heightmap feelers. With no world active every
+// patch below is a no-op, so pinned map geometry is unchanged.
+// ---------------------------------------------------------------------------
+
+// --- Patch: WorldRoads helpers, shared by the seams below. Every helper is
+// guarded so a missing or throwing facade can never break generation. ---
+src = replaceOnce(
+  src,
+  `  const laneNextWidth = prevW => {`,
+  `  const WR_get = () => {
+    try {
+      return typeof window !== "undefined" && window.WorldRoads ? window.WorldRoads : null;
+    } catch (wrErr) {
+      return null;
+    }
+  };
+  // True when a guided world drives the midline. Constant for a session.
+  const WR_on = () => {
+    try {
+      const wr = WR_get();
+      return !!(wr && wr._on && wr._on());
+    } catch (wrErr) {
+      return false;
+    }
+  };
+  // Steer that creates node k + 1. Non-finite values fall back to straight so
+  // a bad table can never produce a NaN node (which stalls the whole world).
+  // The first bad steer is logged; the facade counts all of them.
+  let WR_steerWarned = false;
+  const WR_badSteer = (k, detail) => {
+    if (!WR_steerWarned) {
+      WR_steerWarned = true;
+      console.warn("WorldRoads: non-finite steer for node " + (k + 1) + " (" + detail + "); continuing straight");
+    }
+    try {
+      const wr = WR_get();
+      if (wr && wr._engineSteerError) wr._engineSteerError(k, detail);
+    } catch (wrErr) {}
+  };
+  const WR_steer = k => {
+    let v;
+    try {
+      v = WR_get()._steer(k);
+    } catch (wrErr) {
+      WR_badSteer(k, wrErr && wrErr.message ? wrErr.message : wrErr);
+      return 0;
+    }
+    if (typeof v === "number" && isFinite(v)) return Math.max(-2.5, Math.min(2.5, v));
+    WR_badSteer(k, v);
+    return 0;
+  };
+  // Saved-progress key suffix (seam S6). Empty for the native rural road, so
+  // native keys are unchanged; a guided world never resumes a rural drive.
+  const WR_suffix = () => {
+    try {
+      const wr = WR_get();
+      const s = wr && wr._on && wr._on() && wr._suffix ? wr._suffix() : "";
+      return typeof s === "string" ? s : "";
+    } catch (wrErr) {
+      return "";
+    }
+  };
+  // Per-frame follow-up (seam S7), beside trafficTick. Attaches lazily once the
+  // car sits on a node, like RoadTraffic.
+  let WR_attached = false;
+  const WR_tick = dt => {
+    if (!WR_on()) return;
+    try {
+      const wr = WR_get();
+      if (!WR_attached) {
+        if (!si || !si.vehicleNode) return;
+        WR_attached = true;
+        if (wr._engineAttach) wr._engineAttach({ roadState: si, ego: Ae, sceneConfig: jh });
+      }
+      if (wr._engineUpdate) wr._engineUpdate(dt);
+    } catch (wrErr) {}
+  };
+  // The engine is rebuilding the road (seam S7).
+  const WR_reset = () => {
+    if (!WR_on()) return;
+    WR_attached = false;
+    try {
+      const wr = WR_get();
+      if (wr._engineReset) wr._engineReset();
+    } catch (wrErr) {}
+  };
+  // Pose { x, z, a } of node 0, or null to keep the engine's own origin.
+  const WR_pose0 = () => {
+    try {
+      const wr = WR_get();
+      const p = wr && wr._on && wr._on() && wr._pose0 ? wr._pose0() : null;
+      return p && isFinite(p.x) && isFinite(p.z) && isFinite(p.a) ? p : null;
+    } catch (wrErr) {
+      return null;
+    }
+  };
+  const laneNextWidth = prevW => {`,
+  'WorldRoads helpers',
+);
+
+// --- Patch (seam S1, open): in a guided world skip the native steering
+// decision: heightmap contour following, slope limits, the pull back to the
+// start heading, the turn trackers that retract the tail, and bridging. The
+// feelers above this point still run, so gradLat / gradLon stay meaningful. ---
+src = replaceOnce(
+  src,
+  `      cl.gradLon /= dl;
+      cl.bT = 0;
+      if (cl.feelDif !== 0) {`,
+  `      cl.gradLon /= dl;
+      cl.bT = 0;
+      if (!WR_on()) {
+      if (cl.feelDif !== 0) {`,
+  'WorldRoads guided steer (open)',
+);
+
+// --- Patch (seam S1, close): take the steer from the world instead. The
+// common tail below turns it into a node exactly as it does for a native
+// steer, so every node invariant (a, da, t, c, n) holds by construction. ---
+src = replaceOnce(
+  src,
+  `      if (this.isStraight) {
+        cl.bT = 0;
+      }
+      this.prevT = cl.bT;`,
+  `      if (this.isStraight) {
+        cl.bT = 0;
+      }
+      } else {
+        cl.bT = WR_steer(si.tail.i);
+      }
+      this.prevT = cl.bT;`,
+  'WorldRoads guided steer (close)',
+);
+
+// --- Patch (seam S2): node 0 sits at the world's origin. This also bypasses
+// the native search loop, which never terminates on terrain below 20 m. ---
+src = replaceOnce(
+  src,
+  `    getOriginPose(e = 0) {
+      let t = new window.alea(Ze);`,
+  `    getOriginPose(e = 0) {
+      const wrPose = WR_pose0();
+      if (wrPose) {
+        this.vehicleOrigin.set(wrPose.x, this.getHeightAt(wrPose.x, wrPose.z), wrPose.z);
+        return this.vehicleOrigin;
+      }
+      let t = new window.alea(Ze);`,
+  'WorldRoads origin',
+);
+
+// --- Patch (seam S2): node 0 takes the world's initial heading. ---
+src = replaceOnce(
+  src,
+  `        a: Math.PI / 2,
+        da: 0,
+        t: 0,`,
+  `        a: WR_pose0() ? WR_pose0().a : Math.PI / 2,
+        da: 0,
+        t: 0,`,
+  'WorldRoads initial heading',
+);
+
+// --- Patch (seam S6): saved progress is keyed per world. Without this a
+// guided drive saves under the rural key and the next rural load on that seed
+// resumes mid-road (Appendix E.10). Rural keys are unchanged. ---
+src = replaceOnce(
+  src,
+  `    getConfigKey() {
+      return this.value.seed + "_" + this.value.sceneName + "_" + this.value.topography;
+    }`,
+  `    getConfigKey() {
+      return this.value.seed + "_" + this.value.sceneName + "_" + this.value.topography + WR_suffix();
+    }`,
+  'WorldRoads progress key',
+);
+
+// --- Patch (seam S6): fastest-mile records are per topography and assume the
+// native road. A guided world neither breaks personal records nor submits to
+// the leaderboard. ---
+src = replaceOnce(
+  src,
+  `    checkRecordBreak(e, t, i) {
+      return !(e < 1) &&`,
+  `    checkRecordBreak(e, t, i) {
+      return !WR_on() && !(e < 1) &&`,
+  'WorldRoads record gate',
+);
+src = replaceOnce(
+  src,
+  `    submitRecord(e, t, i, s, n = "Anonymous") {
+      if (Wh.value) {`,
+  `    submitRecord(e, t, i, s, n = "Anonymous") {
+      if (Wh.value && !WR_on()) {`,
+  'WorldRoads leaderboard gate',
+);
+
+// --- Patch (seam S7): follow the drive every frame, beside the traffic tick
+// (inside the same try / catch as the rest of the update). ---
+src = replaceOnce(
+  src,
+  `        trafficTick(e, this.vehicleController);`,
+  `        trafficTick(e, this.vehicleController);
+        WR_tick(e);`,
+  'WorldRoads tick',
+);
+
+// --- Patch (seam S7): the road is being regenerated (seed, topography or
+// scene change); the facade re-attaches when the car is placed again. ---
+src = replaceOnce(
+  src,
+  `    pregenerate() {
+      d.set(true);`,
+  `    pregenerate() {
+      d.set(true);
+      WR_reset();`,
+  'WorldRoads reset',
 );
 
 fs.writeFileSync(outPath, src);

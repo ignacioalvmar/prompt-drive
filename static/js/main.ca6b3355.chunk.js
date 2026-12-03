@@ -3465,6 +3465,93 @@
   // Per-node spawn width at the (distant) midline frontier: just the current
   // target. Near-car tapers are handled by laneRestampAhead when the config
   // changes; between changes the config is stable so the frontier matches.
+  const WR_get = () => {
+    try {
+      return typeof window !== "undefined" && window.WorldRoads ? window.WorldRoads : null;
+    } catch (wrErr) {
+      return null;
+    }
+  };
+  // True when a guided world drives the midline. Constant for a session.
+  const WR_on = () => {
+    try {
+      const wr = WR_get();
+      return !!(wr && wr._on && wr._on());
+    } catch (wrErr) {
+      return false;
+    }
+  };
+  // Steer that creates node k + 1. Non-finite values fall back to straight so
+  // a bad table can never produce a NaN node (which stalls the whole world).
+  // The first bad steer is logged; the facade counts all of them.
+  let WR_steerWarned = false;
+  const WR_badSteer = (k, detail) => {
+    if (!WR_steerWarned) {
+      WR_steerWarned = true;
+      console.warn("WorldRoads: non-finite steer for node " + (k + 1) + " (" + detail + "); continuing straight");
+    }
+    try {
+      const wr = WR_get();
+      if (wr && wr._engineSteerError) wr._engineSteerError(k, detail);
+    } catch (wrErr) {}
+  };
+  const WR_steer = k => {
+    let v;
+    try {
+      v = WR_get()._steer(k);
+    } catch (wrErr) {
+      WR_badSteer(k, wrErr && wrErr.message ? wrErr.message : wrErr);
+      return 0;
+    }
+    if (typeof v === "number" && isFinite(v)) return Math.max(-2.5, Math.min(2.5, v));
+    WR_badSteer(k, v);
+    return 0;
+  };
+  // Saved-progress key suffix (seam S6). Empty for the native rural road, so
+  // native keys are unchanged; a guided world never resumes a rural drive.
+  const WR_suffix = () => {
+    try {
+      const wr = WR_get();
+      const s = wr && wr._on && wr._on() && wr._suffix ? wr._suffix() : "";
+      return typeof s === "string" ? s : "";
+    } catch (wrErr) {
+      return "";
+    }
+  };
+  // Per-frame follow-up (seam S7), beside trafficTick. Attaches lazily once the
+  // car sits on a node, like RoadTraffic.
+  let WR_attached = false;
+  const WR_tick = dt => {
+    if (!WR_on()) return;
+    try {
+      const wr = WR_get();
+      if (!WR_attached) {
+        if (!si || !si.vehicleNode) return;
+        WR_attached = true;
+        if (wr._engineAttach) wr._engineAttach({ roadState: si, ego: Ae, sceneConfig: jh });
+      }
+      if (wr._engineUpdate) wr._engineUpdate(dt);
+    } catch (wrErr) {}
+  };
+  // The engine is rebuilding the road (seam S7).
+  const WR_reset = () => {
+    if (!WR_on()) return;
+    WR_attached = false;
+    try {
+      const wr = WR_get();
+      if (wr._engineReset) wr._engineReset();
+    } catch (wrErr) {}
+  };
+  // Pose { x, z, a } of node 0, or null to keep the engine's own origin.
+  const WR_pose0 = () => {
+    try {
+      const wr = WR_get();
+      const p = wr && wr._on && wr._on() && wr._pose0 ? wr._pose0() : null;
+      return p && isFinite(p.x) && isFinite(p.z) && isFinite(p.a) ? p : null;
+    } catch (wrErr) {
+      return null;
+    }
+  };
   const laneNextWidth = prevW => {
     laneSync();
     return Yt;
@@ -13710,7 +13797,7 @@
       } catch (Cu) {}
     }
     getConfigKey() {
-      return this.value.seed + "_" + this.value.sceneName + "_" + this.value.topography;
+      return this.value.seed + "_" + this.value.sceneName + "_" + this.value.topography + WR_suffix();
     }
   }();
   var jh = Nh;
@@ -14262,7 +14349,7 @@
           x: 1,
           z: 0
         },
-        a: Math.PI / 2,
+        a: WR_pose0() ? WR_pose0().a : Math.PI / 2,
         da: 0,
         t: 0,
         c: new r.W(),
@@ -14422,6 +14509,7 @@
       cl.gradLon = (cl.feelAvg - cl.feelA) / cl.feelDist;
       cl.gradLon /= dl;
       cl.bT = 0;
+      if (!WR_on()) {
       if (cl.feelDif !== 0) {
         cl.bT = (cl.feelAvg - cl.feelA) / cl.feelDif;
       }
@@ -14729,6 +14817,9 @@
       }
       if (this.isStraight) {
         cl.bT = 0;
+      }
+      } else {
+        cl.bT = WR_steer(si.tail.i);
       }
       this.prevT = cl.bT;
       cl.bDir = si.tail.a - cl.bT * rl;
@@ -16720,6 +16811,11 @@
       return s || this.heightmap.getXZ(e.x, e.z, i);
     }
     getOriginPose(e = 0) {
+      const wrPose = WR_pose0();
+      if (wrPose) {
+        this.vehicleOrigin.set(wrPose.x, this.getHeightAt(wrPose.x, wrPose.z), wrPose.z);
+        return this.vehicleOrigin;
+      }
       let t = new window.alea(Ze);
       let i = 0 + e * 500;
       let s = e * 500;
@@ -17802,7 +17898,7 @@
       console.log("Got a new record!");
     }
     submitRecord(e, t, i, s, n = "Anonymous") {
-      if (Wh.value) {
+      if (Wh.value && !WR_on()) {
         Wh.value.emit("challengeRecord", {
           key: i,
           topography: e,
@@ -17853,7 +17949,7 @@
       }
     }
     checkRecordBreak(e, t, i) {
-      return !(e < 1) && (this.tr = t.personal[od.view.topography][od.view.vehicle], (e < this.tr || this.tr < 0) && (t.personal[od.view.topography][od.view.vehicle] = e, true));
+      return !WR_on() && !(e < 1) && (this.tr = t.personal[od.view.topography][od.view.vehicle], (e < this.tr || this.tr < 0) && (t.personal[od.view.topography][od.view.vehicle] = e, true));
     }
     updateFastestMile(e) {
       nd.live.value += e * 1000 / 1000;
@@ -21183,6 +21279,7 @@
     }
     pregenerate() {
       d.set(true);
+      WR_reset();
       el.sendUpdate("sceneConfigChange", {
         ...jh.value,
         initNode: jh.initialNode,
@@ -21543,6 +21640,7 @@
         this.camController.update(e);
         zl.update(e, t);
         trafficTick(e, this.vehicleController);
+        WR_tick(e);
       } catch (Cu) {
         console.error(Cu);
         this.onError(Cu.stack.toString());

@@ -54,6 +54,7 @@ mechanism as `LaneRoads`, `DrivingMetrics`, and `InstrumentCluster`.
   - [Cross-tab (`BroadcastChannel`)](#cross-tab-broadcastchannel)
   - [WebSocket (`src/api/socket.js`)](#websocket-srcapisocketjs)
   - [Auto-start (bypass the “begin” splash)](#auto-start-bypass-the-begin-splash)
+  - [Guided worlds (preview)](#guided-worlds-preview)
 - [Validation & error codes](#validation--error-codes)
 - [The test console (`api-test.html`)](#the-test-console-api-testhtml)
 - [Source & build](#source--build)
@@ -708,6 +709,9 @@ tool or task works. There is no default pack. Error codes: `bad_session_config`,
 `pack_unavailable`, `pack_mismatch`, `hash_mismatch`, `tools_version_unsupported`,
 `map_mismatch`, `map_not_loaded`, `map_start_offset`, `road_graph_missing`.
 `content.map.apply('synth-town-01')` stages the map's scene config (reload).
+Registry maps are pinned on the native road, so a [guided world](#guided-worlds-preview)
+gives `map_mismatch` (`expected world "rural"`), and `map.apply` switches the
+stored world back to rural before it reloads.
 Sessions start at the map's start node. `map_start_offset` means the sim resumed a
 previous drive mid-route instead of starting at the map's start node; the saved
 progress is reset when it is reported, so reloading and loading the session again
@@ -1135,6 +1139,41 @@ Default is **off**, so the normal app still shows the splash.
 > World generation is driven by `requestAnimationFrame`, which browsers pause in
 > hidden/background tabs. For headless automation, keep the page/tab in the
 > foreground (or use a headed browser context) so generation completes.
+
+### Guided worlds (preview)
+
+The road can follow a precomputed layout instead of the native rural generator
+(design: [`worlds-plan.md`](worlds-plan.md)). This build ships the mechanism
+and development steer tables; highway, suburban, urban and OpenStreetMap map
+worlds arrive later, and so does the `world.*` config domain on
+`PromptDrive`. Until then the facade is `window.WorldRoads`
+(`src/world/` → `static/js/world.js`).
+
+- **Query params:** `?world=rural`, `?world=test:<name>` (`basic`, `turns`,
+  `loop`, `long`) or `?world=test:seg:<count>x<steer>,…` (run-length steer
+  table; steer > 0 turns left by `steer × 0.463` rad per 10 m node, |steer| ≤
+  2.5, the first 6 steers must be 0). `&worldPose=x,z,heading` places node 0.
+  A valid `?world=` is persisted (`localStorage['pd-world-config']`) like
+  `?seed=`; an invalid one is logged and the stored world is kept.
+- **Script:** `WorldRoads.set('test:basic')` → `{ ok, value }` or
+  `{ ok:false, code, message }` (`bad_spec`, `unknown_kind`,
+  `kind_unavailable`, `unknown_test`, `bad_table`, `bad_pose`, `bad_config`),
+  then `WorldRoads.apply()` reloads. `WorldRoads.reset()` returns to rural.
+  `set`/`reset` also drop `?world=` from the address bar, so the reload is not
+  overridden by the old URL.
+- **Read:** `active()` (the world this page runs: `id`, `guided`, `nodes`,
+  `pose0`), `get()` (stored for the next load), `list()`, `segments()`,
+  `steerAt(k)`, `live()` (`vehicleIndex`, `routeEndNode`, `routeEnded`,
+  `steerErrors`), `error()`, `on('attach' | 'routeEnd' | 'reset', fn)`.
+- **Behaviour:** the steer table ends in an endless straight run-out;
+  `routeEnd` fires once when the car reaches the last table node. Saved
+  progress is kept per world (`<seed>_<scene>_<topo>_world-<id>_node`), and
+  `config.set({'scene.startNode': n})` stages it for the stored world.
+  Fastest-mile records are neither broken nor submitted in a guided world. A
+  non-finite steer is logged once and the road continues straight.
+- **Limits:** the terrain is the native heightmap, so a guided road can climb
+  steep ground; lanes, decoration and speed limits are not world-controlled
+  yet (worlds-plan.md WP4-WP6).
 
 ---
 

@@ -1,0 +1,281 @@
+/**
+ * WorldRoads facade (worlds-plan.md, WP3), tested against the BUILT bundle
+ * static/js/world.js in a fresh VM context per page load. Sharing the storage
+ * object between loads simulates a reload.
+ */
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const repo = path.join(__dirname, '..', '..');
+const BUNDLE = fs.readFileSync(path.join(repo, 'static/js/world.js'), 'utf8');
+
+function makeStorage() {
+  const m = new Map();
+  return {
+    getItem: (k) => (m.has(k) ? m.get(k) : null),
+    setItem: (k, v) => m.set(k, String(v)),
+    removeItem: (k) => m.delete(k),
+    _map: m,
+  };
+}
+
+/** Load the bundle as a page would. Returns { WR, storage, warnings }. */
+function load(opts) {
+  const o = opts || {};
+  const storage = o.storage || makeStorage();
+  const warnings = [];
+  let reloads = 0;
+  const search = o.search || '';
+  const location = { search, href: 'http://localhost:3000/' + search, reload: () => { reloads += 1; } };
+  const history = {
+    state: null,
+    replaceState: (_s, _t, url) => {
+      location.href = String(url);
+      location.search = new URL(location.href).search;
+    },
+  };
+  const sandbox = {
+    console: { log() {}, warn: (m) => warnings.push(String(m)), error: (m) => warnings.push(String(m)) },
+    URL,
+    URLSearchParams,
+    localStorage: storage,
+    location,
+    history,
+  };
+  sandbox.window = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(BUNDLE, sandbox);
+  return { WR: sandbox.WorldRoads, storage, warnings, location, reloads: () => reloads };
+}
+
+/** Copy out of the VM realm so deepStrictEqual compares host objects. */
+const host = (x) => (x === undefined ? undefined : JSON.parse(JSON.stringify(x)));
+
+test('with nothing stored the engine runs the native rural road', () => {
+  const { WR, storage } = load();
+  assert.equal(WR._on(), false);
+  assert.deepEqual(host(WR.active()), {
+    id: 'rural', kind: 'rural', spec: 'rural', label: 'Rural (native road)', guided: false, nodes: null, pose0: null, suffix: '',
+  });
+  assert.equal(WR._suffix(), '');
+  assert.equal(WR.progressSuffix(), '');
+  assert.equal(WR._steer(10), 0);
+  assert.equal(WR._pose0(), null);
+  assert.equal(WR.segments(), null);
+  assert.equal(WR.error(), null);
+  assert.equal(storage._map.size, 0, 'rural writes nothing');
+});
+
+test('?world= selects a test world and persists it across reloads', () => {
+  const first = load({ search: '?world=test:basic' });
+  const a = first.WR.active();
+  assert.equal(a.id, 'test:basic');
+  assert.equal(a.guided, true);
+  assert.equal(a.nodes, 162);
+  assert.equal(first.WR._on(), true);
+  assert.deepEqual(JSON.parse(first.storage.getItem('pd-world-config')), { kind: 'test', test: 'basic' });
+
+  const second = load({ storage: first.storage });
+  assert.equal(second.WR.active().id, 'test:basic', 'reload without ?world keeps it');
+
+  const back = load({ storage: first.storage, search: '?world=rural' });
+  assert.equal(back.WR._on(), false);
+  assert.equal(back.storage.getItem('pd-world-config'), null, 'rural clears the key');
+});
+
+test('the steer table is served by index, then runs out straight', () => {
+  const { WR } = load({ search: '?world=test:basic' });
+  for (let k = 0; k < 6; k++) assert.equal(WR._steer(k), 0);
+  assert.equal(WR._steer(40), 0.072);
+  assert.equal(WR._steer(86), 0.072);
+  assert.equal(WR._steer(87), 0);
+  assert.equal(WR._steer(107), -1.13);
+  assert.equal(WR._steer(161), -1.7);
+  assert.equal(WR._steer(162), 0, 'endless run-out');
+  assert.equal(WR._steer(1e9), 0);
+  assert.equal(WR._steer(-1), 0);
+  assert.equal(WR._steer(NaN), 0);
+  assert.equal(WR.steerAt(107), -1.13);
+  // segments() is a copy
+  const seg = WR.segments();
+  seg[0][1] = 9;
+  assert.equal(WR.segments()[0][1], 0);
+});
+
+test('the 5,000-node corridor table matches its segments', async () => {
+  const { WR } = load({ search: '?world=test:long' });
+  assert.equal(WR.active().nodes, 5000);
+  const { expandSegments, runCorridor } = await import('../../packages/world-plan/index.js');
+  const table = expandSegments(host(WR.segments()));
+  assert.equal(table.length, 5000);
+  for (let k = 0; k < 5005; k++) assert.equal(WR._steer(k), k < 5000 ? table[k] : 0, 'k=' + k);
+  const pose = { x: 0, z: 0, a: Math.PI / 2 };
+  const a = runCorridor(pose, (k) => WR._steer(k), 5000);
+  const b = runCorridor(pose, (k) => (k < table.length ? table[k] : 0), 5000);
+  assert.deepEqual(a, b);
+});
+
+test('a world pose is applied and changes the world id', () => {
+  const { WR } = load({ search: '?world=test:basic&worldPose=1200,-800,0.6' });
+  assert.deepEqual(host(WR._pose0()), { x: 1200, z: -800, a: 0.6 });
+  assert.match(WR.active().id, /^test:basic@[0-9a-f]{8}$/);
+  const other = load({ search: '?world=test:basic&worldPose=1200,-800,0.7' });
+  assert.notEqual(other.WR.active().id, WR.active().id);
+  assert.notEqual(other.WR._suffix(), WR._suffix());
+});
+
+test('saved progress gets a per-world key suffix; rural keeps its native key', () => {
+  const { WR } = load();
+  assert.equal(WR.progressSuffix('rural'), '');
+  assert.equal(WR.progressSuffix('test:basic'), '_world-test-basic');
+  assert.equal(WR.progressSuffix('test:long'), '_world-test-long');
+  const s1 = WR.progressSuffix('test:seg:10x0,5x0.5');
+  const s2 = WR.progressSuffix('test:seg:10x0,5x0.6');
+  assert.match(s1, /^_world-test-seg-[0-9a-f]{8}$/);
+  assert.notEqual(s1, s2);
+  assert.equal(WR.progressSuffix('test:seg:10x0,5x0.5'), s1, 'stable');
+  const posed = WR.progressSuffix({ kind: 'test', test: 'basic', pose: { x: 1, z: 2, a: 0.3 } });
+  assert.match(posed, /^_world-test-basic-[0-9a-f]{8}$/);
+  assert.equal(WR.progressSuffix('highway'), null, 'invalid world has no key');
+});
+
+test('invalid worlds are rejected with a code and leave the stored world alone', () => {
+  const { WR } = load({ search: '?world=test:turns' });
+  const cases = [
+    ['highway', 'kind_unavailable'],
+    ['map', 'kind_unavailable'],
+    ['boat', 'unknown_kind'],
+    ['test:zzz', 'unknown_test'],
+    ['test:', 'bad_spec'],
+    ['test:seg:abc', 'bad_spec'],
+    ['rural:x', 'bad_spec'],
+    ['test:seg:3x0,2x0.5', 'bad_table'],
+    ['test:seg:10x0,5x3', 'bad_table'],
+    ['test:seg:10x0,0x0.5', 'bad_table'],
+    ['test:seg:100001x0', 'bad_table'],
+    [{ kind: 'test', test: 'basic', pose: { x: 1, z: 2, a: NaN } }, 'bad_pose'],
+    [{ kind: 'test', test: 'basic', pose: { x: 2e6, z: 0, a: 0 } }, 'bad_pose'],
+    [{ kind: 'test', test: 'basic', segments: [[10, 0]] }, 'bad_config'],
+    [{ kind: 'test' }, 'bad_config'],
+    [{ kind: 'rural', pose: { x: 0, z: 0, a: 0 } }, 'bad_config'],
+    [null, 'bad_config'],
+    [42, 'bad_config'],
+  ];
+  for (const [input, code] of cases) {
+    const r = WR.set(input);
+    assert.equal(r.ok, false, JSON.stringify(input));
+    assert.equal(r.code, code, JSON.stringify(input) + ' -> ' + r.code);
+    assert.equal(typeof r.message, 'string');
+  }
+  assert.deepEqual(host(WR.get()), { kind: 'test', test: 'turns' });
+});
+
+test('set stores intent for the next load; apply reloads', () => {
+  const page = load();
+  const seen = [];
+  page.WR.subscribe((cfg) => seen.push(host(cfg)));
+  const r = page.WR.set('test:seg:10x0,5x0.25');
+  assert.equal(r.ok, true);
+  assert.deepEqual(host(r.value), { kind: 'test', segments: [[10, 0], [5, 0.25]] });
+  assert.equal(page.WR._on(), false, 'the running page is unchanged');
+  page.WR.set('test:seg:10x0,5x0.25');
+  assert.equal(seen.length, 1, 'no event for an identical set');
+  assert.equal(page.WR.spec(), 'test:seg:10x0,5x0.25');
+  page.WR.apply();
+  assert.equal(page.reloads(), 1);
+  const next = load({ storage: page.storage });
+  assert.equal(next.WR._on(), true);
+  assert.equal(next.WR._steer(12), 0.25);
+  assert.equal(next.WR.reset().ok, true);
+  assert.equal(load({ storage: page.storage }).WR._on(), false);
+});
+
+test('changing the world drops a stale ?world= so the reload applies it', () => {
+  const page = load({ search: '?autostart=1&world=test:basic&worldPose=1,2,0.5&seed=b4e6eba7' });
+  assert.equal(page.WR.active().id.indexOf('test:basic@'), 0);
+  assert.equal(page.location.search, '?autostart=1&world=test:basic&worldPose=1,2,0.5&seed=b4e6eba7', 'boot leaves the URL alone');
+  assert.equal(page.WR.set('boat').ok, false);
+  assert.match(page.location.search, /world=test/, 'a rejected set leaves the URL alone');
+  assert.equal(page.WR.reset().ok, true);
+  assert.equal(page.location.search, '?autostart=1&seed=b4e6eba7');
+  const next = load({ storage: page.storage, search: page.location.search });
+  assert.equal(next.WR._on(), false, 'the reload runs the rural road');
+});
+
+test('a rejected ?world= keeps the stored world and reports why', () => {
+  const stored = load({ search: '?world=test:basic' });
+  const page = load({ storage: stored.storage, search: '?world=test:nope' });
+  assert.equal(page.WR.active().id, 'test:basic');
+  assert.deepEqual(host(page.WR.error()), {
+    code: 'unknown_test', message: page.WR.error().message, source: 'query', spec: 'test:nope',
+  });
+  assert.ok(page.warnings.some((w) => /rejected/.test(w)));
+  const pose = load({ storage: stored.storage, search: '?world=test:basic&worldPose=1,2' });
+  assert.equal(pose.WR.error().code, 'bad_pose');
+});
+
+test('unreadable stored config falls back to rural with a warning', () => {
+  const storage = makeStorage();
+  storage.setItem('pd-world-config', '{not json');
+  const a = load({ storage });
+  assert.equal(a.WR._on(), false);
+  assert.ok(a.warnings.some((w) => /ignoring stored world/.test(w)));
+  storage.setItem('pd-world-config', JSON.stringify({ kind: 'test', test: 'removed-table' }));
+  assert.equal(load({ storage }).WR._on(), false);
+});
+
+test('the engine lifecycle reports attach, route end once, and reset', () => {
+  const { WR } = load({ search: '?world=test:basic' });
+  const events = [];
+  WR.on('attach', (p) => events.push(['attach', p.id]));
+  const off = WR.on('routeEnd', (p) => events.push(['routeEnd', p.node, p.routeEndNode]));
+  WR.on('reset', () => events.push(['reset']));
+  const road = { vehicleIndex: 5 };
+  WR._engineAttach({ roadState: road });
+  assert.equal(WR.live().attached, true);
+  WR._engineUpdate(0.016);
+  road.vehicleIndex = 161;
+  WR._engineUpdate(0.016);
+  assert.equal(WR.live().routeEnded, false);
+  road.vehicleIndex = 162;
+  WR._engineUpdate(0.016);
+  road.vehicleIndex = 170;
+  WR._engineUpdate(0.016);
+  assert.equal(WR.live().routeEnded, true);
+  assert.equal(WR.live().vehicleIndex, 170);
+  WR._engineReset();
+  assert.equal(WR.live().attached, false);
+  assert.equal(WR.live().routeEnded, false);
+  WR._engineSteerError(41, NaN);
+  WR._engineSteerError(42, 'boom');
+  assert.equal(WR.live().steerErrors, 2);
+  assert.deepEqual(host(WR.live().firstSteerError), { node: 42, detail: 'NaN' });
+  assert.deepEqual(events, [['attach', 'test:basic'], ['routeEnd', 162, 162], ['reset']]);
+  off();
+  assert.equal(typeof WR.on('nope', () => {}), 'function');
+});
+
+test('list() names every kind and the built-in test tables', () => {
+  const { WR } = load();
+  const l = host(WR.list());
+  assert.deepEqual(l.kinds.map((k) => k.kind), ['rural', 'highway', 'suburban', 'urban', 'map', 'test']);
+  assert.deepEqual(l.kinds.filter((k) => k.available).map((k) => k.kind), ['rural', 'test']);
+  assert.deepEqual(l.tests.map((t) => [t.spec, t.nodes]), [
+    ['test:basic', 162], ['test:turns', 114], ['test:loop', 85], ['test:long', 5000],
+  ]);
+});
+
+test('a content map fails closed when a guided world is loaded', () => {
+  const { createSim } = require('../content/harness');
+  const sim = createSim();
+  const rural = sim.VC.map.check('synth-town-01', '2026.11');
+  assert.notEqual(rural.code, 'map_mismatch', JSON.stringify(rural));
+  sim.sandbox.WorldRoads = { active: () => ({ id: 'test:basic' }) };
+  const guided = sim.VC.map.check('synth-town-01', '2026.11');
+  assert.equal(guided.ok, false);
+  assert.equal(guided.code, 'map_mismatch');
+  assert.match(guided.message, /world "rural", loaded world "test:basic"/);
+});

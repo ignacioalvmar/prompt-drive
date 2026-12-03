@@ -17,6 +17,7 @@ Edit the **source**, then rebuild:
 | Driving metrics | `src/metrics/` | `npm run build:metrics` |
 | Dynamic lanes | `src/lanes/` | `npm run build:lanes` |
 | Traffic road actors | `src/traffic/` | `npm run build:traffic` |
+| Guided worlds (`?world=`) | `src/world/` (+ engine seams in `scripts/build-main.js`) | `npm run build:world` (+ `build:main`) |
 | Integration API | `src/api/` | `npm run build:api` |
 | Cabin feedback features (Cabina Abierta) | `src/feedback/` (one file per feature in `features/`) | `npm run build:feedback` |
 | Content layer / vehicle-tools runtime | `src/content/` + shared `packages/vehicle-content/` | `npm run build:content` |
@@ -58,6 +59,7 @@ subsystems are layered on top as separate IIFE bundles, each exposed as a
 | Driving metrics | `src/metrics/` | `static/js/metrics.js` | `DrivingMetrics` |
 | Dynamic lanes | `src/lanes/` | `static/js/lanes.js` | `LaneRoads` |
 | Traffic road actors | `src/traffic/` | `static/js/traffic.js` | `RoadTraffic` |
+| Guided worlds | `src/world/` | `static/js/world.js` | `WorldRoads` |
 | Integration API | `src/api/` | `static/js/api.js` | `PromptDrive` (+ `PromptDriveBridge`) |
 | Cabin feedback | `src/feedback/` | `static/js/feedback.js` | `CabinFeedback` (+ `PromptDrive.feedback`) |
 | Content layer | `src/content/` + `packages/vehicle-content/` | `static/js/content.js` | `VehicleContent` (+ `PromptDrive.content`) |
@@ -71,13 +73,28 @@ scripts). After editing tool schemas run `npm run gen:tools` in the package (a
 drift test fails otherwise). Tests: `npm run test:content` (package unit tests +
 acceptance tests against the built bundle). Map geometry is pinned in
 `src/content/maps.js` + `maps/<id>/<version>/`; any engine change to the midline
-generator needs a new `map_version`.
+generator needs a new `map_version`. Registry maps are pinned on the native
+(rural) road: `checkLiveMap` fails with `map_mismatch` while a guided world is
+active, and `map.apply` switches the stored world back to rural.
+
+**Guided worlds notes** (design and status in [`worlds-plan.md`](worlds-plan.md)).
+`WorldRoads` serves the engine one steering scalar per new road node, so the
+single linked-list road follows a precomputed layout; everything downstream of
+the midline generator is unchanged. `packages/world-plan/` holds the pure math
+(recurrence, WGS84 projection) shared by tools and tests: plain ES modules, no
+dependencies, no I/O. The engine seams (`WR_*` helpers and the patches after
+them in `build-main.js`) must leave the rural path byte-identical: with no
+world active, `content.map.check()` on `synth-town-01` must still pass. Saved
+progress for a guided world lives under `<seed>_<scene>_<topo>_world-<id>_node`,
+never under the rural key. Tests: `npm run test:world`.
 
 **Script load order matters** (see `index.html`): `cluster → metrics → lanes →
-traffic → api → main`. The API bundle must load after `lanes.js` and
-`traffic.js` (it delegates lane changes to `LaneRoads` and traffic calls to
-`RoadTraffic`) and before the main bundle (so `PromptDriveBridge` exists when
-the patched engine attaches handles). Preserve this order.
+traffic → world → … → api → content → feedback → main`. The API bundle must
+load after `lanes.js` and `traffic.js` (it delegates lane changes to
+`LaneRoads` and traffic calls to `RoadTraffic`) and before the main bundle (so
+`PromptDriveBridge` exists when the patched engine attaches handles).
+`world.js` must load before the main bundle, which reads `WorldRoads` while
+the engine module initialises (the saved-progress key). Preserve this order.
 
 ### The extension pattern
 
@@ -94,12 +111,16 @@ Every subsystem follows the same contract — mirror it for new work:
 ### How engine patches work (`scripts/build-main.js`)
 
 Patches are **anchored string replacements** via `replaceOnce(src, needle,
-replacement, label)`. Rules:
+replacement, label)` (`scripts/lib/replace-once.js`). Rules:
 
 - The `needle` must appear **exactly once** and match the source verbatim
   (whitespace included). If it's missing, the build throws
-  `Patch failed: could not find anchor for "<label>"` — that's intentional, so a
-  drifted anchor fails loudly instead of silently no-op'ing.
+  `Patch failed: could not find anchor for "<label>"`; if it appears more than
+  once, `Patch failed: anchor for "<label>" matched N times` — both are
+  intentional, so a drifted or ambiguous anchor fails loudly instead of
+  silently no-op'ing or patching the wrong place. The replacement is inserted
+  literally (`$&` is not special). `npm run test:build` covers the helper and
+  checks that rebuilding reproduces the committed main bundle.
 - Before adding a patch, open `src-extracted/deobfuscated.js`, find a **stable,
   unique** anchor, and copy it precisely. Prefer multi-line anchors with
   surrounding context; verify uniqueness first.
@@ -131,8 +152,10 @@ than re-deriving them when possible.
 
 ## Build & validate
 
-There is no automated test suite or linter, so **validation is: the build
-succeeds, then the change is verified in the browser.**
+There is no linter and only targeted test suites (`npm run test:content`,
+`npm run test:world`, `npm run test:build`, plain `node --test`), so
+**validation is: the build succeeds, the relevant suite passes, then the change
+is verified in the browser.**
 
 1. **Build.** Run the specific `build:*` for what you changed, then a full
    `npm run build` before finishing (it rebuilds everything in dependency order
@@ -148,7 +171,8 @@ succeeds, then the change is verified in the browser.**
      the foreground when verifying.
 3. **Don't leave the app broken.** After browser testing that wrote to
    `localStorage` (e.g. a bad seed via static config), clear it so a fresh load
-   works.
+   works. A guided world persists in `pd-world-config` until you load
+   `?world=rural` or call `WorldRoads.reset()`.
 
 ## Code style
 
@@ -181,7 +205,9 @@ succeeds, then the change is verified in the browser.**
 | --- | --- |
 | `index.html` | Runtime entry; `<script>` load order for all bundles |
 | `src/*/` | Editable subsystem sources |
+| `packages/*/` | Shared dependency-free packages (`vehicle-content`, `world-plan`) |
 | `scripts/build-*.js` | Build pipeline (one per subsystem + `build-main.js`) |
+| `scripts/lib/replace-once.js` | Strict anchored replacement used by every engine patch |
 | `src-extracted/deobfuscated.js` | Deobfuscated engine; input to `build-main.js` patches |
 | `static/js/*.js` | **Generated** bundles (committed; never hand-edit) |
 | `api-test.html` | Local API test console |

@@ -1,0 +1,646 @@
+# Worlds plan — highway, suburban, urban and OpenStreetMap map worlds
+
+**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 onward not started.
+**Audience:** AI coding agents implementing and verifying the work packages in §6. Every claim is anchored to a file (and line where load-bearing). `D` = `src-extracted/deobfuscated.js`. Verify anchors before patching — line numbers drift.
+
+Companion docs: [`AGENTS.md`](AGENTS.md) (build pipeline, extension pattern, engine symbol map), [`API.md`](API.md) (integration API), [`docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md`](docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md) (content packs; names `wgs84` / OSM as the future extension point).
+
+---
+
+## 1. Purpose & scope
+
+Prompt Drive generates one kind of world: a single endless rural road (Hills / Planet) grown node by node from a seeded heightmap. This plan adds
+
+1. **synthetic highway, suburban and urban worlds**, endless and seeded like the rural ones, and
+2. **map worlds** built from an OpenStreetMap extract, so the generated road follows a real layout and the surroundings follow real building footprints and land use (first target: Ingolstadt, Germany).
+
+**Decisions already taken:**
+
+| Decision | Choice |
+| --- | --- |
+| Junctions | The drivable road follows a planned route (turns included). Side streets are visible, not drivable. Branch choice at junctions is a later phase |
+| OSM source | Pinned, versioned packs built by a Node CLI and committed. An in-app picker comes later and reuses the importer |
+| Order | Foundation → highway → Ingolstadt → suburban / urban |
+
+**Out of scope:** free roaming on a road graph; drivable or trafficked side streets; pedestrians; stateful traffic lights; elevation data, tunnels and grade separation; runtime calls to Overpass or Nominatim; Web Workers; new npm dependencies; new engine scene or topography names.
+
+---
+
+## 2. Prompt Drive today (what the design has to live with)
+
+### 2.1 The road is one chain, grown by a steering walk
+
+- Road state `si` (D:3219): `{head, tail, vehicleNode, vehicleIndex, discretisedTail}`; a doubly linked list with contiguous integer `i`.
+- Generator `ul` (D:13637). `ul.update()` (D:14547) adds at most one node per frame; the loader (D:13764) pre-generates until `tail.i ≥ initialNode + mt`, and `mt` is 2000 nodes at every LOD (D:2866-2916).
+- `extendMidline()` (D:14004) has two halves:
+  - D:14013-14344 decide **one scalar**, the steer `cl.bT`, from heightmap feelers, slope limits, a pull toward the start heading, four turn trackers that retract the tail, and water / bridge logic.
+  - D:14345-14425 turn `cl.bT` into a node. With `rl = 0.463`:
+    `bDir = wrap(tail.a − bT·rl)`, `c = tail.p + 5·dir(tail.a)`, `p = c + 5·dir(bDir)`, where `dir(a) = (cos a, sin a)` in `(x, z)`.
+- So the centreline is a **uniform quadratic B-spline**: control points `c_k` 10 m apart, nodes at the side midpoints, 10 fine samples per node (`ps` / `ns`, D:13908-13993).
+- The `straight` topography simply forces `cl.bT = 0` (D:14342). That is the native precedent for overriding the steer.
+- Node fields: `i, p, a, da, t, c, n, w, g, gfa, h, ps, ns, bridge, o`, lane stamps `laneTotal, laneDivRatio, laneEgoRatio, laneWidth, laneIsDefault`, and later `lWallDist, rWallDist`.
+- Frame: `+n` is the driver's **right** (D:13997-14001). `bT > 0` turns **left**.
+
+### 2.2 Everything else hangs off that chain
+
+| Consumer | Dependency | Where |
+| --- | --- | --- |
+| Projection `ii`, closest node `ti` | Walk `prev` / `next` from a hint node | D:3304, D:3228 |
+| Near terrain | 10 m cells spawned along road nodes; each vertex flattened by projecting onto the road with the cell's `originNode` | D:15015-15458, D:3694-3747, `lerpHeight` D:3595 |
+| Far terrain | Raw heightmap tiles, streamed by node index; a trench is cut 1000 nodes ahead | D:15466+, D:15694 |
+| Physics / on-road | `testGround` → `ii` with the cell's `originNode`; analytic heightmap off-corridor | D:15150-15210 |
+| Walls, signs, bridges, cat's eyes | Keyed by node index and per-node gradients | D:7338, D:7501, D:7814, D:7897 |
+| Trees, grass, bushes | Per near cell, by distance to the road edge | D:9380-9559, D:10322 |
+| Lanes | Global `LaneRoads` intent stamped on every new node; `laneRestampAhead` rewrites everything 60 nodes ahead on a config change | D:3006-3150 |
+| Autodrive | Follows `targetNode.ps[]`, speed from summed `da` | D:18165-18460 |
+| Traffic | Arc position `node.i + t`, walks `next` / `prev`, spawn lane from the **global** layout | `src/traffic/TrafficManager.js` |
+| Metrics | Lane centre from the **global** `LaneRoads._resolved` | `scripts/build-main.js:283-338` |
+| Map / Nav apps, HUD worm | Walk `vehicleNode → next`; assume 10 m per node | `src/console/apps/MapApp.js:36`, `NavApp.js:349`, D:22964 |
+| Content layer | Pins a map as scene config + geometry fingerprint; `road-graph.json` is exported **from** the engine and only verified against it | `src/content/maps.js`, `src/content/RoadGraph.js` |
+
+### 2.3 Facts that shape the design
+
+- **No hook supplies road geometry today.** `maps/synth-town-01/2026.11/road-graph.json` is output, not input.
+- **Multi-lane roads are left-hand traffic.** The ego / forward side is the positive signed-lat side, applied along `−n`, i.e. visually left (`laneSync` D:3056; `src/traffic/TrafficManager.js:140-145`).
+- **The heightmap is a pure function** of `(x, z, seed, params)` (`wi`, D:4295). The engine only calls `getXZ`, `getXZLayer` and reads `midlineDepth`. A hidden `flat` topography exists (D:4872-4882).
+- **Lighting is stock three.js**: ambient + hemisphere + directional lights, two headlight spotlights, `scene.fog` (D:2974-2976, D:1945-1958, D:2955). A plain Lambert material is lit, darkened at night, fogged and headlight-lit correctly. Shadows cover only the ego.
+- **three.js is r144 with 50 mangled one-letter exports** (Appendix C). `Shape`, `ExtrudeGeometry`, earcut, `BufferGeometryUtils`, `CanvasTexture` are not exported.
+- **No building, kerb or facade assets exist.** Models are a handful of OBJ files; trees are billboards.
+- **The site is 100% static**, zero dependencies, no bundler, no workers, no service worker (`vercel.json`, `package.json`).
+- **Name-keyed engine tables break on new topography names** (autodrive bendiness `Qd` / `Hd`, fastest-mile records, the menu). The unmerged branch `origin/claude/procedural-map-generation-expansion-4tqv5w` needed nine patches for that.
+- **`src/integration/bridge.js` (`sim_*` postMessage fields) is dead code**: no build script lists it (`scripts/build-api.js:18`).
+- **`replaceOnce` does not check uniqueness** (`scripts/build-main.js:17-22` tests `includes` and replaces the first match).
+
+---
+
+## 3. Review of the earlier analysis (`writing-block.md`)
+
+**Kept:** the diagnosis (one ordered centreline that every subsystem walks); the route-corridor idea; one shared representation for synthetic and OSM data; raw OSM node ids for topology; lane-tag provenance; committed fixtures; local metric projection; ODbL attribution.
+
+**Changed or rejected:**
+
+| # | Earlier claim | Finding |
+| --- | --- | --- |
+| 1 | Build `WorldGraph` / `LaneGraph` / `RoadReferenceService` first, then "get graph driving correct" | Front-loads the riskiest work. The engine is not a renderer of a road model: terrain, physics and decoration are all built by projecting onto the one chain (§2.2) |
+| 2 | Wrap the legacy generator as a provider | It is a greedy backtracking walk; it cannot emit a graph, and touching it invalidates the pinned map (`AGENTS.md`: generator changes need a new `map_version`) |
+| 3 | Sample the route into engine nodes | Nodes must satisfy the B-spline recurrence. Steer the generator instead (§4.1) |
+| 4 | East → X, North → Z | Mirrors the map. Must be North → −Z |
+| 5 | (not mentioned) | Left-hand traffic today; right-hand needed for Germany |
+| 6 | (not mentioned) | Highway needs no graph at all |
+| 7 | Extend the `sim_*` bridge | Dead code; use `src/api/config.js` + `src/api/PromptDriveApi.js` |
+| 8 | Overpass / Nominatim at run time | Not reproducible, leaks participant IPs, unreliable. Pin packs instead |
+| 9 | Workers, PMTiles, Planetiler, `polygon-clipping`, `earcut`, `osmtogeojson` | Out of proportion for a zero-dependency static site |
+| 10 | New `scene.sceneName` values | Use a separate `world.*` domain on top of Hills (§4.4) |
+
+---
+
+## 4. Target architecture
+
+### 4.1 Principle: keep the single road, steer it
+
+A new subsystem supplies `cl.bT` from a precomputed table instead of the heightmap feelers. Every downstream system keeps working because nodes are still produced by the engine's own tail code. The recurrence is pure math, so a corridor (node `x, z, heading, arc`) is computed and tested in Node. Replaying it over the committed `synth-town-01` graph reproduces all 1,485 steps within 2.2 cm (limited by the graph's rounding).
+
+```
+OSM extract ─ import CLI ─► worlds/<id>/<ver>/   network + areas (ODbL)
+synthetic generator (seed) ─┐        │ route (waypoints, A*)
+                            ▼        ▼
+                  reference polyline ─► corridor builder (fillet + march)
+                                                │  steer table bT[k], stamps, origin
+                    maps/<mapId>/<ver>/corridor.json  (+ road-graph.json, slots.json)
+                                                ▼
+   window.WorldRoads (src/world/) ──► engine seams S1-S7 ──► existing single-road engine
+            └── scenery (src/world/scenery/): kerbs, side streets, junction patches,
+                buildings, highway kit; streamed in 80 m chunks along the road
+```
+
+### 4.2 Parts
+
+| Part | Location | Role |
+| --- | --- | --- |
+| World-plan core | `packages/world-plan/` — ES modules, no dependencies, no I/O in `src/` (mirrors `packages/vehicle-content/`) | `constants`, `recurrence`, `projection`, `geom`, `osm/*`, `route/*`, `corridor/*`, `chain/*`, `synth/*`, `pack/*`, `cli/*`, `test/*` |
+| Runtime facade | `src/world/` → `static/js/world.js`, global `WorldRoads`, loaded after `traffic.js` and before `api.js` | Intent + validation + `localStorage` + panel (the `LaneRoads` pattern); pack loader; steer / stamp / terrain providers; scenery |
+| Engine seams | `scripts/build-main.js` `replaceOnce` patches | §4.3. With no world active the engine path is unchanged, so pinned maps keep their fingerprint |
+
+Seams are build-time patches, not in-place edits of `D`: `scripts/extract.js` regenerates `src-extracted/`, and a patch fails loudly on anchor drift.
+
+### 4.3 Engine seams
+
+Helpers `WR_on()`, `WR_steer(k)`, `WR_stamp(node)` … are injected once (typeof-guarded, try / catch) before `const laneNextWidth = prevW => {` (D:3138).
+
+| Seam | Anchor | Change |
+| --- | --- | --- |
+| **S1 steer** | After `cl.gradLon /= dl;` + `cl.bT = 0;` (D:14035-14036); before `if (this.isStraight) {` (D:14342) | Wrap the native steer logic in `if (!WR_on()) { … }`, then `if (WR_on()) cl.bT = WR_steer(si.tail.i);`. Feelers still run, so `gradLat` / `gradLon` stay meaningful. Trackers, retraction and bridging are skipped. `WR_steer(k)` returns the steer that creates node `k+1`; non-finite becomes 0 |
+| **S2 origin** | `getOriginPose(e = 0) {` (D:16334); `a: Math.PI / 2,` (D:13877) | Plan origin and heading. Also avoids `while (n < 20 || o > 0.5)`, which never ends on low terrain. First 6 steers must be 0 (the car spawns at head + 5) |
+| **S3 stamps** | After `laneStampNode(i);` (D:14386) and `laneStampNode(si.head);` (D:13890); early return in `laneRestampAhead` (D:3110) | `WR_stamp(node)` may set `w`, lane fields, `vmax`, `lWallDist` / `rWallDist`, decoration flags, road class, junction flag, edge id. Map worlds lock lanes (`lanes` returns `world_controlled`); synthetic kinds just set the default `LaneRoads` intent |
+| **S4 terrain** | `this.heightmap = new wi(e, Vs.topography[s].heightmap);` + `bt(…)` + `Vt(…)` (D:10693-10705) | Wrap the heightmap; override smooth window and road width. Wrapper must be O(1), allocation-free, and stay above 6 m near the road (water threshold `ll·3`) |
+| **S5 decoration** | Walls D:6030-6069; `addObject` D:6346; flatten D:3600 and D:3717-3728; near trees D:9426; grass / bushes D:9495; far trees D:10322; cat's eyes D:10908 | Per-node flags, apron (flatten) width, `veg(x, z)` returning 0 none / 1 grass only / 3 all. Called about 7k times per second: band rule from a corridor spatial hash |
+| **S6 keys** | `getConfigKey() {` (D:13329) and `src/api/PromptDriveApi.js:487-500` | Append `WorldRoads.progressSuffix()`; rural has no suffix. Gate `checkRecordBreak` (D:17465) in world mode |
+| **S7 lifecycle** | Beside `trafficTick` (D:20948); `pregenerate` (D:20586) | `_engineAttach(handles)` lazily from the per-frame tick once `si.vehicleNode` exists (the `RoadTraffic` pattern, not the bridge attach), `_engineUpdate(dt)` every frame, `_engineReset()` on regenerate. Only called while a guided world is active |
+
+First-party changes that go with S3: the metrics patch reads `vehicleNode.laneEgoRatio * w` and `.laneWidth` (as autodrive does, D:18251-18262); `TrafficManager._trySpawn` (`:298-343`) picks from `_laneCount(node, dir)`; autodrive and traffic honour per-node `vmax`.
+
+### 4.4 Config and API
+
+- New **static** domain: `world.kind` = `rural | highway | suburban | urban | map`, `world.map` = `"<mapId>@<ver>"` (implies `kind = map`). `scene.sceneName` stays `Hills`, so seasons, time of day and weather keep working. `scene.topography` is ignored for non-rural kinds; `scene.seed` seeds synthetic kinds and does not affect map geometry; `scene.startNode` is clamped to the route.
+- Registration: `FIELDS` in `src/api/config.js:73`; `snapshot` (`PromptDriveApi.js:82-130`); `commitStagedField` (`:410-483`) delegates to `WorldRoads.set` (key `pd-world-config`); `progressNodeKey` (`:487-500`).
+- `PromptDrive.world = { get, set, apply, list, info, position, toLocal, toWgs84 }`. It must not duplicate `PromptDrive.content.map.*` (`src/content/VehicleContent.js:115-158`). Events: `worldReady`, `worldError`, `worldEdge`, `worldRouteEnd`.
+- Telemetry gains `road = { node, edge, name, maxspeedKmh, junction, lat, lon }`.
+- Query params `?world=` and `?map=`, persisted like `?seed` / `?topo`.
+- Panel: `src/world/WorldPanel.js`, injected like `src/lanes/LanePanel.js`.
+
+### 4.5 Data
+
+| Directory | Contents | Licence |
+| --- | --- | --- |
+| `worlds/<worldId>/<ver>/` | `manifest.json` (projection, per-file sha256 of canonical JSON, `osm_base`, query text, importer version, provenance counts), `network.json`, `areas.json`, `LICENSE`, `NOTICE.md` | ODbL 1.0 |
+| `maps/<mapId>/<ver>/` | `route.json`, `corridor.json` (origin, heading, int16 steer table `round(bT·1e4)`, run-length stamps, minimal edge table, building exclusions), `road-graph.json`, `slots.json` | ODbL when OSM-derived |
+
+- Coordinates: WGS84 → ECEF → ENU at a pinned origin. `x = east`, `map_local y = world z = south` (north is `−z`). Compass bearing = `a + 90°`.
+- Encoding: JSON, integer decimetres, delta-encoded arrays, string table for names. Budget 5 MB per file; central Ingolstadt (3 × 3 km) is estimated at 2-3 MB total.
+- One world can serve several maps; a map is exactly one pinned chain, which is what the content layer already expects (`src/content/maps.js:40-42`).
+- The loader fails closed (blocking overlay + `worldError`); it never falls back silently.
+
+### 4.6 Corridor builder
+
+1. Reference polyline: route edges (map worlds) or a seeded generator (synthetic).
+2. Fillet every corner at `R_FILLET`, reject deflections over `THETA_MAX`.
+3. March 10 m chords along the filleted reference (control points lie on it).
+4. `bT = −wrap(a_des − a_k) / 0.463`, clamp to `±BT_MAX`, quantise to 1e-4, advance with the shared `recurrence.js`. Closed loop, so quantisation error does not accumulate.
+5. Emit stamps as run-length segments and apply the engine's 9-node smoothstep taper (D:3122-3129) so offline `half_width` equals live.
+6. Append an endless synthetic run-out.
+
+Fillet at the minimum R = 15 m: a 60° corner sets back 8.7 m and cuts 2.3 m; 90° sets back 15 m and cuts 6.2 m; 105° sets back 19.5 m and cuts 9.6 m. At the preferred R = 20 m: 11.5 / 3.1 m, 20 / 8.3 m and 26.1 / 12.9 m. WP0 measured the autopilot within 0.6 m of its lane centre at 20 m and within 0.9 m at 15 m (Appendix E.5), so the builder uses 20 m where the junction has room and falls back to 15 m.
+
+### 4.7 OSM import rules (v1)
+
+- One bbox Overpass query: drivable `highway` ways with node ids (topology), restriction relations (stored, not enforced), buildings / landuse / water / parks with inline geometry.
+- Vertex = node used by two or more highway ways, or a way end. Split there, merge degree-2 vertices with equal attributes. Edge id `e<way>_<k>`.
+- Routable: `motorway` … `living_street`. `service` is scenery only. `access = no | private` is not routable.
+- `oneway = -1` flips geometry at import. `lanes:forward / backward` are stored relative to the way and swapped when traversed against it.
+- Lanes and width carry provenance `explicit | derived | heuristic`, clamped to engine limits (1-5 forward, 0-5 backward, 2.4-3.75 m; `src/lanes/config.js`).
+- Roundabouts under 25 m radius collapse to one junction vertex.
+- Dual carriageways stay as two one-way edges; the corridor follows one, the other is scenery.
+- Flat world: tunnels flattened, `layer` stored, engine `bridge` flag not used in v1.
+- Buildings: height from `height`, else `building:levels × 3 m`, else a kit default with hashed variation. Footprints are simplified and **pre-triangulated by the importer** (holes included), so the browser needs no triangulator.
+- Zones for slots: landuse polygon at the slot → `residential | commercial | highway | rural`.
+
+### 4.8 Scenery
+
+- `src/world/scenery/`: `three.js` (export resolver with behavioural asserts), `env.js` (lights, fog, night factor, `groundY`, road-material clone), `geom.js`, `rng.js`, `kits.js`, `plan.js`, `source-synth.js`, `source-osm.js`, `atlas.js`, `build-ground.js`, `build-buildings.js`, `build-highway.js`, `props.js`, `Scenery.js`.
+- Chunk = 8 corridor nodes (about 80 m), one `Group` per chunk with merged static meshes. Buildings live in `[i−16, i+80]` nodes (capped by fog), ground in `[i−16, i+32]`. Builds are time-sliced on the main thread.
+- Road-adjacent geometry (kerbs, junction patches) is built from **live** node `ps / ns / w`; everything else from `env.groundY`, a replica of `lerpHeight` (D:3595-3622).
+- Junction patch: an unmarked quad over the engine ribbon using a clone of the engine road material, so colours match at every time of day. Decals use `polygonOffset` and a distance cap (depth precision is about 2 cm at 330 m).
+- Buildings: per-floor wall bands, plinth below ground, flat or gable roofs, one Lambert material with a runtime canvas facade atlas and an emissive map for lit windows. No new lights.
+- Props: global `InstancedMesh` pools. Street trees reuse the engine tree material.
+- Budget over the measured baseline (89 draw calls, about 743k triangles at default LOD): +40 draw calls, +80k triangles, ≤ 2 ms build work per frame while moving.
+- Clearance: a footprint closer than `sidewalk + 0.3 m` to the corridor is shrunk along the corridor normal (≤ 2.5 m), otherwise dropped and paved. `state().violations` must be 0.
+
+### 4.9 Kits (shared by synthetic and map worlds)
+
+| Kit | Cross-section outward | Frontage | Vegetation clear, grass / trees (m) |
+| --- | --- | --- | --- |
+| motorway | Guardrail, verge 8 m, optional noise wall | None within 15 m | 1.5 / 10 |
+| arterial.urban | Kerb, optional parking 2.2 m, sidewalk 3.0 m | Street wall, 4-7 floors, shop band | 25 / 120 |
+| street.urban | Kerb, sidewalk 2.2 m | Street wall, 3-5 floors | 25 / 120 |
+| street.suburban | Kerb, verge 1.0 m, sidewalk 1.6 m | Detached, setback 6-9 m, lot 16-22 m, gable | 12 / 45 |
+| industrial | Kerb, sidewalk 2 m | Boxes 30-60 m, setback 10-20 m | 20 / 80 |
+| rural | Engine default | None | Engine default |
+
+OSM supplies geometry, class and zone; the kit fills widths, heights, style and props.
+
+### 4.10 Synthetic kinds
+
+Each kind is a seeded, index-addressable generator of reference-polyline chunks (1,024 nodes, memoised) fed to the same corridor builder. It must be a pure function of the node index, because the loader fast-forwards and the engine can restart.
+
+| Kind | Reference shape | Self-avoidance |
+| --- | --- | --- |
+| highway | 0.5-3 km straights, arcs R 600-2,000 m | Heading within ±60° of the drift direction |
+| suburban | 80-300 m straights, arcs R 40-200 m, junction every 80-200 m | Heading within ±100° |
+| urban | Lattice walk, 60-150 m blocks, 90° turns | Never heads back; no E↔W reversal without a N step |
+
+---
+
+## 5. Limits and how they are handled
+
+| Limit | Evidence | Handling |
+| --- | --- | --- |
+| Turns are widened to about 14-15 m radius | 5 m + 5 m legs. At `|bT| = 1.5` the mean radius is 14.4 m and the tightest point 12.2 m; above 1.5 the autopilot leaves its lane (Appendix E.4, E.5) | Fillet, `THETA_MAX`, clearance rule, per-node `vmax` |
+| A route may not cross or touch itself inside 120 nodes; the rule is written as "within 40 m" (70 m / 320 nodes to avoid distant terrain popping over the road) | Near cells keep the `originNode` of the pass that built them; horizons `Gt + Bt`, `Lt + Bt` at LOD 4. Measured at LOD 2: a crossing 13 or 25 nodes later destroys the road, 64 nodes later is clean, parallel legs 38 m apart are clean (Appendix E.8) | Route validator. "Round the block" is impossible in v1 |
+| Guided roads ignore slope | The native generator steers around steep ground; a steer table does not. Measured 44 % grade on `normal` topography (Appendix E.7) | WP4 terrain wrapper is required for every guided world, including highway |
+| The road may never end | Loader needs 2,000 nodes; `initialiseOverlapMap` never advances on a null `next`; far grid throws | Endless run-out; `worldRouteEnd` marks the real end |
+| Branch choice cannot be rebuilt live | `handleMidlineReset` handlers only log or throw (D:7393, 7560, 14758, 15145, 15569) | Later phase: persist the choice, reload at the junction |
+| Side streets are scenery | Terrain mesh and physics exist only along the chain | Kerbs / barriers via `lWallDist` / `rWallDist` |
+| Flat terrain in map worlds | OSM has no elevation | DEM and river carving later through S4 |
+| Left-hand traffic | §2.3 | WP11 before Ingolstadt |
+
+---
+
+## 6. Work packages
+
+Sizes are T-shirt sizes. Every WP ends with `npm run build`, the tests, and the regression gate in §8.
+
+### WP0 — Feasibility spike — **S**
+
+- **Goal:** prove the guided-steer mechanism in the real engine and measure its limits before committing to the rest.
+- **Files (new):** `packages/world-plan/{package.json,src/constants.js,src/recurrence.js}`, `src/world/WorldRoads.js` (active only with `?worldSpike=<name>`), `scripts/build-world.js`. **Modified:** `scripts/build-main.js` (S1, then S2), `package.json`, `index.html`.
+- **Test table** (`T[k]` creates node `k+1`): straight; 90° at R = 300 m (`bT` 0.072 × 47); 90° in 3 nodes (`bT` 1.13); S-bend (`±0.6` × 5); 90° in 2 nodes (`bT` 1.70); straight run-out.
+- **Acceptance:**
+  1. Live `x, z, a` for nodes 0-400 match the offline recurrence within 1e-6 m.
+  2. Identical across two reloads and with a different lane config.
+  3. No "Midline stuck", "Bad seed" or NaN; loader time comparable to baseline.
+  4. No folded ribbon or wall edge at the tight turns.
+  5. On-road flag stays true when driven through every feature; autopilot lateral offset logged per feature.
+  6. Negative test: a loop returning within 30 m after 60 nodes buries the road (confirms the self-proximity rule).
+  7. With the flag off, `PromptDrive.content.map.check()` still passes on `synth-town-01@2026.11`.
+- **Output:** Appendix E, which fixes `BT_MAX`, `R_FILLET` and the self-proximity constants.
+
+### WP1 — Build hygiene — **S** — done (F.1)
+
+- **Goal:** `replaceOnce` asserts exactly one match; `WR_*` helper preamble.
+- **Files:** `scripts/build-main.js`. **Depends on:** WP0.
+- **Acceptance:** a duplicated anchor fails the build; existing patches still apply; pinned fingerprint unchanged.
+
+### WP2 — World-plan core — **S** — done (F.2)
+
+- **Goal:** `constants`, `recurrence`, `projection`; `npm run test:world`.
+- **Files (new):** `packages/world-plan/src/*`, `packages/world-plan/test/*`. **Modified:** `package.json`. **Depends on:** WP0.
+- **Acceptance:** golden replay of `synth-town-01` within 2.5 cm; projection round trip under 1 mm; north gives `y < 0`, east gives `x > 0`; a drift guard greps `D` for `const rl = 0.463;`.
+
+### WP3 — Facade and guided road — **M** — done (F.3)
+
+- **Goal:** `WorldRoads` facade, bundle, S1, S2, S6, S7, endless run-out.
+- **Files (new):** `src/world/{store,registry,WorldRoads}.js`, `scripts/build-world.js`. **Modified:** `scripts/build-main.js`, `index.html`, `package.json`, `AGENTS.md`. **Depends on:** WP1, WP2.
+- **Acceptance:** a 5,000-node corridor matches offline within 1e-6 m; a non-finite steer logs and continues straight; saved progress does not collide between a world and rural on the same seed.
+- **Note from WP0:** the collision is real. A spike drive writes `<seed>_Hills_normal_node`, the next rural load resumes there and `content.map.check()` returns `map_start_offset` (Appendix E.11). S6 lands in the same change that makes a world selectable without the development switch.
+
+### WP4 — Terrain wrapper — **M**
+
+- **Goal:** S4; gentle terrain parameters per kind. Required by every guided world: without it the road climbs whatever the heightmap holds (Appendix E.7).
+- **Depends on:** WP3.
+- **Acceptance:** load time within 20% of baseline; no water, sea walls or bridges on a test world; grade along a 2,000-node test corridor stays under 8 %.
+
+### WP5 — Stamps and lanes — **M**
+
+- **Goal:** S3, lane lock, per-node metrics lane centre, per-node traffic spawn, per-node `vmax` in autodrive and traffic.
+- **Files (modified):** `scripts/build-main.js`, `src/traffic/TrafficManager.js`, `src/lanes/LaneRoads.js`. **Depends on:** WP3.
+- **Acceptance:** a 2-to-4-lane taper mid-route survives a lane-config change; lane metrics and traffic spawns match the per-node stamps; autopilot holds its lane through a 3-node 90° turn.
+
+### WP6 — Decoration gates — **M**
+
+- **Goal:** S5.
+- **Depends on:** WP5.
+- **Acceptance:** an urban flag gives zero walls, signs, trees and grass inside the footprint; rural worlds are unchanged.
+
+### WP7 — API and panel — **M**
+
+- **Goal:** §4.4.
+- **Files (modified):** `src/api/config.js`, `src/api/PromptDriveApi.js`, `api-test.html`, `API.md`, `README.md`. **New:** `src/world/WorldPanel.js`. **Depends on:** WP3.
+- **Acceptance:** `PromptDrive.config.set({ 'world.kind': 'highway' })` + `apply()` loads the world; `PromptDrive.world.position()` is correct; unknown map returns `unknown_map` at stage time.
+
+### WP8 — Scenery base — **M**
+
+- **Goal:** resolver, environment binding, streaming, kerbs and sidewalks.
+- **Files (new):** `src/world/scenery/{three,env,geom,rng,kits,build-ground,Scenery}.js`. **Depends on:** WP5, WP6.
+- **Acceptance:** a test box is lit at midday, near-black at night, shows the headlight cone within 80 m and fogs out; continuous kerb 300 m ahead with no gap over 2 cm in bends; no grass through pavement; +≤ 8 draw calls; five regenerations return the geometry count to baseline.
+
+### WP9 — Synthetic framework and highway corridor — **M**
+
+- **Goal:** chunked index-addressable generator; highway rules.
+- **Files (new):** `packages/world-plan/src/synth/*`, `packages/world-plan/src/corridor/*`. **Depends on:** WP3.
+- **Acceptance:** 100k nodes satisfy the self-proximity rule; chunks are deterministic.
+
+### WP10 — Highway kit — **M** — *Milestone A*
+
+- **Goal:** one-way engine carriageway, median, mirrored carriageway as scenery, guardrails, overpasses, gantries, noise walls.
+- **Files (new):** `src/world/scenery/build-highway.js`. **Depends on:** WP4, WP8, WP9.
+- **Acceptance:** endless highway drive; guardrails continuous; overpass every 1.2-2.5 km; autopilot holds its lane at top speed; +≤ 12 draw calls.
+
+### WP11 — Right-hand traffic — **L**
+
+- **Goal:** a handedness flag across the lanes block, marking shader, autodrive, traffic, metrics, nav apps, slot sides.
+- **Depends on:** WP5.
+- **Acceptance:** ego, traffic and API semantics mirror in a right-hand world; left-hand worlds are unchanged; pinned fingerprint unchanged.
+
+### WP12 — OSM importer — **L**
+
+- **Goal:** §4.7; pack write / read / hash; fixtures.
+- **Files (new):** `packages/world-plan/src/{osm,pack}/*`, `packages/world-plan/test/fixtures/*.osm.json`. **Depends on:** WP2.
+- **Acceptance:** fixture suite green (T-junction, 4-way, small and large roundabout, one-way pair, asymmetric lanes both ways, `oneway=-1`, courtyard multipolygon, layer crossing, private access); pack round-trips; a tampered file is rejected.
+
+### WP13 — Router and corridor — **L**
+
+- **Goal:** A* honouring one-ways, route validation, fillet-and-march, stamps, chain export, CLIs (`import-osm`, `build-route`, `check`).
+- **Files (new):** `packages/world-plan/src/{route,corridor,chain}/*`, `packages/world-plan/cli/*`. **Depends on:** WP12.
+- **Acceptance:** deflection × phase test stays within the tracking bound with `|bT| ≤ BT_MAX`; infeasible turns and self-proximity are rejected with clear messages; `npm run world:check` re-derives every committed map byte-identically without network access.
+
+### WP14 — Ingolstadt pack — **M**
+
+- **Goal:** `worlds/ingolstadt-01/<ver>/`, first route, licence files, attribution.
+- **Files (new):** `worlds/…`, `maps/…`. **Modified:** `scripts/build-main.js` (Attributions panel, D:21075), `README.md`. **Depends on:** WP13.
+- **Acceptance:** under 3 MB; validator clean; "Map data © OpenStreetMap contributors (ODbL)" visible on the splash and in-game.
+
+### WP15 — Map runtime — **M**
+
+- **Goal:** pack loader, hash verification, fail-closed overlay, `?map=`.
+- **Files (new):** `src/world/loader.js`. **Depends on:** WP3, WP13.
+- **Acceptance:** live nodes match `corridor.json`; a wrong hash blocks the load with `worldError`.
+
+### WP16 — Map scenery — **L** — *Milestone B*
+
+- **Goal:** buildings, side streets, junction patches, OSM source, clearance.
+- **Files (new):** `src/world/scenery/{plan,atlas,build-buildings,source-osm,props}.js`. **Depends on:** WP8, WP14, WP11.
+- **Acceptance:** a pinned Ingolstadt route is drivable end to end; blocks match osm.org at five spot checks and the map is not mirrored; `state().violations` is 0; within +40 draw calls and +80k triangles.
+
+### WP17 — Content integration — **S-M**
+
+- **Goal:** `CONTENT_MAPS` entries with a world identity; offline `road-graph.json` and `slots.json` with zone types.
+- **Files (modified):** `src/content/maps.js`, `scripts/content/export-slots.js`, `test/content/*`. **Depends on:** WP13, WP14.
+- **Acceptance:** a content session on the map world reaches `ready`; a wrong world fails closed.
+
+### WP18 — Suburban — **M**
+
+- **Goal:** curvy collector, cul-de-sac stubs, detached lots.
+- **Depends on:** WP9, WP16.
+- **Acceptance:** same seed gives the same chunk hash after reload; gabled houses visible to 600 m.
+
+### WP19 — Urban — **M** — *Milestone C*
+
+- **Goal:** lattice route, street wall, cross streets, night look.
+- **Depends on:** WP18.
+- **Acceptance:** at least 30% of windows lit at night; light count stays 5; a time-of-day switch causes no hitch over 50 ms.
+
+### Later (not scheduled)
+
+Junction choice by reload; position-based ground conform (relaxes the self-proximity rule); water, bridges and DEM through S4; in-app location picker (researcher-only, off in sessions); functional signals (a red light as a virtual stopped vehicle); OSM amenity POIs and `wgs84` pack locations; ghost traffic on the opposite carriageway.
+
+---
+
+## 7. Execution order
+
+```
+WP0 ─► WP1 ─┐
+       WP2 ─┴► WP3 ─┬► WP4 ───────────────┐
+                    ├► WP5 ─► WP6 ─► WP8 ─┤
+                    ├► WP7                ├► WP10 (Milestone A)
+                    └► WP9 ───────────────┘
+WP2 ─► WP12 ─► WP13 ─► WP14 ─┬► WP15
+WP5 ─► WP11 ─────────────────┼► WP16 (Milestone B) ─► WP18 ─► WP19 (Milestone C)
+                             └► WP17
+```
+
+WP12-WP13 are pure Node work and can run in parallel with WP3-WP10.
+
+---
+
+## 8. Global verification
+
+1. **Regression gate (every WP):** with no world active, `PromptDrive.content.map.check()` passes on `synth-town-01@2026.11` and `content.map.info().mismatches` is 0. This proves the inactive path is unchanged.
+2. **Offline equals live:** for any world, live node positions equal the offline corridor within 1e-6 m.
+3. `npm run build` (surfaces drifted anchors), `npm run test:content`, `npm run test:world`, `npm run world:check`.
+4. **Browser:** `npm run dev`, `?autostart=1`. Generation is `requestAnimationFrame`-driven and pauses in hidden tabs; keep the tab in front, or drive rAF with a batched pump from a temporary copy of `index.html` (delete it afterwards).
+5. Clear `localStorage` test keys after each browser run.
+
+---
+
+## Appendix A — Constants
+
+| Name | Value | Source |
+| --- | --- | --- |
+| `RL` | 0.463 rad per unit steer | D:13628 |
+| `STEP` | 10 m (two 5 m legs) | D:13629 |
+| `BT_MAX` | 1.5 (confirmed by WP0, Appendix E.5) | Engine clamp, D:14125 |
+| `R_FILLET` | 20 m preferred, 15 m minimum (WP0, Appendix E.5) | §4.6 |
+| `THETA_MAX` | 105° (not exercised by WP0) | §4.6 |
+| `mt` | 2000 nodes look-ahead | D:2866-2916 |
+| Self-proximity, hard | < 40 m apart needs ≥ 120 nodes along the route | `Gt + Bt + 30` at LOD 4. WP0 bracketed the LOD 2 threshold between 25 and 64 nodes (`Gt + Bt` = 50) |
+| Self-proximity, cosmetic | < 70 m apart needs ≥ 320 nodes | `Lt + Bt + 30` at LOD 4. Not exercised by WP0 |
+| `LANE_LOOKAHEAD`, `LANE_RAMP` | 60, 9 nodes | D:3028, D:3031 |
+
+## Appendix B — Horizons by view LOD (nodes)
+
+| LOD | `wt` fine | `Lt` near fwd | `Bt` rear | `Gt` LOD1 fwd |
+| --- | --- | --- | --- | --- |
+| 0 | 100 | 40 | 10 | 15 |
+| 1 | 100 | 90 | 15 | 25 |
+| 2 (default) | 110 | 180 | 20 | 30 |
+| 3 | 125 | 250 | 30 | 40 |
+| 4 | 150 | 250 | 40 | 50 |
+
+## Appendix C — three.js exports (r144, mangled)
+
+Obtained from `PromptDriveBridge.handles.THREE`. Resolve once and assert by behaviour (for example `new T.D().isMeshLambertMaterial`); a wrong letter fails silently otherwise.
+
+| Need | Letter |
+| --- | --- |
+| Mesh, Object3D, Group | `B`, `G`, `r` |
+| BufferGeometry, BufferAttribute, Float32BufferAttribute | `g`, `f`, `o` |
+| InstancedMesh, InstancedBufferAttribute | `u`, `t` |
+| MeshBasic / Lambert / Phong / Standard / ShaderMaterial | `C`, `D`, `E`, `F`, `Q` |
+| Box / Plane / Sphere geometry | `e`, `J`, `S` |
+| Vector2, Vector3 | `V`, `W` |
+| Texture | Not exported; use `material.map.constructor` (`src/content/PoiSigns.js:202-208`) |
+
+## Appendix D — Open questions
+
+1. Does WorlDrive still send `INIT` / `PROMPT_ACTIVE` to `src/integration/bridge.js`? If so they are ignored today; it should move to `config.set` / `config.apply`.
+2. The engine splash states CC BY-NC-ND 4.0 (D:21040-21046) while `LICENSE` is MIT. Committed OSM-derived data adds ODbL. The README should state "code MIT, map data ODbL".
+3. The unmerged MapGen branch (extra heightmap presets) is independent of this plan. Decide whether to rebase or drop it; it conflicts with current `main`.
+4. Does WorlDrive tolerate additive keys in `road-graph.json` (`junction`, `edge`, `georef`)?
+5. Each world version adds 2-3 MB to git history. Acceptable, or host packs outside the repo?
+
+## Appendix E — WP0 results
+
+Run on 2026-12-03 against `main` at `b516949` plus the WP0 patches. Settings: seed `3b2f86cd`, Hills, `normal` topography, view LOD 2, Roadster, lanes 1+1 unless stated. Harness: the Browser preview on a temporary copy of `index.html` that drives `requestAnimationFrame` from a timer and captures the console (deleted afterwards).
+
+Development switches added by the spike: `?worldSpike=basic | loop | seg:<count>x<steer>,…` and `&worldPose=x,z,heading`. Nothing is persisted and there is no panel. WP3 replaced `?worldSpike=` with the persisted `?world=test:<name>` (Appendix F).
+
+### E.1 Verdict
+
+| # | Check (§6, WP0) | Result |
+| --- | --- | --- |
+| 1 | Live nodes equal the offline recurrence | **Pass**, bit for bit (target was 1e-6 m) |
+| 2 | Same across reloads and lane configs | **Pass** |
+| 3 | No generator errors; loader time comparable | **Pass** |
+| 4 | No folded ribbon at tight turns | **Pass** for the road surface up to 16 m wide; walls on the inside of a turn not inspected |
+| 5 | On-road through every feature; autopilot offset logged | **Pass** up to `|bT|` 1.5; at 1.7 the autopilot crosses the centreline |
+| 6 | Self-crossing destroys the road | **Confirmed**, but the test as written (64 nodes) passes at view LOD 2; it fails at 13 and 25 nodes |
+| 7 | Rural unchanged with the switch off | **Pass**, bit for bit against the committed engine; `content.map.check()` ok |
+
+The mechanism works. The steer table alone is enough to make the engine road follow an external layout.
+
+### E.2 Geometry and determinism
+
+Method: SHA-256 over the `Float64Array` of `x, z, a` for nodes 5-2005 (the engine trims nodes behind the car and keeps 2,000 ahead), compared with `runCorridor` from `packages/world-plan` run in Node.
+
+| Corridor | Hash (live = offline) |
+| --- | --- |
+| `basic` | `a00981f2…d86b733a` |
+| Drive table (`seg:14x0,3x-1.13,12x0,5x0.6,5x-0.6,12x0,2x-1.7,12x0,3x1.13,12x0,2x1.7,12x0,20x0.072`) | `09c9f74b…3f8fa519` |
+| `basic` with `worldPose=1200,-800,0.6` | `1cb43c98…507bd270` |
+
+- Every node's `t` equals its table entry. No non-finite `x, y, z, a` in any run.
+- `basic` gave identical node data on seven loads, including one with lanes 3+2 at 3.2 m (`w` = 8 on every node).
+- A load that resumed from saved node 127 attached normally, so the loader fast-forward works with a steer table. Its hash window was not compared offline.
+- `worldPose`: node 5 sits at (1241.2668, −771.7679) with heading 0.6, the car spawns on it with the on-road flag set.
+
+### E.3 Loader
+
+Three alternating loads each. CPU time is the time spent inside `requestAnimationFrame` callbacks until "Loading complete"; wall-clock time in this harness ranged from 0.9 s to 9 s for both and was not used.
+
+| | Rural (native) | Guided (`basic`) |
+| --- | --- | --- |
+| CPU ms to "Loading complete" | 1887, 2240, 2123 | 2809, 2028, 1961 |
+| Engine "Topography initialised in" (ms) | 619, 512, 593 | 491, 456, 333 |
+| Frames to complete | 26, 25, 25 | 29, 23, 22 |
+
+No "Midline stuck" or "Bad seed" in any guided load. The rural load on this seed prints "Max revert; allowing emergency bridge" twice; the guided load never does.
+
+### E.4 Turn geometry
+
+For a steer held over two or more nodes the heading changes by `θ = |bT| · 0.463` per node. Mean radius is `10 / θ`; the tightest point of the spline is `R_min = 5 · cos³(θ/2) / sin(θ/2)`. "Edge collapses at" is measured from the engine's own 1 m sub-samples (`ps`, `ns`): the offset at which the inside edge stops advancing. The advance ratio is 1 on a straight, 0 where the edge collapses and negative where it folds back.
+
+| `|bT|` | θ per node | Mean R | `R_min` (formula) | Inside edge collapses at (measured) | Advance ratio at 3 m / 8 m offset |
+| --- | --- | --- | --- | --- | --- |
+| 0.6 | 15.9° | 36.0 m | 35.1 m | about 35 m (extrapolated) | — / 0.77 |
+| 1.13 | 30.0° | 19.1 m | 17.4 m | 18 m | 0.83 / 0.56 |
+| 1.5 | 39.8° | 14.4 m | 12.2 m | 13 m | 0.77 / 0.39 |
+| 1.7 | 45.1° | 12.7 m | 10.3 m | 11 m | 0.73 / 0.28 |
+
+On a 16 m road (lanes 3+2) the lane markings stay continuous through the 3-node and 2-node 90° turns. The engine adds chevron signs and a guardrail on the outside of tight turns by itself. Anything placed farther than `R_min` on the inside of a turn folds; the scenery layer must clamp inside offsets to `R_min`.
+
+### E.5 Driving
+
+Autopilot on, runs of 0.5 to 1.2 km on four tables (lanes 1+1, plus 3+2 for the drive table): **0 off-road frames, 0 wrong-way frames, 0 non-finite positions.** The failing self-crossing cases are in E.8.
+
+- The autopilot chooses its own speed: 12.5-14.5 m/s through 80-90° turns, 19.5 m/s through the S-bend, 23-29 m/s on straights and the R = 300 m curve.
+- On 1+1 the ego lane centre is 1.5 m **left** of the centreline. This confirms left-hand traffic (§2.3).
+
+Deviation from the lane centre on the 6 m road, uninterrupted runs (+ is toward the driver's right; "inside" means the ego lane is on the inside of the turn):
+
+| Feature | Steer | Deviation (m) |
+| --- | --- | --- |
+| R = 300 m | 0.072 | −0.10 … −0.01 |
+| S-bend | ±0.6 × 5 | −0.41 … +0.47 |
+| 90° in 3 nodes, outside | −1.13 | −0.09 … +0.59 |
+| 90° in 3 nodes, inside | +1.13 | −0.49 … +0.13 |
+| 80° in 2 nodes, outside | −1.5 | −0.11 … +0.87 |
+| 80° in 2 nodes, inside | +1.5 | −0.66 … +0.43 |
+| 90° in 2 nodes, outside | −1.7 | −0.13 … +0.90 |
+| 90° in 2 nodes, inside | +1.7 | −0.69 … +1.82 and −0.68 … +2.39 (two runs) |
+
+At +1.7 on the inside lane the steering saturates at 0.48 rad and the car swings 0.3 to 0.9 m past the centreline for about 1.5 nodes. It stays on the road surface.
+
+### E.6 Regression
+
+- Switch off, same seed: the committed engine (`HEAD` bundle) and the patched engine produce the same SHA-256 over `x, y, z, a, t, w` for nodes 5-2005 (`b504421f…d22d5111`).
+- Switch off, seed `b4e6eba7`: `PromptDrive.content.map.check('synth-town-01', '2026.11')` returns `{ ok: true }`.
+- Switch on, seed `b4e6eba7`: the same call returns `map_mismatch` at `n_50`. A guided world cannot pass as the pinned map.
+- `npm run build`, `npm run test:world` (9 tests) and `npm run test:content` pass.
+
+### E.7 Terrain under a guided road
+
+The rural generator steers around steep ground. A steer table does not. `basic` from pose (1200, −800) reaches a 44 % grade at node 295, and 181 of the first 395 nodes are steeper than 15 %. The road is still drivable and the engine cuts it into the hillside, but it does not look like a road anyone would build. WP4 therefore gates Milestone A.
+
+### E.8 Self-proximity
+
+View LOD 2 (`Bt` 20, `Gt` 30, `Lt` 180 nodes).
+
+| Case | Gap | Nodes between passes | Result |
+| --- | --- | --- | --- |
+| 270° loop, R = 95 m, right-angle crossing (`loop`) | 0 m | 64 | Clean. 0 off-road frames, lane offset steady, crossing renders normally |
+| Three left turns round a block, right-angle crossing (`seg:20x0,3x1.13,3x0,3x1.13,3x0,3x1.13,30x0`) | 1.7 m | 25 | Fails. Terrain covers the road before the crossing, the car is thrown about 70 m upward, 2,180 off-road frames, the drive does not recover |
+| Cloverleaf, 270° in 9 nodes (`seg:20x0,9x1.13,30x0`) | about 1 m | 13 | Fails. Grass over the road, the car sinks into the surface of the first pass, 223 off-road frames, speed drops to 6.6 m/s |
+| Hairpin, parallel legs (`seg:20x0,6x1.13,30x0`) | 38 m | 8-44 | Clean. 0 off-road samples, both legs render |
+
+The threshold at LOD 2 lies between 25 and 64 nodes, consistent with `Gt + Bt` = 50. The LOD 4 figure (90, 120 with margin) follows from the same formula and was not measured. Distance matters less than expected: 38 m between parallel legs is already clean.
+
+### E.9 Decisions
+
+| Constant | Decision |
+| --- | --- |
+| `BT_MAX` | 1.5, hard cap in the corridor builder |
+| `R_FILLET` | 20 m preferred (steer about 1.08, deviation within 0.6 m), 15 m minimum (steer about 1.44, within 0.9 m) |
+| Self-proximity, hard | Unchanged: under 40 m needs 120 nodes. Validated at LOD 2 only |
+| Self-proximity, cosmetic | Unchanged, unverified |
+| Inside offsets | Scenery clamps any inside offset to `R_min` of the local steer (E.4) |
+
+### E.10 What this changes in later work packages
+
+1. **WP3, S6 is not optional.** A spike drive saves its progress under the rural key (`<seed>_Hills_normal_node`). The next rural load on that seed resumes mid-road and `content.map.check()` returns `map_start_offset`. Until S6 lands, clear that key after using the development switch.
+2. **WP4 gates Milestone A** (E.7). §7 and WP10 are updated.
+3. **WP5:** the autopilot already slows for curvature, so per-node `vmax` is for speed limits, not for turn safety.
+4. **WP6:** the engine places chevrons and guardrails on tight turns on its own. The decoration gate must cover them in urban worlds.
+5. **WP8:** `ps` / `ns` exist only for about 110 nodes ahead of the car at LOD 2 (`wt`). Scenery that needs the smooth centreline farther out evaluates the spline from `packages/world-plan`.
+6. **WP5:** `LaneRoads.set` on a live road clamps to ±1 lane per direction per apply. World stamps must not go through the live setter.
+7. **WP1:** `scripts/build-main.js` now has a `replaceUnique` helper (throws unless the anchor matches exactly once). The WP0 patches use it; WP1 moves the older patches onto it. *Done in WP1:* the strict helper is `replaceOnce` in `scripts/lib/replace-once.js` and every patch uses it (Appendix F.1).
+
+### E.11 Not verified
+
+- Self-proximity thresholds at view LOD 0, 1, 3 and 4, and the cosmetic rule.
+- Walls and barriers on the inside of tight turns.
+- Corners over 90° as a single fillet (`THETA_MAX`).
+- `straight` and `flat` topography and the Planet scene. The guided steer is applied after the `straight` override in the patch, but that path was not run.
+- Traffic actors on a guided road (traffic was off).
+- Frame rate. The harness does not pace frames like a real display.
+
+### E.12 Harness notes
+
+- `npx serve` redirects `/zz-test.html?…` to `/zz-test` and drops the query string. Open `/zz-test?…` directly.
+- Vehicle physics runs on wall-clock time, so a timer-driven frame pump does not change driving speed.
+- Driving writes `<seed>_<scene>_<topography>_node`, `has-autodrive`, `no_prompt_fps` and `seen-boost` to `localStorage`; `LaneRoads.apply()` writes `pd-lane-config` and reloads the page. Remove them after a run.
+
+## Appendix F — WP1-WP3 results
+
+Done on 2026-12-03, same harness and settings as Appendix E.
+
+### F.1 WP1 — build hygiene
+
+- `scripts/lib/replace-once.js` throws on a missing anchor, on an anchor that matches more than once (`matched N times`) and on an empty anchor, and inserts the replacement literally. Every patch in `scripts/build-main.js` uses it; the WP0 `replaceUnique` is gone.
+- Every existing anchor already matched exactly once: switching to the strict helper rebuilt a byte-identical main bundle.
+- `npm run test:build` (6 tests): the helper cases, plus a check that rebuilding reproduces the committed main bundle.
+- The `WR_*` preamble (before `const laneNextWidth`, D:3138) now holds `WR_get`, `WR_on`, `WR_steer` (+ `WR_badSteer`), `WR_pose0`, `WR_suffix`, `WR_tick` and `WR_reset`.
+
+### F.2 WP2 — world-plan core
+
+- `packages/world-plan/src/projection.js`: `createProjection({ lat, lon, h })` returns `toLocal(lat, lon, h) → { x, y, z }` (x east, z south, y up) and `toWgs84(x, z, y)`; plus `headingToBearing` / `bearingToHeading` (bearing = a + 90°). WGS84 → ECEF → ENU on the exact ellipsoid.
+- Tests (`npm run test:world`, 16 in the package): origin maps to 0; north gives z < 0, east gives x > 0; 0.01° is 1,112.1 m of latitude and 734.4 m of longitude at 48.77° N; round trip under 1 mm over a 6 km square; stepping the recurrence at bearing 0 moves north and +normal points east.
+
+### F.3 WP3 — facade and guided road
+
+Runtime (`src/world/` → `static/js/world.js`, loaded after `traffic.js`, before `api.js` and the main bundle):
+
+- `registry.js`: kinds `rural | highway | suburban | urban | map | test`. This build loads `rural` and `test`; the others return `kind_unavailable`. `test` is a development kind for steer tables: built-ins `basic` (162 nodes, the WP0 table), `turns` (114, the WP0 drive table), `loop` (85) and `long` (5,000), or `test:seg:<count>x<steer>,…`. Tables are validated (|steer| ≤ 2.5, at most 100,000 nodes, first 6 steers 0) and so is the pose (finite, within ±1e6 m). World ids are `rural`, `test:<name>` or `test:seg:<fnv1a>`, plus `@<fnv1a>` for a pose.
+- `store.js`: `localStorage['pd-world-config']`, absent for rural. Unreadable or invalid → rural with a warning.
+- `WorldRoads.js`: the facade (`get / set / reset / apply / subscribe / list / active / segments / steerAt / live / error / progressSuffix / on`) and the engine contract. `?world=` and `&worldPose=` are persisted at load; an invalid `?world=` keeps the stored world and is reported by `error()`. API reference: `API.md`, "Guided worlds (preview)".
+
+Engine seams added to WP0's S1 / S2 (`scripts/build-main.js`):
+
+- S6: `getConfigKey()` appends `WR_suffix()` (`_world-<id>`, empty for rural). `checkRecordBreak` returns false and `submitRecord` sends nothing while a guided world is active.
+- S7: `WR_tick(e)` after `trafficTick` attaches lazily once the car sits on a node and then calls `_engineUpdate` every frame; `WR_reset()` at the top of `pregenerate()`. Both return at once on the rural road.
+- `WR_steer` logs the first unusable steer and reports every one to `_engineSteerError`.
+
+First-party changes: `progressNodeKey()` in `src/api/PromptDriveApi.js` appends `WorldRoads.progressSuffix()`, so `config.set({'scene.startNode': n})` stages the stored world's key. `checkLiveMap` (`src/content/maps.js`) returns `map_mismatch` when the loaded world differs from the map's (`rural` for every registry map), and `content.map.apply()` sets the stored world back to rural.
+
+Changes from the plan:
+
+- `world.kind` in `PromptDrive.config` and `PromptDrive.world` stay in WP7; until then `?world=` and `window.WorldRoads` are the interface.
+- Found in verification: `content.map.apply()` stored rural, but its reload kept `?world=test:basic` in the URL and re-selected the test world. `WorldRoads.set()` / `reset()` now remove `world` and `worldPose` from the address bar (they were persisted at load, so nothing is lost).
+
+Verification (Browser preview, seed `3b2f86cd`, `test:long` from pose (1200, −800, 0.6) unless stated):
+
+| Check | Result |
+| --- | --- |
+| 5,000-node corridor matches offline (target 1e-6 m) | **Pass.** Nodes 5-2005: max deviation 0 m and 0 rad, SHA-256 of `x, z, a` equal to the Node `runCorridor` (`179b6e9e…2f9bfc29`). After `config.set({'scene.startNode': 3000})` + `apply()`, nodes 3005-5005: max deviation 0 m. Node 3005 depends on every earlier steer, so the loader's fast-forward reproduced the nodes in between too |
+| Non-finite steer logs and continues straight | **Pass.** NaN injected at k = 3995 (table steer −0.003) during the fast-forward: one warning, "non-finite steer for node 3996 (NaN); continuing straight", `steerErrors` 1, no non-finite node. The live road equals the replay with that steer set to 0 (0 m) and differs from the unmodified table by up to 41.9 m 2,000 nodes later |
+| Saved progress does not collide | **Pass.** A 25-node drive wrote only `3b2f86cd_Hills_normal_world-test-long-a1ee9ef3_node`. A rural load on the same seed used key `3b2f86cd_Hills_normal` and started at node 0 while the world key held 5006 |
+| Route end | `routeEnd` fired once, at node 5000; the autopilot drove on into the run-out with 0 off-road frames |
+| Rural unchanged | `?world=rural`, same seed: SHA-256 of `x, y, z, a, t, w` for nodes 5-2005 is `b504421f…d22d5111`, identical to the committed engine (E.6) |
+| Content map | `test:basic` on seed `b4e6eba7`: `content.map.check()` → `map_mismatch` ("expected world "rural", loaded world "test:basic""). `content.map.apply()` → reload on rural → `{ ok: true }` |
+| Build and tests | `npm run build` (bundles unchanged by a second build); `test:world` 30, `test:build` 6, `test:content` 35, all pass |
+
+Not verified:
+
+- Record gating. It needs a timed 160-node run on a guided world; the patch was only reviewed.
+- `pregenerate` without a reload (an in-game scene or topography change) on a guided world. `_engineReset` is unit-tested only.
+- Traffic on a guided road, other topographies, the Planet scene (as E.11).
+- Every load in the harness requests `GET /null` (an `<img>` with a null `src`, about 1.1 s after load) and gets a 404. `world.js` creates no DOM, so it is not from this work; not traced further.

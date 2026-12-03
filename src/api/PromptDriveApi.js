@@ -496,7 +496,15 @@ function progressNodeKey() {
   const seed = pick('scene.seed', 'seed', '');
   const sceneName = pick('scene.sceneName', 'config-scene-name', 'Hills');
   const topography = pick('scene.topography', 'config-scene-topography', 'normal');
-  return seed + '_' + sceneName + '_' + topography + '_node';
+  // Guided worlds save progress under their own key (WorldRoads seam S6). The
+  // next load runs the stored world, so use its suffix; rural has none.
+  let world = '';
+  try {
+    const wr = typeof window !== 'undefined' ? window.WorldRoads : null;
+    const s = wr && wr.progressSuffix ? wr.progressSuffix() : '';
+    if (typeof s === 'string') world = s;
+  } catch (_e) {}
+  return seed + '_' + sceneName + '_' + topography + world + '_node';
 }
 
 function applyStatic(opts) {

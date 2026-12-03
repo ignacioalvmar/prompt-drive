@@ -1,0 +1,246 @@
+/**
+ * Public facade for guided worlds, exposed as `window.WorldRoads`
+ * (worlds-plan.md §4).
+ *
+ * The engine keeps its single linked-list road. When a guided world is
+ * active, the patched midline generator asks this facade for the steering
+ * scalar of every new node instead of deriving it from the heightmap feelers
+ * (seam S1) and for the pose of node 0 (seam S2). Terrain flattening, road
+ * mesh, physics, traffic, autodrive and metrics are untouched. Saved progress
+ * is keyed per world (S6) and the facade follows the drive (S7).
+ *
+ * The world is read once per page load. `set()` stores the intent for the next
+ * load and `apply()` reloads, the same model as `LaneRoads` and the seed.
+ *
+ * API:
+ *   WorldRoads.get()              -> stored world config (applies on next load)
+ *   WorldRoads.set(specOrConfig)  -> { ok, value } | { ok: false, code, message }
+ *   WorldRoads.reset()            -> back to the rural road (next load)
+ *   WorldRoads.apply()            -> reload so the stored world takes effect
+ *   WorldRoads.subscribe(fn)      -> fn(cfg) when the stored world changes
+ *   WorldRoads.list()             -> { kinds: [...], tests: [...] }
+ *   WorldRoads.active()           -> the world this page runs (always an object;
+ *                                    guided: false for rural)
+ *   WorldRoads.segments()         -> active steer table as [count, steer] pairs
+ *   WorldRoads.steerAt(k)         -> steer that creates node k + 1 (0 beyond)
+ *   WorldRoads.live()             -> { attached, vehicleIndex, routeEndNode,
+ *                                      routeEnded, steerErrors }
+ *   WorldRoads.error()            -> why ?world= was rejected, or null
+ *   WorldRoads.progressSuffix(c?) -> saved-progress key suffix of the stored
+ *                                    world (or of config c)
+ *   WorldRoads.on(type, fn)       -> 'attach' | 'routeEnd' | 'reset'; returns
+ *                                    an unsubscribe function
+ *
+ * Query parameters (persisted like ?seed=):
+ *   ?world=rural | test:<name> | test:seg:<count>x<steer>,...
+ *   &worldPose=x,z,heading        pose of node 0, test worlds only
+ * A later set() / reset() removes both from the address bar, so the reload
+ * that applies the new world is not overridden by the old URL.
+ *
+ * Engine contract (underscore members, read by patched engine code; see
+ * scripts/build-main.js):
+ *   _on()             boolean, constant for the page
+ *   _steer(k)         pure function of k (the loader fast-forwards and may
+ *                     restart); 0 beyond the table, the endless run-out
+ *   _pose0()          { x, z, a } of node 0, or null for the native origin
+ *   _suffix()         saved-progress suffix of the active world
+ *   _engineAttach(h)  { roadState, ego, sceneConfig } once the car is placed
+ *   _engineUpdate(dt) every frame while attached
+ *   _engineReset()    the engine is regenerating the road
+ *   _engineSteerError(k, detail)  a steer was unusable; the engine went straight
+ */
+
+function readWorldQuery() {
+  try {
+    return typeof window !== 'undefined' && window.location ? new URLSearchParams(window.location.search) : null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+/** Resolve the world for this page: ?world= (persisted) or the stored one. */
+function bootWorld(store) {
+  const qs = readWorldQuery();
+  const spec = qs ? qs.get('world') : null;
+  const poseText = qs ? qs.get('worldPose') : null;
+  let error = null;
+  if (qs && qs.get('worldSpike') != null) {
+    console.warn('WorldRoads: ?worldSpike= was replaced by ?world=test:<name>; ignored');
+  }
+  if (spec != null) {
+    let res = parseWorldSpec(spec);
+    if (res.ok && poseText != null) {
+      const pose = parsePoseText(poseText);
+      if (pose) res.value.pose = pose;
+      else res = worldError('bad_pose', 'worldPose must be x,z,heading');
+    }
+    if (res.ok) res = store.set(res.value);
+    if (!res.ok) {
+      error = { code: res.code, message: res.message, source: 'query', spec: spec };
+      console.warn('WorldRoads: ?world=' + spec + ' rejected (' + res.code + ': ' + res.message + '); keeping the stored world');
+    }
+  } else if (poseText != null) {
+    console.warn('WorldRoads: worldPose needs ?world=test:...; ignored');
+  }
+  const world = resolveWorld(store.get());
+  if (world.guided) {
+    console.log('WorldRoads: guided world ' + world.id + ' (' + world.table.length + ' table nodes, then straight)');
+  }
+  return { world: world, error: error };
+}
+
+/**
+ * After the stored world changes, drop ?world= / &worldPose= from the address
+ * bar. They were persisted at boot, so nothing is lost, and leaving them would
+ * make the next reload (apply(), content map.apply()) re-select the old world.
+ */
+function dropWorldQuery() {
+  try {
+    if (typeof window === 'undefined' || !window.history || !window.history.replaceState) return;
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has('world') && !url.searchParams.has('worldPose')) return;
+    url.searchParams.delete('world');
+    url.searchParams.delete('worldPose');
+    window.history.replaceState(window.history.state, '', url.toString());
+  } catch (_e) {
+    /* best effort */
+  }
+}
+
+/** set / reset through the facade: store, then clear a stale URL override. */
+function setWorld(input) {
+  const res = worldStore.set(input);
+  if (res.ok) dropWorldQuery();
+  return res;
+}
+
+const worldStore = new WorldStore();
+const worldBoot = bootWorld(worldStore);
+const worldActive = worldBoot.world;
+
+const worldLive = {
+  attached: false,
+  vehicleIndex: null,
+  // The table creates nodes 1..length; node `length` is the real end of the
+  // route and everything after it is the straight run-out.
+  routeEndNode: worldActive.guided ? worldActive.table.length : null,
+  routeEnded: false,
+  steerErrors: 0,
+  firstSteerError: null,
+};
+let worldHandles = null;
+
+const worldListeners = { attach: new Set(), routeEnd: new Set(), reset: new Set() };
+
+function emitWorld(type, payload) {
+  for (const fn of worldListeners[type]) {
+    try {
+      fn(payload);
+    } catch (e) {
+      console.error('WorldRoads: ' + type + ' listener failed', e);
+    }
+  }
+}
+
+function describeActive() {
+  return {
+    id: worldActive.id,
+    kind: worldActive.kind,
+    spec: worldActive.spec,
+    label: worldActive.label,
+    guided: worldActive.guided,
+    nodes: worldActive.guided ? worldActive.table.length : null,
+    pose0: worldActive.pose0 ? Object.assign({}, worldActive.pose0) : null,
+    suffix: worldActive.suffix,
+  };
+}
+
+function steerOf(k) {
+  if (!worldActive.guided || !(k >= 0)) return 0;
+  return k < worldActive.table.length ? worldActive.table[k] : 0;
+}
+
+const WorldRoads = {
+  get: () => worldStore.get(),
+  set: (input) => setWorld(input),
+  reset: () => setWorld({ kind: 'rural' }),
+  apply: () => {
+    if (typeof location !== 'undefined') location.reload();
+  },
+  subscribe: (fn) => worldStore.subscribe(fn),
+  list: () => listWorlds(),
+  /** Canonical spec string of the stored world (or of config / spec `input`). */
+  spec(input) {
+    if (input === undefined) return worldSpec(worldStore.get());
+    const res = normaliseWorld(input);
+    return res.ok ? worldSpec(res.value) : null;
+  },
+  active: () => describeActive(),
+  segments: () => (worldActive.guided ? worldActive.segments.map((s) => [s[0], s[1]]) : null),
+  steerAt: (k) => steerOf(k),
+  live() {
+    const out = Object.assign({}, worldLive);
+    out.firstSteerError = worldLive.firstSteerError ? Object.assign({}, worldLive.firstSteerError) : null;
+    return out;
+  },
+  error: () => (worldBoot.error ? Object.assign({}, worldBoot.error) : null),
+  /**
+   * Saved-progress suffix of the stored world, or of `input`; null when
+   * `input` is not a valid world. The integration API uses it to stage a
+   * start node for the next load.
+   */
+  progressSuffix(input) {
+    if (input === undefined) return worldSuffix(worldStore.get());
+    const res = normaliseWorld(input);
+    return res.ok ? worldSuffix(res.value) : null;
+  },
+  on(type, fn) {
+    const set = worldListeners[type];
+    if (!set || typeof fn !== 'function') return () => false;
+    set.add(fn);
+    return () => set.delete(fn);
+  },
+  kinds: WORLD_KINDS.slice(),
+  limits: Object.assign({}, WORLD_LIMITS),
+
+  // --- engine seam (see header) ---
+  _on: () => worldActive.guided,
+  _steer: (k) => steerOf(k),
+  _pose0: () => (worldActive.pose0 ? Object.assign({}, worldActive.pose0) : null),
+  _suffix: () => worldActive.suffix,
+  _engineAttach(handles) {
+    worldHandles = handles || null;
+    worldLive.attached = !!worldHandles;
+    emitWorld('attach', describeActive());
+  },
+  _engineUpdate(_dt) {
+    const road = worldHandles && worldHandles.roadState;
+    if (!road) return;
+    const k = road.vehicleIndex;
+    if (typeof k !== 'number' || !isFinite(k)) return;
+    worldLive.vehicleIndex = k;
+    if (!worldLive.routeEnded && worldLive.routeEndNode !== null && k >= worldLive.routeEndNode) {
+      worldLive.routeEnded = true;
+      emitWorld('routeEnd', { world: worldActive.id, node: k, routeEndNode: worldLive.routeEndNode });
+    }
+  },
+  _engineReset() {
+    worldHandles = null;
+    worldLive.attached = false;
+    worldLive.vehicleIndex = null;
+    worldLive.routeEnded = false;
+    emitWorld('reset', describeActive());
+  },
+  _engineSteerError(k, detail) {
+    worldLive.steerErrors += 1;
+    if (!worldLive.firstSteerError) {
+      worldLive.firstSteerError = { node: k + 1, detail: String(detail) };
+    }
+  },
+};
+
+if (typeof window !== 'undefined') {
+  window.WorldRoads = WorldRoads;
+}
+
+export default WorldRoads;
