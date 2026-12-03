@@ -78,6 +78,189 @@ function isTerrainProfile(p) {
 }
 
 
+/* --- stamps.js --- */
+// Per-node lane stamps for guided worlds (worlds-plan.md, seam S3 / WP5).
+//
+// Every engine road node carries a lane stamp: laneTotal, laneDivRatio,
+// laneEgoRatio, laneWidth and laneIsDefault, and its half-width
+// w = laneTotal * laneWidth / 2 (src-extracted/deobfuscated.js, the lane block
+// after `let Yt`). The road surface, markings, autopilot line, metrics and
+// traffic all read those fields. On the rural road they come from the global
+// LaneRoads intent; a guided world instead stamps every node from a run-length
+// table, so a lane layout is part of the world and survives any LaneRoads
+// change.
+//
+// A table is a list of segments [count, { forward, backward, width, vmax }]
+// over node indices 0, 1, 2, ... (node k is the k-th node from the head):
+//
+//   forward   lanes in the driving direction, 1-5
+//   backward  oncoming lanes, 0-5
+//   width     metres per lane, 2.4-3.75, or null for the world's road width
+//   vmax      speed limit in m/s, or null for none
+//
+// Where the layout changes, the first LANE_RAMP nodes of the new segment taper
+// from the previous node's values with the engine's smoothstep
+// (`laneRestampAhead`), so the values here equal the live ones bit for bit.
+// The speed limit steps at the segment start. The last segment runs on past
+// the end of the table, like the straight run-out of a steer table.
+//
+// This file is bundled into static/js/world.js as is: keep it free of imports.
+
+/** Nodes a layout change tapers over (engine `LANE_RAMP`). */
+const LANE_RAMP = 9;
+
+/** What a stamp table may hold. Lane limits mirror src/lanes/config.js. */
+const STAMP_LIMITS = Object.freeze({
+  forward: Object.freeze({ min: 1, max: 5 }),
+  backward: Object.freeze({ min: 0, max: 5 }),
+  width: Object.freeze({ min: 2.4, max: 3.75 }),
+  // m/s: 3.6 to 252 km/h.
+  vmax: Object.freeze({ min: 1, max: 70 }),
+  // Nodes in one table, as for steer tables.
+  nodes: 100000,
+});
+
+function stampError(message) {
+  return { ok: false, code: 'bad_lanes', message: message };
+}
+
+function inRange(v, lim) {
+  return v >= lim.min && v <= lim.max;
+}
+
+/**
+ * Validate a stamp table. Returns { ok: true, value } with a canonical copy
+ * ([count, { forward, backward, width, vmax }], null for a default) or
+ * { ok: false, code: 'bad_lanes', message }.
+ */
+function checkLaneSegments(segments) {
+  if (!Array.isArray(segments) || segments.length === 0) {
+    return stampError('lanes must be a non-empty array of [count, { forward, backward, width, vmax }]');
+  }
+  const out = [];
+  let total = 0;
+  for (let s = 0; s < segments.length; s++) {
+    const seg = segments[s];
+    if (!Array.isArray(seg) || seg.length !== 2 || !seg[1] || typeof seg[1] !== 'object' || Array.isArray(seg[1])) {
+      return stampError('lane segment ' + s + ' must be [count, { forward, backward, width, vmax }]');
+    }
+    const count = seg[0];
+    const st = seg[1];
+    if (!Number.isInteger(count) || count < 1) {
+      return stampError('lane segment ' + s + ': count must be a positive integer');
+    }
+    if (!Number.isInteger(st.forward) || !inRange(st.forward, STAMP_LIMITS.forward)) {
+      return stampError('lane segment ' + s + ': forward must be an integer ' + STAMP_LIMITS.forward.min + '-' + STAMP_LIMITS.forward.max);
+    }
+    if (!Number.isInteger(st.backward) || !inRange(st.backward, STAMP_LIMITS.backward)) {
+      return stampError('lane segment ' + s + ': backward must be an integer ' + STAMP_LIMITS.backward.min + '-' + STAMP_LIMITS.backward.max);
+    }
+    const width = st.width == null ? null : st.width;
+    if (width !== null && (typeof width !== 'number' || !Number.isFinite(width) || !inRange(width, STAMP_LIMITS.width))) {
+      return stampError('lane segment ' + s + ': width must be null or ' + STAMP_LIMITS.width.min + '-' + STAMP_LIMITS.width.max + ' m');
+    }
+    const vmax = st.vmax == null ? null : st.vmax;
+    if (vmax !== null && (typeof vmax !== 'number' || !Number.isFinite(vmax) || !inRange(vmax, STAMP_LIMITS.vmax))) {
+      return stampError('lane segment ' + s + ': vmax must be null or ' + STAMP_LIMITS.vmax.min + '-' + STAMP_LIMITS.vmax.max + ' m/s');
+    }
+    for (const key of Object.keys(st)) {
+      if (key !== 'forward' && key !== 'backward' && key !== 'width' && key !== 'vmax') {
+        return stampError('lane segment ' + s + ': unknown field "' + key + '"');
+      }
+    }
+    total += count;
+    if (total > STAMP_LIMITS.nodes) {
+      return stampError('a lane table may cover at most ' + STAMP_LIMITS.nodes + ' nodes');
+    }
+    out.push([count, { forward: st.forward, backward: st.backward, width: width, vmax: vmax }]);
+  }
+  return { ok: true, value: out };
+}
+
+/**
+ * Engine lane fields of one layout, as `laneSync` resolves a non-default
+ * layout: the ego drives the innermost forward lane.
+ */
+function laneTarget(forward, backward, laneWidth) {
+  const total = Math.max(1, forward + backward);
+  const dividerRatio = (backward - forward) / total;
+  return {
+    laneTotal: total,
+    laneDivRatio: dividerRatio,
+    laneEgoRatio: dividerRatio + 1 / total,
+    laneWidth: laneWidth,
+  };
+}
+
+/**
+ * Compile a canonical table for lookups by node index. `defaultWidth` is the
+ * lane width of segments with width null (the world's road width).
+ */
+function compileStamps(segments, defaultWidth) {
+  const starts = [];
+  const from = [];
+  const to = [];
+  const vmax = [];
+  let start = 0;
+  for (let s = 0; s < segments.length; s++) {
+    const st = segments[s][1];
+    const target = laneTarget(st.forward, st.backward, st.width == null ? defaultWidth : st.width);
+    starts.push(start);
+    to.push(target);
+    vmax.push(st.vmax == null ? null : st.vmax);
+    // Segment 0 starts at the head with its full layout. Later segments taper
+    // from the values of the node before them (the last node of the previous
+    // segment), which may itself sit inside an unfinished taper when that
+    // segment is shorter than LANE_RAMP.
+    from.push(s === 0 ? target : taperFields(from[s - 1], to[s - 1], segments[s - 1][0] - 1));
+    start += segments[s][0];
+  }
+  return { starts: starts, from: from, to: to, vmax: vmax, nodes: start };
+}
+
+/** Fields of node j (0-based) inside a segment tapering from `a` to `b`. */
+function taperFields(a, b, j) {
+  if (a === b) return b;
+  const step = j + 1;
+  const t = step >= LANE_RAMP ? 1 : step / LANE_RAMP;
+  const s = t * t * (3 - 2 * t); // smoothstep, as the engine computes it
+  return {
+    laneTotal: a.laneTotal + (b.laneTotal - a.laneTotal) * s,
+    laneDivRatio: a.laneDivRatio + (b.laneDivRatio - a.laneDivRatio) * s,
+    laneEgoRatio: a.laneEgoRatio + (b.laneEgoRatio - a.laneEgoRatio) * s,
+    laneWidth: a.laneWidth + (b.laneWidth - a.laneWidth) * s,
+  };
+}
+
+/**
+ * Stamp of node k: { laneTotal, laneDivRatio, laneEgoRatio, laneWidth,
+ * laneIsDefault: false, w, vmax } (vmax null when there is no limit), or null
+ * for a negative or non-integer k.
+ */
+function stampAt(compiled, k) {
+  if (!compiled || !Number.isInteger(k) || k < 0) return null;
+  const starts = compiled.starts;
+  // Last segment starting at or before k (binary search; the last one runs on).
+  let lo = 0;
+  let hi = starts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (starts[mid] <= k) lo = mid;
+    else hi = mid - 1;
+  }
+  const f = taperFields(compiled.from[lo], compiled.to[lo], k - starts[lo]);
+  return {
+    laneTotal: f.laneTotal,
+    laneDivRatio: f.laneDivRatio,
+    laneEgoRatio: f.laneEgoRatio,
+    laneWidth: f.laneWidth,
+    laneIsDefault: false,
+    w: f.laneTotal * f.laneWidth / 2,
+    vmax: compiled.vmax[lo],
+  };
+}
+
+
 /* --- registry.js --- */
 /**
  * World registry: the kinds of world, which of them this build can load, and
@@ -100,9 +283,19 @@ function isTerrainProfile(p) {
  * 2,000 nodes ahead of the car), so every table ends in an endless straight
  * run-out.
  *
+ * A world may also stamp its own lanes (seam S3): `lanes` is a run-length
+ * table [count, { forward, backward, width, vmax }] over node indices (see
+ * packages/world-plan/src/stamps.js). Such a world controls the lane layout
+ * and speed limit of every node, and the LaneRoads intent has no effect on
+ * it. Custom tables take `lanes` next to `segments`; in the string form it
+ * follows the steer table: 'test:seg:90x0,3x-1.13;lanes:60x1+1,120x2+2w3.2v25'
+ * (<count>x<forward>+<backward>, then optional w<width m> and v<vmax m/s>).
+ * Built-in tables carry their own lanes or none.
+ *
  * Every guided kind also brings its own terrain profile (seam S4): the
  * engine builds the heightmap from it instead of the scene's topography.
  */
+
 
 
 
@@ -150,7 +343,7 @@ const WORLD_LIMITS = {
 
 // Built-in development tables. `basic` and `loop` are the WP0 spike tables
 // (Appendix E.2 and E.8); `turns` is the WP0 drive table; `long` is the WP3
-// acceptance corridor.
+// acceptance corridor; `lanes` is the WP5 stamp test.
 const WORLD_TEST_TABLES = {
   basic: {
     label: '90° at R = 300 m, 90° in 3 nodes, S-bend, 90° in 2 nodes',
@@ -170,6 +363,17 @@ const WORLD_TEST_TABLES = {
   long: {
     label: '5,000-node corridor of gentle alternating curves',
     segments: [[10, 0], [1000, 0.002], [1000, -0.002], [1000, 0.003], [1000, -0.003], [990, 0]],
+  },
+  lanes: {
+    label: 'Lane stamps: 1+1, taper to 2+2 (90 km/h) with two 90° turns in 3 nodes, a 1+1 zone at 50 km/h, then 2+1',
+    // Turns at nodes 91-93 (right) and 134-136 (left), both on the 2+2 road.
+    segments: [[90, 0], [3, -1.13], [40, 0], [3, 1.13], [140, 0]],
+    lanes: [
+      [60, { forward: 1, backward: 1 }],
+      [120, { forward: 2, backward: 2, width: 3.2, vmax: 25 }],
+      [60, { forward: 1, backward: 1, vmax: 13.9 }],
+      [1, { forward: 2, backward: 1, width: 3.5 }],
+    ],
   },
 };
 
@@ -193,6 +397,18 @@ function fnv1a(text) {
 
 function segmentsText(segments) {
   return segments.map((s) => s[0] + 'x' + s[1]).join(',');
+}
+
+// [[60, { forward: 1, backward: 1, width: null, vmax: null }], ...] -> "60x1+1,..."
+function lanesText(lanes) {
+  return lanes
+    .map((s) => s[0] + 'x' + s[1].forward + '+' + s[1].backward + (s[1].width != null ? 'w' + s[1].width : '') + (s[1].vmax != null ? 'v' + s[1].vmax : ''))
+    .join(',');
+}
+
+// Text after "test:seg:" for a custom table: steer segments, then lanes if any.
+function customText(cfg) {
+  return segmentsText(cfg.segments) + (cfg.lanes ? ';lanes:' + lanesText(cfg.lanes) : '');
 }
 
 /** Validate run-length segments; returns { ok, value } with a copy. */
@@ -254,6 +470,24 @@ function parseSegmentText(text) {
   return out;
 }
 
+// "60x1+1,120x2+2w3.2v25" -> [[60, { forward: 1, backward: 1 }], [120, { ..., width: 3.2, vmax: 25 }]]
+// A space is read as "+" too: an unencoded "+" in ?world= arrives as a space.
+function parseLaneText(text) {
+  const out = [];
+  const num = '((?:\\d+\\.?\\d*|\\.\\d+))';
+  const re = new RegExp('^\\s*(\\d+)x(\\d+)[+ ](\\d+)(?:w' + num + ')?(?:v' + num + ')?\\s*$', 'i');
+  const parts = String(text).split(',');
+  for (let p = 0; p < parts.length; p++) {
+    const m = re.exec(parts[p]);
+    if (!m) return null;
+    const st = { forward: parseInt(m[2], 10), backward: parseInt(m[3], 10) };
+    if (m[4] != null) st.width = parseFloat(m[4]);
+    if (m[5] != null) st.vmax = parseFloat(m[5]);
+    out.push([parseInt(m[1], 10), st]);
+  }
+  return out;
+}
+
 /** "x,z,a" -> { x, z, a } (unchecked), or null when it is not three numbers. */
 function parsePoseText(text) {
   const v = String(text).split(',').map((s) => (s.trim() === '' ? NaN : Number(s)));
@@ -277,17 +511,28 @@ function parseWorldSpec(text) {
   }
   if (!rest) return worldError('bad_spec', 'use test:<name> or test:seg:<count>x<steer>,...');
   if (rest.indexOf('seg:') === 0) {
-    const segments = parseSegmentText(rest.slice(4));
+    const parts = rest.slice(4).split(';');
+    const segments = parseSegmentText(parts[0]);
     if (!segments) return worldError('bad_spec', 'segments must look like 40x0,3x-1.13');
-    return { ok: true, value: { kind: 'test', segments: segments } };
+    const value = { kind: 'test', segments: segments };
+    if (parts.length > 2 || (parts.length === 2 && parts[1].indexOf('lanes:') !== 0)) {
+      return worldError('bad_spec', 'after the steer table only ;lanes:<count>x<forward>+<backward>,... may follow');
+    }
+    if (parts.length === 2) {
+      const lanes = parseLaneText(parts[1].slice(6));
+      if (!lanes) return worldError('bad_spec', 'lanes must look like 60x1+1,120x2+2w3.2v25');
+      value.lanes = lanes;
+    }
+    return { ok: true, value: value };
   }
+  if (rest.indexOf(';') >= 0) return worldError('bad_spec', 'built-in test tables carry their own lanes; use test:seg:...;lanes:...');
   return { ok: true, value: { kind: 'test', test: rest } };
 }
 
 /**
  * Turn a spec string or a config object into a canonical config, or an error
  * { ok: false, code, message } with code one of bad_spec, unknown_kind,
- * kind_unavailable, unknown_test, bad_table, bad_pose, bad_config.
+ * kind_unavailable, unknown_test, bad_table, bad_lanes, bad_pose, bad_config.
  */
 function normaliseWorld(input) {
   let cfg = input;
@@ -307,8 +552,8 @@ function normaliseWorld(input) {
     return worldError('kind_unavailable', 'world kind "' + kind + '" is not available in this build yet');
   }
   if (kind === 'rural') {
-    if (cfg.test != null || cfg.segments != null || cfg.pose != null) {
-      return worldError('bad_config', 'the rural world takes no test, segments or pose');
+    if (cfg.test != null || cfg.segments != null || cfg.lanes != null || cfg.pose != null) {
+      return worldError('bad_config', 'the rural world takes no test, segments, lanes or pose');
     }
     return { ok: true, value: { kind: 'rural' } };
   }
@@ -321,11 +566,19 @@ function normaliseWorld(input) {
     if (typeof cfg.test !== 'string' || !hasOwn(WORLD_TEST_TABLES, cfg.test)) {
       return worldError('unknown_test', 'unknown test table "' + cfg.test + '"; known: ' + Object.keys(WORLD_TEST_TABLES).join(', '));
     }
+    if (cfg.lanes != null) {
+      return worldError('bad_config', 'built-in test tables carry their own lanes; give lanes with segments');
+    }
     out.test = cfg.test;
   } else {
     const seg = checkSegments(cfg.segments);
     if (!seg.ok) return seg;
     out.segments = seg.value;
+    if (cfg.lanes != null) {
+      const lanes = checkLaneSegments(cfg.lanes);
+      if (!lanes.ok) return lanes;
+      out.lanes = lanes.value;
+    }
   }
   if (cfg.pose != null) {
     const pose = checkPose(cfg.pose);
@@ -339,14 +592,17 @@ function normaliseWorld(input) {
 function worldSpec(cfg) {
   if (!cfg || cfg.kind === 'rural') return 'rural';
   if (cfg.test) return 'test:' + cfg.test;
-  if (cfg.segments) return 'test:seg:' + segmentsText(cfg.segments);
+  if (cfg.segments) return 'test:seg:' + customText(cfg);
   return String(cfg.kind);
 }
 
-/** Stable id of a canonical config. Different geometry, different id. */
+/**
+ * Stable id of a canonical config. Different geometry or lane stamps,
+ * different id (a custom table without lanes keeps its pre-WP5 id).
+ */
 function worldId(cfg) {
   if (!cfg || cfg.kind === 'rural') return 'rural';
-  let id = cfg.test ? 'test:' + cfg.test : 'test:seg:' + fnv1a(segmentsText(cfg.segments));
+  let id = cfg.test ? 'test:' + cfg.test : 'test:seg:' + fnv1a(customText(cfg));
   if (cfg.pose) id += '@' + fnv1a(cfg.pose.x + ',' + cfg.pose.z + ',' + cfg.pose.a);
   return id;
 }
@@ -375,6 +631,25 @@ function worldTerrainName(kind) {
   return name && hasOwn(TERRAIN_PROFILES, name) ? name : null;
 }
 
+/** Lane stamp table of a canonical config (canonical copy), or null. */
+function worldLanes(cfg) {
+  if (!cfg || cfg.kind === 'rural') return null;
+  const lanes = cfg.test ? WORLD_TEST_TABLES[cfg.test].lanes : cfg.lanes;
+  if (!lanes) return null;
+  // Built-in tables are written by hand: canonicalise (and check) them too.
+  const res = checkLaneSegments(lanes);
+  return res.ok ? res.value : null;
+}
+
+/**
+ * Lane width of stamp segments that leave width null: the road width of the
+ * world's terrain profile, which is also the engine's base lane width there.
+ */
+function worldLaneWidth(terrain) {
+  const p = terrain && hasOwn(TERRAIN_PROFILES, terrain) ? TERRAIN_PROFILES[terrain] : null;
+  return p ? p.roadWidth : 3;
+}
+
 /**
  * Resolve a canonical config into the runtime descriptor the facade serves to
  * the engine. Rural resolves to an inactive descriptor (guided: false).
@@ -382,20 +657,24 @@ function worldTerrainName(kind) {
 function resolveWorld(cfg) {
   const id = worldId(cfg);
   if (!cfg || cfg.kind === 'rural') {
-    return { id: id, kind: 'rural', spec: 'rural', label: WORLD_KIND_LABELS.rural, guided: false, segments: null, table: null, pose0: null, suffix: '', terrain: null };
+    return { id: id, kind: 'rural', spec: 'rural', label: WORLD_KIND_LABELS.rural, guided: false, segments: null, table: null, lanes: null, stamps: null, pose0: null, suffix: '', terrain: null };
   }
   const segments = cfg.test ? WORLD_TEST_TABLES[cfg.test].segments : cfg.segments;
+  const terrain = worldTerrainName(cfg.kind);
+  const lanes = worldLanes(cfg);
   return {
     id: id,
     kind: cfg.kind,
     spec: worldSpec(cfg),
-    label: cfg.test ? WORLD_TEST_TABLES[cfg.test].label : 'Custom steer table',
+    label: cfg.test ? WORLD_TEST_TABLES[cfg.test].label : cfg.lanes ? 'Custom steer table with lane stamps' : 'Custom steer table',
     guided: true,
     segments: segments.map((s) => [s[0], s[1]]),
     table: expandWorldSegments(segments),
+    lanes: lanes,
+    stamps: lanes ? compileStamps(lanes, worldLaneWidth(terrain)) : null,
     pose0: cfg.pose ? { x: cfg.pose.x, z: cfg.pose.z, a: cfg.pose.a } : null,
     suffix: worldSuffix(cfg),
-    terrain: worldTerrainName(cfg.kind),
+    terrain: terrain,
   };
 }
 
@@ -413,6 +692,7 @@ function listWorlds() {
       spec: 'test:' + name,
       label: WORLD_TEST_TABLES[name].label,
       nodes: WORLD_TEST_TABLES[name].segments.reduce((n, s) => n + s[0], 0),
+      lanes: !!WORLD_TEST_TABLES[name].lanes,
     })),
   };
 }
@@ -525,10 +805,12 @@ class WorldStore {
  * The engine keeps its single linked-list road. When a guided world is
  * active, the patched midline generator asks this facade for the steering
  * scalar of every new node instead of deriving it from the heightmap feelers
- * (seam S1), for the pose of node 0 (seam S2) and for the terrain profile the
- * heightmap is built from (seam S4). Terrain flattening, road mesh, physics,
- * traffic, autodrive and metrics are untouched. Saved progress is keyed per
- * world (S6) and the facade follows the drive (S7).
+ * (seam S1), for the pose of node 0 (seam S2), for the lane stamp and speed
+ * limit of every new node when the world has a lane table (seam S3) and for
+ * the terrain profile the heightmap is built from (seam S4). Terrain
+ * flattening, road mesh, physics, traffic, autodrive and metrics read the
+ * nodes as they always do. Saved progress is keyed per world (S6) and the
+ * facade follows the drive (S7).
  *
  * The world is read once per page load. `set()` stores the intent for the next
  * load and `apply()` reloads, the same model as `LaneRoads` and the seed.
@@ -541,11 +823,20 @@ class WorldStore {
  *   WorldRoads.subscribe(fn)      -> fn(cfg) when the stored world changes
  *   WorldRoads.list()             -> { kinds: [...], terrains: [...], tests: [...] }
  *   WorldRoads.active()           -> the world this page runs (always an object;
- *                                    guided: false and terrain: null for rural)
+ *                                    guided: false and terrain: null for rural;
+ *                                    lanes: true when it stamps its own lanes)
  *   WorldRoads.terrain()          -> terrain profile of the active world (a
  *                                    copy), or null for native terrain
  *   WorldRoads.segments()         -> active steer table as [count, steer] pairs
  *   WorldRoads.steerAt(k)         -> steer that creates node k + 1 (0 beyond)
+ *   WorldRoads.lanes()            -> active lane table as [count, { forward,
+ *                                    backward, width, vmax }] pairs, or null
+ *   WorldRoads.stampAt(k)         -> lane stamp of node k { laneTotal,
+ *                                    laneDivRatio, laneEgoRatio, laneWidth,
+ *                                    laneIsDefault, w, vmax }, or null when the
+ *                                    world has no lane table (vmax in m/s)
+ *   WorldRoads.stampsLanes(c?)    -> whether the stored world (or config c)
+ *                                    stamps its own lanes
  *   WorldRoads.live()             -> { attached, vehicleIndex, routeEndNode,
  *                                      routeEnded, steerErrors }
  *   WorldRoads.error()            -> why ?world= was rejected, or null
@@ -566,6 +857,10 @@ class WorldStore {
  *   _steer(k)         pure function of k (the loader fast-forwards and may
  *                     restart); 0 beyond the table, the endless run-out
  *   _pose0()          { x, z, a } of node 0, or null for the native origin
+ *   _lanes()          boolean, constant for the page: the world stamps every
+ *                     node's lanes, so LaneRoads changes must not restamp them
+ *   _stamp(k)         lane stamp of node k (a fresh object, as stampAt), or
+ *                     null to keep the LaneRoads stamp
  *   _terrain()        fresh { heightmap, roadWidth, smoothWindow } replacing
  *                     the topography's, or null to keep it (Hills scene only)
  *   _suffix()         saved-progress suffix of the active world
@@ -574,6 +869,7 @@ class WorldStore {
  *   _engineReset()    the engine is regenerating the road
  *   _engineSteerError(k, detail)  a steer was unusable; the engine went straight
  */
+
 
 
 
@@ -611,7 +907,7 @@ function bootWorld(store) {
   }
   const world = resolveWorld(store.get());
   if (world.guided) {
-    console.log('WorldRoads: guided world ' + world.id + ' (' + world.table.length + ' table nodes, then straight)');
+    console.log('WorldRoads: guided world ' + world.id + ' (' + world.table.length + ' table nodes, then straight' + (world.lanes ? '; lane stamps for ' + world.stamps.nodes + ' nodes' : '') + ')');
   }
   return { world: world, error: error };
 }
@@ -680,6 +976,7 @@ function describeActive() {
     pose0: worldActive.pose0 ? Object.assign({}, worldActive.pose0) : null,
     suffix: worldActive.suffix,
     terrain: worldActive.terrain,
+    lanes: !!worldActive.lanes,
   };
 }
 
@@ -690,6 +987,14 @@ function activeTerrain() {
 function steerOf(k) {
   if (!worldActive.guided || !(k >= 0)) return 0;
   return k < worldActive.table.length ? worldActive.table[k] : 0;
+}
+
+function stampOf(k) {
+  return worldActive.guided && worldActive.stamps ? stampAt(worldActive.stamps, k) : null;
+}
+
+function copyLanes(lanes) {
+  return lanes ? lanes.map((s) => [s[0], Object.assign({}, s[1])]) : null;
 }
 
 const WorldRoads = {
@@ -711,6 +1016,18 @@ const WorldRoads = {
   terrain: () => activeTerrain(),
   segments:() => (worldActive.guided ? worldActive.segments.map((s) => [s[0], s[1]]) : null),
   steerAt: (k) => steerOf(k),
+  lanes: () => copyLanes(worldActive.guided ? worldActive.lanes : null),
+  stampAt: (k) => stampOf(k),
+  /**
+   * Whether the stored world (what the next load runs), or `input`, stamps
+   * its own lanes; false for an invalid `input`. The integration API uses it
+   * to refuse a staged lane layout that the next load would ignore.
+   */
+  stampsLanes(input) {
+    if (input === undefined) return !!resolveWorld(worldStore.get()).lanes;
+    const res = normaliseWorld(input);
+    return res.ok ? !!resolveWorld(res.value).lanes : false;
+  },
   live() {
     const out = Object.assign({}, worldLive);
     out.firstSteerError = worldLive.firstSteerError ? Object.assign({}, worldLive.firstSteerError) : null;
@@ -740,6 +1057,8 @@ const WorldRoads = {
   _on: () => worldActive.guided,
   _steer: (k) => steerOf(k),
   _pose0: () => (worldActive.pose0 ? Object.assign({}, worldActive.pose0) : null),
+  _lanes: () => !!(worldActive.guided && worldActive.lanes),
+  _stamp: (k) => stampOf(k),
   _terrain: () => activeTerrain(),
   _suffix:() => worldActive.suffix,
   _engineAttach(handles) {

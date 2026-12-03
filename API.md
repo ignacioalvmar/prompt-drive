@@ -272,7 +272,7 @@ Convenience wrappers each call `dynamic.set` for one field:
 | `autodrive(bool)` | `controls.autodrive` | Autopilot follows the ego lane. |
 | `headlights(bool)` | `controls.headlights` | Manual override of auto-dusk behaviour. |
 | `camera(mode)` | `controls.camera` | `"next"` cycles; or a mode key/label from `cameraModes()` — the engine steps toward it. `cameraModes()` returns the current vehicle's full set (e.g. Near/Far Chase, First Person in-cabin, Bonnet, Hood). |
-| `lanes(cfg)` | `lanes` | `{forward, backward, width}`. **Live changes clamp to ±1/direction.** |
+| `lanes(cfg)` | `lanes` | `{forward, backward, width}`. **Live changes clamp to ±1/direction.** `world_controlled` while a guided world with a lane table runs. |
 | `cruise(cfg)` | `controls.cruise` | `{ enabled, speed, unit }`. `speed` is m/s by default; pass `unit:'display'` to give it in the current display units (MPH/KPH) — the autopilot's target speed. Returns `{ enabled, speedMs, speedDisplay, unit }`. |
 | `fov(f)` | `graphics.verticalFov` | `40`–`80`. |
 | `units(u)` | `units` | `0` MPH/MI, `1` KPH/KM. |
@@ -334,7 +334,8 @@ PromptDrive.config.apply({ mode: 'reload' }); // commit + reload → starts in w
     String fields (`seed`, `sceneName`, `topography`, vehicle `type`) are written
     raw; the rest as JSON, matching exactly how the engine reads them back.
   - `'ahead'` — for `lanes` only: stamps the new layout onto the road ahead
-    (the `LaneRoads` rebuild-ahead model) without a reload.
+    (the `LaneRoads` rebuild-ahead model) without a reload. Returns
+    `world_controlled` while a guided world with a lane table runs.
 - `config.autostart(bool)` — see [auto-start](#auto-start-bypass-the-begin-splash).
 
 You can stage `both`-class fields via `config.set` too; on `apply({reload})`
@@ -407,6 +408,12 @@ PromptDrive.traffic.clear();  // remove all traffic vehicles
   a full stop — behind anything in their lane (other traffic, a stopped
   vehicle, or the ego). Ego↔traffic collisions play the engine's collision
   audio and count in the driving-metrics `collisions` events.
+- Lanes are read per road node, so the layout at the spawn point decides which
+  lanes a vehicle can spawn in. Where a lane ends (a lane drop tapering in),
+  its vehicles keep to the shrinking carriageway and zip-merge with the next
+  lane in road order; a vehicle whose side has no lane left is removed. On a
+  guided world with speed limits, traffic spawns and cruises at most at the
+  limit (*Guided worlds*).
 - With traffic enabled, a default 1+1 road is treated as **lane-centred**: same
   width, but the ego autopilot follows its own lane's centre (markings drawn)
   so the oncoming lane is clear.
@@ -917,7 +924,7 @@ Every field addressable via `get`/`set`, with its class. **S** = static (needs
 | `scene.weatherIndex` | integer | **S+D** | *Advanced.* Raw weather-list index; prefer `scene.timeOfDay` + `scene.weather`. On Hills = `timeIdx*4 + weatherIdx`. |
 | `scene.dayNightCycle` | enum | **S+D** | `0` off, `1`=180 s, `2`=480 s, `3`=900 s |
 | `scene.antialias` | boolean | **S** | renderer init flag |
-| `lanes` | object | **S+D** | `{ forward 1–5, backward 0–5, width 2.4–3.75|null }`; live ±1/direction |
+| `lanes` | object | **S+D** | `{ forward 1–5, backward 0–5, width 2.4–3.75|null }`; live ±1/direction; `world_controlled` on a guided world with a lane table |
 | `traffic` | object | **S** | `{ enabled, density 0–16, speed 2–45 m/s, oncoming, seed }`; the stopped-vehicle event is live via [`traffic.spawnStopped`](#traffic--traffic) |
 | `wheel` | object | **D** | Steering-wheel rig `{ enabled, deviceId, axes, steering, pedals, pushToTalk, bindings }` — applies live; see [`wheel.*`](#steering-wheel--wheel) |
 
@@ -1149,23 +1156,29 @@ worlds arrive later, and so does the `world.*` config domain on
 (`src/world/` → `static/js/world.js`).
 
 - **Query params:** `?world=rural`, `?world=test:<name>` (`basic`, `turns`,
-  `loop`, `long`) or `?world=test:seg:<count>x<steer>,…` (run-length steer
-  table; steer > 0 turns left by `steer × 0.463` rad per 10 m node, |steer| ≤
-  2.5, the first 6 steers must be 0). `&worldPose=x,z,heading` places node 0.
+  `loop`, `long`, `lanes`) or `?world=test:seg:<count>x<steer>,…` (run-length
+  steer table; steer > 0 turns left by `steer × 0.463` rad per 10 m node,
+  |steer| ≤ 2.5, the first 6 steers must be 0). Append
+  `;lanes:<count>x<forward>+<backward>[w<width>][v<vmax>],…` for a lane table
+  (see *Lanes and speed limits*). `&worldPose=x,z,heading` places node 0.
   A valid `?world=` is persisted (`localStorage['pd-world-config']`) like
   `?seed=`; an invalid one is logged and the stored world is kept.
 - **Script:** `WorldRoads.set('test:basic')` → `{ ok, value }` or
   `{ ok:false, code, message }` (`bad_spec`, `unknown_kind`,
-  `kind_unavailable`, `unknown_test`, `bad_table`, `bad_pose`, `bad_config`),
-  then `WorldRoads.apply()` reloads. `WorldRoads.reset()` returns to rural.
-  `set`/`reset` also drop `?world=` from the address bar, so the reload is not
-  overridden by the old URL.
+  `kind_unavailable`, `unknown_test`, `bad_table`, `bad_lanes`, `bad_pose`,
+  `bad_config`), then `WorldRoads.apply()` reloads. `WorldRoads.reset()`
+  returns to rural. `set`/`reset` also drop `?world=` from the address bar, so
+  the reload is not overridden by the old URL. An object works too:
+  `set({ kind: 'test', segments: [[60, 0], …], lanes: [[60, { forward: 1, backward: 1 }], …] })`.
 - **Read:** `active()` (the world this page runs: `id`, `guided`, `nodes`,
-  `pose0`, `terrain`), `get()` (stored for the next load), `list()` (kinds
-  with their terrain profile, terrain profiles, test tables), `segments()`,
-  `steerAt(k)`, `terrain()` (the active profile's heightmap parameters,
-  `roadWidth` and `smoothWindow`; `null` on rural), `live()` (`vehicleIndex`,
-  `routeEndNode`, `routeEnded`, `steerErrors`), `error()`,
+  `pose0`, `terrain`, `lanes`), `get()` (stored for the next load), `list()`
+  (kinds with their terrain profile, terrain profiles, test tables with a
+  `lanes` flag), `segments()`, `steerAt(k)`, `lanes()` (the active lane table
+  or `null`), `stampAt(k)` (node `k`'s lane stamp or `null`),
+  `stampsLanes(world?)` (does the stored, or the given, world stamp lanes),
+  `terrain()` (the active profile's heightmap parameters, `roadWidth` and
+  `smoothWindow`; `null` on rural), `live()` (`vehicleIndex`, `routeEndNode`,
+  `routeEnded`, `steerErrors`), `error()`,
   `on('attach' | 'routeEnd' | 'reset', fn)`.
 - **Terrain:** a guided world brings its own ground. Every guided kind uses
   the `gentle` profile: rolling ground about 30-70 m high, with no water, sea
@@ -1177,8 +1190,32 @@ worlds arrive later, and so does the `world.*` config domain on
   `config.set({'scene.startNode': n})` stages it for the stored world.
   Fastest-mile records are neither broken nor submitted in a guided world. A
   non-finite steer is logged once and the road continues straight.
-- **Limits:** lanes, decoration and speed limits are not world-controlled yet
-  (worlds-plan.md WP5-WP6).
+- **Lanes and speed limits:** a world may carry a lane table, run-length like
+  the steer table: `lanes: [[count, { forward, backward, width?, vmax? }], …]`
+  with forward 1-5, backward 0-5, `width` 2.4-3.75 m (absent: the terrain
+  profile's road width, 3 m) and `vmax` in m/s, 1-70 (absent: no limit).
+  The string form is `<count>x<forward>+<backward>`, optionally followed by
+  `w<width>` and `v<vmax>`, e.g.
+  `test:seg:100x0,40x0.5,200x0;lanes:60x1+1,120x2+2w3.2v25,1x2+1w3.5`. A `+`
+  may arrive as a space from a URL. Each node carries the stamp of its
+  segment; a layout change tapers over the first 9 nodes of the new segment,
+  as a `LaneRoads` change does on the rural road, and the last segment runs on
+  into the run-out. `test:lanes` is a built-in example (276 nodes: 1+1, a 2+2
+  at 90 km/h with two 90° turns, a 1+1 at 50 km/h, then 2+1).
+  - While such a world runs it owns the lanes. `LaneRoads.locked()` returns
+    `{ by: 'world', world }` and the **road lanes** panel is read-only.
+  - `LaneRoads.set()` stores the intent for roads without a table, but
+    nothing on this road changes. `LaneRoads.resolved()` describes the
+    topography's single carriageway; read `applied()` for the layout under
+    the car and `WorldRoads.stampAt(i)` for any node.
+  - `dynamic.lanes` and `config.apply({ mode: 'ahead' })` return
+    `world_controlled`. `config.set({ lanes })` does when the *stored* world
+    stamps lanes.
+  - The autopilot keeps to `vmax`, braking at about 2 m/s² ahead of a lower
+    limit. Traffic does the same: it spawns and cruises at most at the limit,
+    picks a lane that exists at its spawn point, and zip-merges where a lane
+    ends. A manual driver is not limited.
+- **Limits:** decoration is not world-controlled yet (worlds-plan.md WP6).
 
 ---
 
@@ -1194,6 +1231,7 @@ All mutating calls return `{ ok, … }`. Failures carry an `error` code:
 | `engine_rejected` | The engine's own setter threw (e.g. a weather index past the active skin's list, or the sim isn't live yet). Includes `message`. |
 | `no_metrics` | A `run.*` call was made but the metrics subsystem is absent. |
 | `unavailable` | A dependency (e.g. `LaneRoads`, `localStorage`) is missing. |
+| `world_controlled` | The guided world sets this itself: `lanes` while a world with a lane table is active (or, for `config.set`, stored). Includes `path`, `world` and `message`. See *Guided worlds*. |
 | `disabled` | The feature is turned off — e.g. a `console.*` action while `vehicle.showConsole` is `false`. |
 | `unsupported_apply_mode` | `config.apply` was called with an unknown `mode`. |
 | `unknown_op` | (WebSocket transport) the requested `op` is not a facade method. |

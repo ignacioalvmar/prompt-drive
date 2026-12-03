@@ -1,6 +1,6 @@
 # Worlds plan — highway, suburban, urban and OpenStreetMap map worlds
 
-**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 onward not started.
+**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 onward not started.
 **Audience:** AI coding agents implementing and verifying the work packages in §6. Every claim is anchored to a file (and line where load-bearing). `D` = `src-extracted/deobfuscated.js`. Verify anchors before patching — line numbers drift.
 
 Companion docs: [`AGENTS.md`](AGENTS.md) (build pipeline, extension pattern, engine symbol map), [`API.md`](API.md) (integration API), [`docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md`](docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md) (content packs; names `wgs84` / OSM as the future extension point).
@@ -131,13 +131,13 @@ Helpers `WR_on()`, `WR_steer(k)`, `WR_stamp(node)` … are injected once (typeof
 | --- | --- | --- |
 | **S1 steer** | After `cl.gradLon /= dl;` + `cl.bT = 0;` (D:14035-14036); before `if (this.isStraight) {` (D:14342) | Wrap the native steer logic in `if (!WR_on()) { … }`, then `if (WR_on()) cl.bT = WR_steer(si.tail.i);`. Feelers still run, so `gradLat` / `gradLon` stay meaningful. Trackers, retraction and bridging are skipped. `WR_steer(k)` returns the steer that creates node `k+1`; non-finite becomes 0 |
 | **S2 origin** | `getOriginPose(e = 0) {` (D:16334); `a: Math.PI / 2,` (D:13877) | Plan origin and heading. Also avoids `while (n < 20 || o > 0.5)`, which never ends on low terrain. First 6 steers must be 0 (the car spawns at head + 5) |
-| **S3 stamps** | After `laneStampNode(i);` (D:14386) and `laneStampNode(si.head);` (D:13890); early return in `laneRestampAhead` (D:3110) | `WR_stamp(node)` may set `w`, lane fields, `vmax`, `lWallDist` / `rWallDist`, decoration flags, road class, junction flag, edge id. Map worlds lock lanes (`lanes` returns `world_controlled`); synthetic kinds just set the default `LaneRoads` intent |
+| **S3 stamps** | After `laneStampNode(i);` (D:14386) and `laneStampNode(si.head);` (D:13890); early return in `laneRestampAhead` (D:3110) | `WR_stamp(node)` may set `w`, lane fields, `vmax`, `lWallDist` / `rWallDist`, decoration flags, road class, junction flag, edge id. Map worlds lock lanes (`lanes` returns `world_controlled`); synthetic kinds just set the default `LaneRoads` intent. *Done in WP5* (Appendix H) for the lane fields, `w` and `vmax`: any world with a lane table locks lanes, and `laneSync` (D:3036) also ignores the stored intent there, so the global half-width `Yt` stays the topography's |
 | **S4 terrain** | `this.heightmap = new wi(e, Vs.topography[s].heightmap);` + `bt(…)` + `Vt(…)` (D:10693-10705) | Build the heightmap, smooth window and road width from the world's terrain profile (`WR_terrain`) instead of the topography's. *Done in WP4 as parameter substitution* (Appendix G): the heightmap is a pure function of (seed, parameters), so no wrapper is needed yet. A wrapper (O(1), allocation-free, above 6 m near the road) comes with DEM or river carving |
 | **S5 decoration** | Walls D:6030-6069; `addObject` D:6346; flatten D:3600 and D:3717-3728; near trees D:9426; grass / bushes D:9495; far trees D:10322; cat's eyes D:10908 | Per-node flags, apron (flatten) width, `veg(x, z)` returning 0 none / 1 grass only / 3 all. Called about 7k times per second: band rule from a corridor spatial hash |
 | **S6 keys** | `getConfigKey() {` (D:13329) and `src/api/PromptDriveApi.js:487-500` | Append `WorldRoads.progressSuffix()`; rural has no suffix. Gate `checkRecordBreak` (D:17465) in world mode |
 | **S7 lifecycle** | Beside `trafficTick` (D:20948); `pregenerate` (D:20586) | `_engineAttach(handles)` lazily from the per-frame tick once `si.vehicleNode` exists (the `RoadTraffic` pattern, not the bridge attach), `_engineUpdate(dt)` every frame, `_engineReset()` on regenerate. Only called while a guided world is active |
 
-First-party changes that go with S3: the metrics patch reads `vehicleNode.laneEgoRatio * w` and `.laneWidth` (as autodrive does, D:18251-18262); `TrafficManager._trySpawn` (`:298-343`) picks from `_laneCount(node, dir)`; autodrive and traffic honour per-node `vmax`.
+First-party changes that go with S3: the metrics patch reads `vehicleNode.laneEgoRatio * w` and `.laneWidth` (as autodrive does, D:18251-18262); `TrafficManager._trySpawn` (`:298-343`) picks from `_laneCount(node, dir)`; autodrive and traffic honour per-node `vmax`. *As built in WP5* (H.1): the metrics interpolate the lane fields along the segment like `w`; traffic counts whole lanes (`_fullLanes`), holds a vehicle whose lane ends at the carriageway edge and zip-merges it into the next lane.
 
 ### 4.4 Config and API
 
@@ -281,10 +281,10 @@ Sizes are T-shirt sizes. Every WP ends with `npm run build`, the tests, and the 
 - **Files (new):** `packages/world-plan/src/terrain.js`, `packages/world-plan/test/terrain.test.js`, `test/world/terrain.test.js`. **Modified:** `src/world/{registry,WorldRoads}.js`, `scripts/build-world.js`, `scripts/build-main.js`, `index.html`. **Depends on:** WP3.
 - **Acceptance:** load time within 20% of baseline; no water, sea walls or bridges on a test world; grade along a 2,000-node test corridor stays under 8 %.
 
-### WP5 — Stamps and lanes — **M**
+### WP5 — Stamps and lanes — **M** — done (H)
 
 - **Goal:** S3, lane lock, per-node metrics lane centre, per-node traffic spawn, per-node `vmax` in autodrive and traffic.
-- **Files (modified):** `scripts/build-main.js`, `src/traffic/TrafficManager.js`, `src/lanes/LaneRoads.js`. **Depends on:** WP3.
+- **Files (new):** `packages/world-plan/src/stamps.js`, `packages/world-plan/test/stamps.test.js`. **Modified:** `scripts/build-main.js`, `scripts/build-world.js`, `src/world/{registry,WorldRoads}.js`, `src/traffic/{TrafficManager,config}.js`, `src/lanes/{LaneRoads,LanePanel,config}.js`, `src/api/PromptDriveApi.js`, `test/world/facade.test.js`, `index.html`. **Depends on:** WP3.
 - **Acceptance:** a 2-to-4-lane taper mid-route survives a lane-config change; lane metrics and traffic spawns match the per-node stamps; autopilot holds its lane through a 3-node 90° turn.
 
 ### WP6 — Decoration gates — **M**
@@ -292,6 +292,7 @@ Sizes are T-shirt sizes. Every WP ends with `npm run build`, the tests, and the 
 - **Goal:** S5.
 - **Depends on:** WP5.
 - **Acceptance:** an urban flag gives zero walls, signs, trees and grass inside the footprint; rural worlds are unchanged.
+- **Note from WP5:** drystone walls (`getDistFromGradient` = `Yt + 1`, D:6151), their caps (`Yt + 1.1`, D:6114) and the wall segment distance (`Lo = Yt + 1.25`, fixed at 4.25 m when the module loads, D:9775) use the global half-width, not the node's `w`. On a stamped section wider than the topography's road (a 2+2 at 6.4 m) a drystone wall would stand inside the carriageway, and traffic clamps to `rWallDist`. A check after loading `test:lanes` found no drystone segment near the car, but walls were not watched during the drives. The same holds for rural multi-lane roads today. S5 must place walls from the node's `w`.
 
 ### WP7 — API and panel — **M**
 
@@ -570,10 +571,10 @@ The threshold at LOD 2 lies between 25 and 64 nodes, consistent with `Gt + Bt` =
 
 1. **WP3, S6 is not optional.** A spike drive saves its progress under the rural key (`<seed>_Hills_normal_node`). The next rural load on that seed resumes mid-road and `content.map.check()` returns `map_start_offset`. Until S6 lands, clear that key after using the development switch.
 2. **WP4 gates Milestone A** (E.7). §7 and WP10 are updated.
-3. **WP5:** the autopilot already slows for curvature, so per-node `vmax` is for speed limits, not for turn safety.
+3. **WP5:** the autopilot already slows for curvature, so per-node `vmax` is for speed limits, not for turn safety. *Confirmed in WP5* (H.3): the curvature target already holds the car under the 2+2 section's limit, which binds only ahead of a lower one.
 4. **WP6:** the engine places chevrons and guardrails on tight turns on its own. The decoration gate must cover them in urban worlds.
 5. **WP8:** `ps` / `ns` exist only for about 110 nodes ahead of the car at LOD 2 (`wt`). Scenery that needs the smooth centreline farther out evaluates the spline from `packages/world-plan`.
-6. **WP5:** `LaneRoads.set` on a live road clamps to ±1 lane per direction per apply. World stamps must not go through the live setter.
+6. **WP5:** `LaneRoads.set` on a live road clamps to ±1 lane per direction per apply. World stamps must not go through the live setter. *Done in WP5:* stamps are written by `WR_stamp` straight onto each new node; `LaneRoads` only stores intent while a world with a lane table runs.
 7. **WP1:** `scripts/build-main.js` now has a `replaceUnique` helper (throws unless the anchor matches exactly once). The WP0 patches use it; WP1 moves the older patches onto it. *Done in WP1:* the strict helper is `replaceOnce` in `scripts/lib/replace-once.js` and every patch uses it (Appendix F.1).
 
 ### E.11 Not verified
@@ -712,3 +713,82 @@ Not verified:
 - Screenshots. Checks are numeric; how the ground looks from the car was not inspected.
 - Frame time while driving (only load CPU was measured). The Planet scene with a guided world is moot: the scene was removed later (§4.4).
 - Live nodes beyond 2,005; the offline scan covers 5,000-node corridors.
+
+## Appendix H — WP5 results
+
+Done on 2026-12-03, same harness and settings as Appendix E (seed `3b2f86cd`).
+
+### H.1 What changed
+
+**Lane tables** (`packages/world-plan/src/stamps.js`, bundled into `world.js` after `terrain.js`, no imports):
+
+- A world may carry `lanes: [[count, { forward, backward, width?, vmax? }], …]`: forward 1-5, backward 0-5, `width` 2.4-3.75 m (null or absent: the terrain profile's road width, 3 m on `gentle`), `vmax` 1-70 m/s (absent: no limit). The last segment runs on into the run-out.
+- `compileStamps(segments, defaultWidth)` and `stampAt(compiled, k)` give each node the fields the engine's `laneSync` would resolve for that layout: `laneTotal`, `laneDivRatio`, `laneEgoRatio`, `laneWidth`, `laneIsDefault: false`, `w = laneTotal × laneWidth / 2`. A layout change tapers over the first 9 nodes of the new segment with the smoothstep of `laneRestampAhead` (`LANE_RAMP`), so a world taper and a rural taper look alike. `vmax` steps at the segment start.
+- `packages/world-plan/test/stamps.test.js` (8 tests) checks every node against a direct port of the engine code with `Object.is`.
+
+**Registry and facade** (`src/world/`):
+
+- String form: `test:seg:<steer table>;lanes:<count>x<forward>+<backward>[w<width>][v<vmax>],…`. A `+` that a URL query turns into a space is accepted. A custom world's id hashes the lane table too; a table without lanes keeps its pre-WP5 id.
+- Built-in `test:lanes` (276 nodes): 1+1 for 60 nodes; a 2+2 at 3.2 m and 25 m/s with a right and a left 90° turn in 3 nodes (91-93, 134-136); a 1+1 at 13.9 m/s from node 180; 2+1 at 3.5 m from node 240.
+- Errors: `bad_lanes` for an invalid table; `bad_config` for lanes on rural or on a built-in table.
+- `WorldRoads.lanes()`, `stampAt(k)`, `stampsLanes(input?)` (does the stored or given world stamp lanes); `active().lanes`; `list()` marks test tables with `lanes`. Engine contract: `_lanes()`, `_stamp(k)`.
+
+**Engine** (seam S3, `scripts/build-main.js`):
+
+- `WR_stamp(node)` after `laneStampNode` for the head and every new node writes the stamp (a non-finite stamp is logged once and the `LaneRoads` stamp kept).
+- `WR_lanes()` returns early from `laneRestampAhead` and makes `laneSync` ignore the stored `LaneRoads` intent, so `Yt` stays the topography's half-width.
+- Autopilot: `WR_vmaxAhead(node, x, z)` is the lowest `√(vmax² + 2·2·d)` over the next 40 nodes, `d` measured from the car. The target speed is capped to it. While it binds, braking starts 1 % over the target and is at least 8 × the relative overspeed (the native gain is 1).
+- Metrics: the ego-lane centre and lane half-width come from the node behind the car and the next, interpolated by the segment fraction like `w`. The default single carriageway keeps the original formula.
+
+**Traffic** (`src/traffic/`):
+
+- `_fullLanes(node, forward)`: whole lanes on a side. `_laneCount` is fractional inside a taper.
+- Spawns pick from the whole lanes at the spawn point. On a uniform road the random sequence is unchanged. Spawn speed and cruise are capped by `_limit(node, t, dir, speed)`, the same curve with `limitDecel` 2 and `limitNodes` 40, measured from the vehicle.
+- A vehicle whose lane ends is held at the carriageway edge. It takes the outermost remaining lane once it sits on that lane's centre, and is recycled if its side has no lane left.
+- `_senseLane` (`mergeNodes` 12, about 120 m): within that window of a lane drop, a vehicle in the ending lane queues with the lane it will merge into. `_sense` follows any vehicle that shares either lane, so merges zip in road order.
+
+**Lanes and API:**
+
+- `LaneRoads.locked()` returns `{ by: 'world', world }` while a world with a lane table runs.
+- `set()` then stores the intent without the live ±1 clamp. It applies to the next road without a table.
+- The panel is read-only and says why.
+- `dynamic.lanes` / `dynamic.set({ lanes })` and `config.apply({ mode: 'ahead' })` return `world_controlled` when the active world stamps lanes; `config.set({ lanes })` does when the stored world does.
+
+### H.2 Changes from the plan, and what verification found
+
+1. **Who locks.** Any world with a lane table locks lanes. §4.3 split it by kind (map worlds lock, synthetic kinds set the default intent); that is now a property of the table, decided per kind when the kinds arrive.
+2. **Intent leaked into `Yt`.** The first build kept the stamps but `laneSync` still resolved the stored intent. A stored 3+1 at 3.5 m set `Yt` to 7 m, which would move drystone walls and their caps to 8 m from the centre on the world's 1+1 stretch. Fixed (H.1). As a result `LaneRoads.resolved()` reports the topography's single carriageway on such a world.
+3. **Speed limit overshoot.** The first build entered the 13.9 m/s zone at 16.1 m/s (+16 %). The native brake is `v / target − 1`, so following a 2 m/s² curve takes about 15 % overspeed. Also, the distance was counted from the node behind the car, up to 10 m too long. Measuring from the car and raising the gain gives 14.2 m/s at node 180 (+2 %). Traffic got the same distance fix.
+4. **Fractional lane counts.** Inside a taper `_laneCount` returned 1.07-1.52 forward lanes. The spawn pick and the merge hand-off could have produced lane 1.07. `_fullLanes` replaces it in both.
+5. **Merges piled up.** With 14 vehicles, six crashed into each other at nodes 190-193, just past the 4→2 merge. They blocked lane 1 and the ego stopped behind them ("Autodrive stuck; forcing a reset"). Cause: a merging vehicle and the cars in the lane it merged into could not see each other. Fixed by the zip merge.
+6. **Metrics stepped in a taper.** The lane centre used the node-behind ratio times the interpolated `w`, which steps 0.1-0.3 m at every node of a taper. Now interpolated: the 2→4 taper matches the stamps within 3.7 mm and changes at most 1.6 mm per frame.
+
+### H.3 Verification in the browser
+
+| Check | Result |
+| --- | --- |
+| Live nodes match the stamps | **Pass.** Nodes 5-2005 on `test:lanes`: every lane field, `w` and `vmax` equal `WorldRoads.stampAt(i)` bit for bit (0 of 2,001 differ). Taper nodes 60-68: `w` 3.11 → 6.28, 6.4 from node 68 |
+| Taper survives a lane-config change | **Pass.** `dynamic.lanes({ forward: 3, backward: 1, width: 3.5 })` and `config.set({ lanes })` return `world_controlled` and stage nothing. `LaneRoads.set` stores 3+1 at 3.5 m. Nodes 55-250 are unchanged after it (196 nodes, 0 differences). After a reload with that intent stored: 0 of 2,001 nodes differ, and `resolved().halfWidth` is 3 |
+| Autopilot holds its lane through a 3-node 90° turn | **Pass.** Nodes 10-262: 0 off-road frames, no NaN, no wrong-way frame. Deviation from the ego-lane centre: straights within 0.08 m; right turn (91-93) −0.65 to +0.09 m; left turn (134-136) −0.12 to +0.58 m. The lane half-width is 1.6 m, so the car body stays inside its lane |
+| Lane metrics match the stamps | **Pass.** `lateralOffset` against `−lat − laneEgoRatio·w` from the stamps (both interpolated): 1+1 0 m, 2→4 taper ≤ 3.7 mm, turns ≤ 13 mm. `laneHalfL` / `laneHalfR` equal `laneWidth / 2` (1.5, 1.6, 1.75 m; ≤ 0.8 mm in the taper) |
+| Autopilot speed limits | **Pass.** 2+2 (25 m/s): 23.2 m/s at most; the curvature target is lower. Braking for the 13.9 m/s zone starts at node 170. Speed is 14.2 m/s at node 180, 13.4 at 181, then 13.2-13.3 through node 239, and back to 24.7 in the 2+1 without a limit |
+| Traffic spawns match the stamps | **Pass.** Density 14, cruise 28 m/s, oncoming on: 47 spawns logged, each on a whole lane at its spawn node (±2 only in the 2+2; −1 / 1 / 2 in the 2+1). Spawn speed 25 in the 2+2, 13.9 in the zone, 28 elsewhere. Every vehicle not merging sits on `_laneCenter` exactly |
+| Traffic merges and limits | **Pass.** 9 merges finished, all still driving: 5 forward 2 → 1 over nodes 180-187, and 4 oncoming −2 → −1 over nodes 67-60. 0 collisions, every vehicle in `driving` mode. Max speed on limited nodes 13.9 and 25.0 m/s, 0 samples over the limit. The slowest vehicle while queuing to merge did 5.5 m/s |
+| Rural unchanged | **Pass.** `?world=rural`, nodes 5-2000: SHA-256 of `x, z, a` (`24000b3cac852576…`) and of `y` (`4a9946d1c59a468d…`) identical to WP4 (G.3); every node keeps the default lane fields and no `vmax`. Seed `b4e6eba7`: `content.map.check('synth-town-01', '2026.11')` → `{ ok: true }` |
+| Build and tests | `npm run build`; `test:world` 50 (8 new stamp tests, 4 new facade tests), `test:build` 6, `test:content` 35, all pass |
+
+### H.4 Not verified
+
+- Screenshots. Markings, tapers and merging traffic were checked numerically only.
+- Rural `LaneRoads` tapers with traffic. The edge hold and zip merge apply there too but ran only on `test:lanes`.
+- One-way layouts (backward 0), and an oncoming side that ends (`laneEnded` recycling).
+- Deviation in the 4→2 and 2+1 tapers with the interpolated metric. The 2→4 taper was re-driven after the fix (H.2.6); the others were measured with the stepped metric (within 0.51 m, steps included).
+- Drystone walls on stamped wide sections (WP6 note).
+- A manual driver: `vmax` is a target for the autopilot and traffic, not a governor. Telemetry exposure is WP7 (`road.maxspeedKmh`).
+- Load and frame time. The stamp lookup is a binary search per new node.
+
+### H.5 Harness notes
+
+- A drive saves `<seed>_Hills_normal_world-test-lanes_node`, and the next load restores the car there. Clear it between drives.
+- `RoadTraffic.set` applies on reload.
+- `content.map.apply()` changes the stored seed, scene, topography and start node. Restore them after the check.

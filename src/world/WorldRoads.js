@@ -5,10 +5,12 @@
  * The engine keeps its single linked-list road. When a guided world is
  * active, the patched midline generator asks this facade for the steering
  * scalar of every new node instead of deriving it from the heightmap feelers
- * (seam S1), for the pose of node 0 (seam S2) and for the terrain profile the
- * heightmap is built from (seam S4). Terrain flattening, road mesh, physics,
- * traffic, autodrive and metrics are untouched. Saved progress is keyed per
- * world (S6) and the facade follows the drive (S7).
+ * (seam S1), for the pose of node 0 (seam S2), for the lane stamp and speed
+ * limit of every new node when the world has a lane table (seam S3) and for
+ * the terrain profile the heightmap is built from (seam S4). Terrain
+ * flattening, road mesh, physics, traffic, autodrive and metrics read the
+ * nodes as they always do. Saved progress is keyed per world (S6) and the
+ * facade follows the drive (S7).
  *
  * The world is read once per page load. `set()` stores the intent for the next
  * load and `apply()` reloads, the same model as `LaneRoads` and the seed.
@@ -21,11 +23,20 @@
  *   WorldRoads.subscribe(fn)      -> fn(cfg) when the stored world changes
  *   WorldRoads.list()             -> { kinds: [...], terrains: [...], tests: [...] }
  *   WorldRoads.active()           -> the world this page runs (always an object;
- *                                    guided: false and terrain: null for rural)
+ *                                    guided: false and terrain: null for rural;
+ *                                    lanes: true when it stamps its own lanes)
  *   WorldRoads.terrain()          -> terrain profile of the active world (a
  *                                    copy), or null for native terrain
  *   WorldRoads.segments()         -> active steer table as [count, steer] pairs
  *   WorldRoads.steerAt(k)         -> steer that creates node k + 1 (0 beyond)
+ *   WorldRoads.lanes()            -> active lane table as [count, { forward,
+ *                                    backward, width, vmax }] pairs, or null
+ *   WorldRoads.stampAt(k)         -> lane stamp of node k { laneTotal,
+ *                                    laneDivRatio, laneEgoRatio, laneWidth,
+ *                                    laneIsDefault, w, vmax }, or null when the
+ *                                    world has no lane table (vmax in m/s)
+ *   WorldRoads.stampsLanes(c?)    -> whether the stored world (or config c)
+ *                                    stamps its own lanes
  *   WorldRoads.live()             -> { attached, vehicleIndex, routeEndNode,
  *                                      routeEnded, steerErrors }
  *   WorldRoads.error()            -> why ?world= was rejected, or null
@@ -46,6 +57,10 @@
  *   _steer(k)         pure function of k (the loader fast-forwards and may
  *                     restart); 0 beyond the table, the endless run-out
  *   _pose0()          { x, z, a } of node 0, or null for the native origin
+ *   _lanes()          boolean, constant for the page: the world stamps every
+ *                     node's lanes, so LaneRoads changes must not restamp them
+ *   _stamp(k)         lane stamp of node k (a fresh object, as stampAt), or
+ *                     null to keep the LaneRoads stamp
  *   _terrain()        fresh { heightmap, roadWidth, smoothWindow } replacing
  *                     the topography's, or null to keep it (Hills scene only)
  *   _suffix()         saved-progress suffix of the active world
@@ -56,6 +71,7 @@
  */
 
 import { terrainProfile } from '../../packages/world-plan/src/terrain.js';
+import { stampAt } from '../../packages/world-plan/src/stamps.js';
 
 function readWorldQuery() {
   try {
@@ -91,7 +107,7 @@ function bootWorld(store) {
   }
   const world = resolveWorld(store.get());
   if (world.guided) {
-    console.log('WorldRoads: guided world ' + world.id + ' (' + world.table.length + ' table nodes, then straight)');
+    console.log('WorldRoads: guided world ' + world.id + ' (' + world.table.length + ' table nodes, then straight' + (world.lanes ? '; lane stamps for ' + world.stamps.nodes + ' nodes' : '') + ')');
   }
   return { world: world, error: error };
 }
@@ -160,6 +176,7 @@ function describeActive() {
     pose0: worldActive.pose0 ? Object.assign({}, worldActive.pose0) : null,
     suffix: worldActive.suffix,
     terrain: worldActive.terrain,
+    lanes: !!worldActive.lanes,
   };
 }
 
@@ -170,6 +187,14 @@ function activeTerrain() {
 function steerOf(k) {
   if (!worldActive.guided || !(k >= 0)) return 0;
   return k < worldActive.table.length ? worldActive.table[k] : 0;
+}
+
+function stampOf(k) {
+  return worldActive.guided && worldActive.stamps ? stampAt(worldActive.stamps, k) : null;
+}
+
+function copyLanes(lanes) {
+  return lanes ? lanes.map((s) => [s[0], Object.assign({}, s[1])]) : null;
 }
 
 const WorldRoads = {
@@ -191,6 +216,18 @@ const WorldRoads = {
   terrain: () => activeTerrain(),
   segments:() => (worldActive.guided ? worldActive.segments.map((s) => [s[0], s[1]]) : null),
   steerAt: (k) => steerOf(k),
+  lanes: () => copyLanes(worldActive.guided ? worldActive.lanes : null),
+  stampAt: (k) => stampOf(k),
+  /**
+   * Whether the stored world (what the next load runs), or `input`, stamps
+   * its own lanes; false for an invalid `input`. The integration API uses it
+   * to refuse a staged lane layout that the next load would ignore.
+   */
+  stampsLanes(input) {
+    if (input === undefined) return !!resolveWorld(worldStore.get()).lanes;
+    const res = normaliseWorld(input);
+    return res.ok ? !!resolveWorld(res.value).lanes : false;
+  },
   live() {
     const out = Object.assign({}, worldLive);
     out.firstSteerError = worldLive.firstSteerError ? Object.assign({}, worldLive.firstSteerError) : null;
@@ -220,6 +257,8 @@ const WorldRoads = {
   _on: () => worldActive.guided,
   _steer: (k) => steerOf(k),
   _pose0: () => (worldActive.pose0 ? Object.assign({}, worldActive.pose0) : null),
+  _lanes: () => !!(worldActive.guided && worldActive.lanes),
+  _stamp: (k) => stampOf(k),
   _terrain: () => activeTerrain(),
   _suffix:() => worldActive.suffix,
   _engineAttach(handles) {

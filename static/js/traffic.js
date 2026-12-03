@@ -64,6 +64,9 @@ const TRAFFIC_TUNING = {
   brakeRate: 7, // m/s² when the sensor demands slowing
   stoppedEventMinDist: 30, // spawnStopped distance clamp
   maxVehicles: 24, // hard cap incl. event spawns (density max + extras)
+  limitDecel: 2, // m/s² to slow down ahead of a lower speed limit (node.vmax)
+  limitNodes: 40, // nodes (~400 m) scanned ahead for speed limits
+  mergeNodes: 12, // nodes (~120 m) ahead at which a vehicle whose lane ends starts zip-merging
 };
 
 function trafficClampNum(v, lo, hi, fallback) {
@@ -543,6 +546,17 @@ class TrafficManager {
     return forward ? total - bwd : bwd;
   }
 
+  /**
+   * Whole lanes on one side at `node`: inside a taper the lane fields are
+   * interpolated, so a lane that is still growing in (or already merging out)
+   * does not count. Equals _laneCount on any node outside a taper.
+   */
+  _fullLanes(node, forward) {
+    const total = node.laneTotal || 2;
+    const divRatio = node.laneDivRatio != null ? node.laneDivRatio : 0;
+    return Math.max(0, Math.floor((total * (forward ? 1 - divRatio : 1 + divRatio)) / 2 + 1e-6));
+  }
+
   /** Interpolated world position + tangent at (node, t) with lateral offset. */
   _roadPoint(node, t, lat, out) {
     const nx = node.next;
@@ -705,6 +719,7 @@ class TrafficManager {
     this.registry.clear();
     for (const v of this.vehicles) {
       v.arcFloat = v.node.i + v.t;
+      v.senseLane = this._senseLane(v);
       const key = Math.floor(v.arcFloat);
       let list = this.registry.get(key);
       if (!list) {
@@ -713,6 +728,26 @@ class TrafficManager {
       }
       list.push(v);
     }
+  }
+
+  /**
+   * The lane a vehicle queues in: its own, or, when its lane ends within
+   * mergeNodes ahead (a lane drop tapering in), the outermost lane that goes
+   * on on its side. _sense follows any vehicle that shares either lane, so
+   * the merging vehicles and the cars already in that lane take turns in road
+   * order (a zip merge) instead of sliding into each other unseen.
+   */
+  _senseLane(v) {
+    const fwd = v.lane > 0;
+    const want = Math.abs(v.lane);
+    let min = want;
+    let n = v.node;
+    for (let j = 0; j < TRAFFIC_TUNING.mergeNodes && n; j++) {
+      const have = this._fullLanes(n, fwd);
+      if (have < min) min = have;
+      n = v.dir > 0 ? n.next : n.prev;
+    }
+    return min < want && min >= 1 ? (fwd ? min : -min) : v.lane;
   }
 
   // ---------------------------------------------------------------- spawn
@@ -736,13 +771,13 @@ class TrafficManager {
   _trySpawn(cfg) {
     const h = this.h;
     const node = this.ego.node || h.roadState.vehicleNode;
-    const geom = h.laneGeometry();
-    const fwdLanes = Math.max(1, geom.forward);
-    const bwdLanes = geom.backward;
-    const wantOncoming = cfg.oncoming && bwdLanes > 0 && this._rand() < 0.35;
-    const lane = wantOncoming
-      ? -(1 + Math.floor(this._rand() * bwdLanes))
-      : 1 + Math.floor(this._rand() * fwdLanes);
+    // Oncoming spawns need oncoming lanes on the road under the ego. The lane
+    // itself is picked at the spawn point, from that node's own stamps, so a
+    // layout that changes ahead (a taper, a guided world's lane table) gets
+    // traffic in every lane it has. `pick` keeps the random sequence of the
+    // original global-layout choice, so a uniform road spawns as before.
+    const wantOncoming = cfg.oncoming && this._fullLanes(node, false) > 0 && this._rand() < 0.35;
+    const pick = this._rand();
     // Out-of-view rule (R5): behind spawns must be off-camera; ahead spawns
     // sit beyond the fog's hiding distance (a forward-looking camera means a
     // frustum test alone can never pass on a straight). Oncoming vehicles
@@ -763,8 +798,11 @@ class TrafficManager {
       at = this._walk(node, 0.5, dist, true);
       if (!at.ok) return; // road not built that far yet
     }
-    // The lane must exist at the target position (layout can differ there).
-    if (Math.abs(lane) > this._laneCount(at.node, lane > 0)) return;
+    // Pick among the whole lanes at the spawn point (layout can differ from
+    // the ego's).
+    const lanes = wantOncoming ? this._fullLanes(at.node, false) : Math.max(1, this._fullLanes(at.node, true));
+    if (lanes < 1) return; // no oncoming lane there
+    const lane = wantOncoming ? -(1 + Math.floor(pick * lanes)) : 1 + Math.floor(pick * lanes);
     const lat = this._laneCenter(at.node, lane);
     const p = this._roadPoint(at.node, at.t, lat, TrafficManager._pt);
     const y = this._groundY(p.x, at.node.p.y, p.z);
@@ -774,10 +812,38 @@ class TrafficManager {
       lane,
       node: at.node,
       t: at.t,
-      speed: cfg.speed,
+      // Cruise stays the configured speed; a speed limit there caps the start.
+      speed: this._limit(at.node, at.t, lane > 0 ? 1 : -1, cfg.speed),
       targetSpeed: cfg.speed,
       mode: 'driving',
     });
+  }
+
+  /**
+   * `speed` capped by the road's speed limit (node.vmax, m/s, stamped by a
+   * guided world) over the road ahead of a vehicle at (node, t) travelling in
+   * direction `dir`, each limit raised by the distance left to slow down for
+   * it (v² = vmax² + 2·a·d). Node k's limit holds on the edge k → k+1, so the
+   * edge under the vehicle is limited now. Nodes without a limit leave
+   * `speed` unchanged.
+   */
+  _limit(node, t, dir, speed) {
+    let lim = speed;
+    let d = 0;
+    let n = node;
+    for (let j = 0; j < TRAFFIC_TUNING.limitNodes && n; j++) {
+      if (n.vmax > 0) {
+        const v = Math.sqrt(n.vmax * n.vmax + 2 * TRAFFIC_TUNING.limitDecel * d);
+        if (v < lim) lim = v;
+      }
+      const nx = dir > 0 ? n.next : n.prev;
+      if (!nx) break;
+      // The next edge starts where the vehicle leaves its own: at node.next
+      // going forward, at node itself going back.
+      d = j === 0 ? (dir > 0 ? 1 - t : t) * this._edgeLen(node) : d + this._edgeLen(dir > 0 ? n : nx);
+      n = nx;
+    }
+    return lim;
   }
 
   _laneClear(arcFloat, lane, gapMetres, node) {
@@ -865,6 +931,8 @@ class TrafficManager {
       v.targetSpeed = 0;
       return;
     }
+    // The configured cruise, held under any speed limit ahead.
+    const cruise = this._limit(v.node, v.t, v.dir, v.cruiseSpeed);
     const pitch = this._edgeLen(v.node);
     const rangeNodes = TRAFFIC_TUNING.sensorRange / pitch;
     let gapNodes = Infinity;
@@ -875,7 +943,7 @@ class TrafficManager {
       const bucket = this.registry.get(from + k * v.dir);
       if (!bucket) continue;
       for (const other of bucket) {
-        if (other === v || other.lane !== v.lane) continue;
+        if (other === v || (other.lane !== v.lane && other.senseLane !== v.senseLane)) continue;
         const d = (other.arcFloat - v.arcFloat) * v.dir;
         if (d > 0 && d < gapNodes) {
           gapNodes = d;
@@ -884,7 +952,7 @@ class TrafficManager {
       }
     }
     // The ego is an obstacle too when it overlaps this vehicle's lane.
-    if (this.ego.node && this.ego.lanes.indexOf(v.lane) >= 0) {
+    if (this.ego.node && (this.ego.lanes.indexOf(v.lane) >= 0 || this.ego.lanes.indexOf(v.senseLane) >= 0)) {
       const d = (this.ego.arcFloat - v.arcFloat) * v.dir;
       if (d > 0 && d < gapNodes) {
         gapNodes = d;
@@ -893,7 +961,7 @@ class TrafficManager {
     }
     const gap = gapNodes * pitch - v.length; // bumper-to-bumper approximation
     if (!isFinite(gap) || gap * 1 > TRAFFIC_TUNING.sensorRange) {
-      v.targetSpeed = v.cruiseSpeed;
+      v.targetSpeed = cruise;
       return;
     }
     const desired = TRAFFIC_TUNING.minGap + v.speed * TRAFFIC_TUNING.timeHeadway;
@@ -901,9 +969,9 @@ class TrafficManager {
       v.targetSpeed = 0; // emergency: full stop in lane
     } else if (gap < desired) {
       const approach = Math.max(0, leadSpeed) + (gap - desired) * 0.5;
-      v.targetSpeed = Math.max(0, Math.min(v.cruiseSpeed, approach));
+      v.targetSpeed = Math.max(0, Math.min(cruise, approach));
     } else {
-      v.targetSpeed = v.cruiseSpeed;
+      v.targetSpeed = cruise;
     }
   }
 
@@ -930,7 +998,22 @@ class TrafficManager {
 
   _pose(v, ds) {
     if (!v.ready) return;
-    let lat = this._laneCenter(v.node, v.lane) + v.pushLat;
+    let lat = this._laneCenter(v.node, v.lane);
+    // Where the road loses lanes (a lane drop tapering in), a vehicle whose
+    // lane ends is held inside the carriageway on its side, so it slides over
+    // as the road narrows, and takes the outermost remaining lane once it sits
+    // on that lane's centre; it queues with that lane's traffic on the way in
+    // (see _senseLane). With no lane left on its side (oncoming lanes gone) it
+    // is recycled.
+    const edge = (v.node.w || 3) - this._laneWidth(v.node) / 2;
+    if (v.lane > 0 ? lat > edge : lat < -edge) {
+      lat = v.lane > 0 ? edge : -edge;
+      const side = v.lane > 0 ? 1 : -1;
+      const left = this._fullLanes(v.node, v.lane > 0);
+      if (left < 1) v.laneEnded = true;
+      else if (Math.abs(v.lane) > left && Math.abs(lat - this._laneCenter(v.node, side * left)) < 0.05) v.lane = side * left;
+    }
+    lat += v.pushLat;
     // Never through a barrier: clamp inside the walls when they exist.
     // Wall distances are stored along +n (lWall on the −n side), so in the
     // signed-lat frame (−n) lWallDist bounds POSITIVE lat and rWallDist
@@ -1100,6 +1183,7 @@ class TrafficManager {
       const metres = (v.arcFloat - this.ego.arcFloat) * this._edgeLen(v.node);
       const out =
         v.loadFailed || // assets missing — never became visible
+        v.laneEnded || // its side of the road has no lane left (see _pose)
         metres < -TRAFFIC_TUNING.corridorBehind ||
         metres > TRAFFIC_TUNING.corridorAhead ||
         !v.node ||

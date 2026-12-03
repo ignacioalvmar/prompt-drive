@@ -9,10 +9,11 @@ const path = require('path');
 const root = path.join(__dirname, '..');
 
 // Dependency order: a file may reference only symbols defined above it.
-// Shared pure modules from packages/world-plan come first. A missing file is
-// a build error, not a silently smaller bundle.
+// Shared pure modules from packages/world-plan come first (they must have no
+// imports). A missing file is a build error, not a silently smaller bundle.
 const files = [
   'packages/world-plan/src/terrain.js',
+  'packages/world-plan/src/stamps.js',
   'src/world/registry.js',
   'src/world/store.js',
   'src/world/WorldRoads.js',

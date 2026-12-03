@@ -42,6 +42,21 @@ const LANE_PRESETS = [
   { id: 'oneway3', label: 'One-way ×3', cfg: { forward: 3, backward: 0, width: 3.2 } },
 ];
 
+/**
+ * A guided world that stamps its own lanes owns the layout of every road node
+ * (window.WorldRoads, loaded after this bundle; worlds-plan.md seam S3). Read
+ * lazily. Returns { by: 'world', world: <id> } or null.
+ */
+function laneWorldLock() {
+  try {
+    const wr = typeof window !== 'undefined' ? window.WorldRoads : null;
+    const a = wr && wr.active ? wr.active() : null;
+    return a && a.lanes ? { by: 'world', world: a.id } : null;
+  } catch (_e) {
+    return null;
+  }
+}
+
 function clampInt(v, lo, hi, fallback) {
   v = Math.round(Number(v));
   if (!Number.isFinite(v)) return fallback;
@@ -71,9 +86,12 @@ function sanitise(cfg) {
  * relative to what is actually on the road under the car, so each change is a
  * single continuous transition (one lane added/dropped per stretch of road).
  * Before the car moves (initial configuration) any layout up to the caps is
- * allowed. The engine publishes the live state on `window.LaneRoads`.
+ * allowed. The engine publishes the live state on `window.LaneRoads`. On a
+ * world that stamps its own lanes the intent does not reach this road, so it
+ * is stored as asked.
  */
 function clampLive(req) {
+  if (laneWorldLock()) return req;
   let live = null;
   try {
     live =

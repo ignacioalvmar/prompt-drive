@@ -58,8 +58,12 @@ test('with nothing stored the engine runs the native rural road', () => {
   const { WR, storage } = load();
   assert.equal(WR._on(), false);
   assert.deepEqual(host(WR.active()), {
-    id: 'rural', kind: 'rural', spec: 'rural', label: 'Rural (native road)', guided: false, nodes: null, pose0: null, suffix: '', terrain: null,
+    id: 'rural', kind: 'rural', spec: 'rural', label: 'Rural (native road)', guided: false, nodes: null, pose0: null, suffix: '', terrain: null, lanes: false,
   });
+  assert.equal(WR._lanes(), false);
+  assert.equal(WR._stamp(10), null, 'rural keeps the LaneRoads stamps');
+  assert.equal(WR.lanes(), null);
+  assert.equal(WR.stampsLanes(), false);
   assert.equal(WR._terrain(), null, 'rural keeps the topography terrain');
   assert.equal(WR.terrain(), null);
   assert.equal(WR._suffix(), '');
@@ -288,9 +292,107 @@ test('list() names every kind and the built-in test tables', () => {
   assert.deepEqual(l.kinds.filter((k) => k.available).map((k) => k.kind), ['rural', 'test']);
   assert.deepEqual(l.kinds.map((k) => k.terrain), [null, 'gentle', 'gentle', 'gentle', 'gentle', 'gentle']);
   assert.deepEqual(l.terrains.map((t) => t.name), ['gentle']);
-  assert.deepEqual(l.tests.map((t) => [t.spec, t.nodes]), [
-    ['test:basic', 162], ['test:turns', 114], ['test:loop', 85], ['test:long', 5000],
+  assert.deepEqual(l.tests.map((t) => [t.spec, t.nodes, t.lanes]), [
+    ['test:basic', 162, false], ['test:turns', 114, false], ['test:loop', 85, false], ['test:long', 5000, false], ['test:lanes', 276, true],
   ]);
+});
+
+test('a world without a lane table leaves the lanes to LaneRoads', () => {
+  const { WR } = load({ search: '?world=test:basic' });
+  assert.equal(WR.active().lanes, false);
+  assert.equal(WR._lanes(), false);
+  assert.equal(WR._stamp(0), null);
+  assert.equal(WR.stampAt(50), null);
+  assert.equal(WR.lanes(), null);
+  assert.equal(WR.stampsLanes(), false);
+});
+
+test('test:lanes stamps every node from its table (seam S3)', async () => {
+  const { WR } = load({ search: '?world=test:lanes' });
+  const a = WR.active();
+  assert.equal(a.lanes, true);
+  assert.equal(WR._lanes(), true);
+  assert.equal(WR.stampsLanes(), true);
+  assert.equal(WR.stampsLanes('test:basic'), false);
+  assert.equal(WR.stampsLanes('nope'), false);
+  const { checkLaneSegments, compileStamps, stampAt, TERRAIN_PROFILES } = await import('../../packages/world-plan/index.js');
+  const lanes = host(WR.lanes());
+  assert.deepEqual(lanes, [
+    [60, { forward: 1, backward: 1, width: null, vmax: null }],
+    [120, { forward: 2, backward: 2, width: 3.2, vmax: 25 }],
+    [60, { forward: 1, backward: 1, width: null, vmax: 13.9 }],
+    [1, { forward: 2, backward: 1, width: 3.5, vmax: null }],
+  ]);
+  // Lanes with width null take the world's road width (gentle: 3 m).
+  const ref = compileStamps(checkLaneSegments(lanes).value, TERRAIN_PROFILES.gentle.roadWidth);
+  for (let k = 0; k < 400; k++) assert.deepEqual(host(WR._stamp(k)), stampAt(ref, k), 'node ' + k);
+  assert.deepEqual(host(WR.stampAt(5)), { laneTotal: 2, laneDivRatio: 0, laneEgoRatio: 0.5, laneWidth: 3, laneIsDefault: false, w: 3, vmax: null });
+  assert.equal(WR.stampAt(100).w, 6.4);
+  assert.equal(WR.stampAt(100).vmax, 25);
+  assert.equal(WR.stampAt(200).w, 3);
+  assert.equal(WR.stampAt(200).vmax, 13.9);
+  assert.equal(WR.stampAt(1e6).w, 5.25, 'the 2+1 run-out holds');
+  assert.equal(WR.stampAt(-1), null);
+  // lanes() is a copy
+  WR.lanes()[0][1].forward = 4;
+  assert.equal(WR.lanes()[0][1].forward, 1);
+});
+
+test('custom tables take lanes, in the object and the string form', () => {
+  const page = load();
+  const lanes = [[20, { forward: 1, backward: 1 }], [30, { forward: 3, backward: 0, width: 3.5, vmax: 30 }]];
+  const r = page.WR.set({ kind: 'test', segments: [[10, 0], [5, 0.25]], lanes });
+  assert.equal(r.ok, true, r.message);
+  const spec = page.WR.spec();
+  assert.equal(spec, 'test:seg:10x0,5x0.25;lanes:20x1+1,30x3+0w3.5v30');
+  // The string form round-trips to the same canonical config and id, also
+  // typed into the address bar unencoded ("+" then arrives as a space).
+  const fromText = load({ search: '?world=' + encodeURIComponent(spec) });
+  assert.deepEqual(host(fromText.WR.get()), host(page.WR.get()));
+  const typed = load({ search: '?world=' + spec });
+  assert.equal(typed.WR.error(), null);
+  assert.deepEqual(host(typed.WR.get()), host(page.WR.get()));
+  const next = load({ storage: page.storage });
+  assert.equal(next.WR.active().id, fromText.WR.active().id);
+  assert.equal(next.WR.active().lanes, true);
+  assert.equal(next.WR.stampAt(60).laneTotal, 3);
+  assert.equal(next.WR.stampAt(60).vmax, 30);
+  // Lanes are part of the world: a different table, a different saved-progress key.
+  const plain = page.WR.progressSuffix('test:seg:10x0,5x0.25');
+  const stamped = page.WR.progressSuffix(spec);
+  const other = page.WR.progressSuffix('test:seg:10x0,5x0.25;lanes:20x1+1,30x3+0w3.5v31');
+  assert.notEqual(plain, stamped);
+  assert.notEqual(stamped, other);
+  // A table without lanes keeps its pre-WP5 id: FNV-1a of the steer text.
+  let h = 0x811c9dc5;
+  for (const ch of '10x0,5x0.25') h = Math.imul(h ^ ch.charCodeAt(0), 0x01000193) >>> 0;
+  assert.equal(plain, '_world-test-seg-' + ('0000000' + h.toString(16)).slice(-8));
+  assert.equal(next.WR.stampsLanes(), true);
+});
+
+test('invalid lane tables are rejected', () => {
+  const { WR } = load({ search: '?world=test:lanes' });
+  const cases = [
+    ['test:seg:10x0;lanes:', 'bad_spec'],
+    ['test:seg:10x0;lanes:10x1', 'bad_spec'],
+    ['test:seg:10x0;lanes:10x1+1;x', 'bad_spec'],
+    ['test:seg:10x0;speed:10x1+1', 'bad_spec'],
+    ['test:basic;lanes:10x1+1', 'bad_spec'],
+    ['test:seg:10x0;lanes:10x0+1', 'bad_lanes'],
+    ['test:seg:10x0;lanes:10x1+1w5', 'bad_lanes'],
+    ['test:seg:10x0;lanes:10x1+1v0', 'bad_lanes'],
+    ['test:seg:10x0;lanes:0x1+1', 'bad_lanes'],
+    [{ kind: 'test', segments: [[10, 0]], lanes: [] }, 'bad_lanes'],
+    [{ kind: 'test', segments: [[10, 0]], lanes: [[10, { forward: 1, backward: 1, color: 'red' }]] }, 'bad_lanes'],
+    [{ kind: 'test', test: 'basic', lanes: [[10, { forward: 1, backward: 1 }]] }, 'bad_config'],
+    [{ kind: 'rural', lanes: [[10, { forward: 1, backward: 1 }]] }, 'bad_config'],
+  ];
+  for (const [input, code] of cases) {
+    const r = WR.set(input);
+    assert.equal(r.ok, false, JSON.stringify(input));
+    assert.equal(r.code, code, JSON.stringify(input) + ' -> ' + r.code);
+  }
+  assert.deepEqual(host(WR.get()), { kind: 'test', test: 'lanes' });
 });
 
 test('a content map fails closed when a guided world is loaded', () => {

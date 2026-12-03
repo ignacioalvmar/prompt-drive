@@ -82,11 +82,16 @@ active, and `map.apply` switches the stored world back to rural.
 single linked-list road follows a precomputed layout; everything downstream of
 the midline generator is unchanged. A guided world also replaces the Hills
 topography's terrain parameters with its own profile (seam S4), so the road
-never meets water or steep ground. `packages/world-plan/` holds the pure math
-(recurrence, WGS84 projection, terrain profiles) shared by tools and tests:
-plain ES modules, no dependencies, no I/O. `scripts/build-world.js` also
-bundles `packages/world-plan/src/terrain.js` into `world.js`, so keep that
-file free of imports. The engine seams (`WR_*` helpers and the patches after
+never meets water or steep ground. A world with a lane table (seam S3) stamps
+every node's lanes, width and speed limit (`vmax`, m/s) itself: the engine then
+ignores the `LaneRoads` intent, and the API answers `world_controlled` for
+lanes. `packages/world-plan/` holds the pure math (recurrence, WGS84
+projection, terrain profiles, lane stamps) shared by tools and tests: plain ES
+modules, no dependencies, no I/O. `scripts/build-world.js` also bundles
+`packages/world-plan/src/terrain.js` and `stamps.js` into `world.js`, so keep
+those files free of imports. `stamps.js` reproduces the engine's `laneSync` /
+`laneRestampAhead` math bit for bit; its test compares the two, so change both
+together. The engine seams (`WR_*` helpers and the patches after
 them in `build-main.js`) must leave the rural path byte-identical: with no
 world active, `content.map.check()` on `synth-town-01` must still pass. Saved
 progress for a guided world lives under `<seed>_<scene>_<topo>_world-<id>_node`,

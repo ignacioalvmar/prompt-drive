@@ -19,11 +19,21 @@
  * 2,000 nodes ahead of the car), so every table ends in an endless straight
  * run-out.
  *
+ * A world may also stamp its own lanes (seam S3): `lanes` is a run-length
+ * table [count, { forward, backward, width, vmax }] over node indices (see
+ * packages/world-plan/src/stamps.js). Such a world controls the lane layout
+ * and speed limit of every node, and the LaneRoads intent has no effect on
+ * it. Custom tables take `lanes` next to `segments`; in the string form it
+ * follows the steer table: 'test:seg:90x0,3x-1.13;lanes:60x1+1,120x2+2w3.2v25'
+ * (<count>x<forward>+<backward>, then optional w<width m> and v<vmax m/s>).
+ * Built-in tables carry their own lanes or none.
+ *
  * Every guided kind also brings its own terrain profile (seam S4): the
  * engine builds the heightmap from it instead of the scene's topography.
  */
 
 import { TERRAIN_PROFILES } from '../../packages/world-plan/src/terrain.js';
+import { checkLaneSegments, compileStamps } from '../../packages/world-plan/src/stamps.js';
 
 /** Every kind the design knows about (worlds-plan.md §4.4). */
 const WORLD_KINDS = ['rural', 'highway', 'suburban', 'urban', 'map', 'test'];
@@ -69,7 +79,7 @@ const WORLD_LIMITS = {
 
 // Built-in development tables. `basic` and `loop` are the WP0 spike tables
 // (Appendix E.2 and E.8); `turns` is the WP0 drive table; `long` is the WP3
-// acceptance corridor.
+// acceptance corridor; `lanes` is the WP5 stamp test.
 const WORLD_TEST_TABLES = {
   basic: {
     label: '90° at R = 300 m, 90° in 3 nodes, S-bend, 90° in 2 nodes',
@@ -89,6 +99,17 @@ const WORLD_TEST_TABLES = {
   long: {
     label: '5,000-node corridor of gentle alternating curves',
     segments: [[10, 0], [1000, 0.002], [1000, -0.002], [1000, 0.003], [1000, -0.003], [990, 0]],
+  },
+  lanes: {
+    label: 'Lane stamps: 1+1, taper to 2+2 (90 km/h) with two 90° turns in 3 nodes, a 1+1 zone at 50 km/h, then 2+1',
+    // Turns at nodes 91-93 (right) and 134-136 (left), both on the 2+2 road.
+    segments: [[90, 0], [3, -1.13], [40, 0], [3, 1.13], [140, 0]],
+    lanes: [
+      [60, { forward: 1, backward: 1 }],
+      [120, { forward: 2, backward: 2, width: 3.2, vmax: 25 }],
+      [60, { forward: 1, backward: 1, vmax: 13.9 }],
+      [1, { forward: 2, backward: 1, width: 3.5 }],
+    ],
   },
 };
 
@@ -112,6 +133,18 @@ function fnv1a(text) {
 
 function segmentsText(segments) {
   return segments.map((s) => s[0] + 'x' + s[1]).join(',');
+}
+
+// [[60, { forward: 1, backward: 1, width: null, vmax: null }], ...] -> "60x1+1,..."
+function lanesText(lanes) {
+  return lanes
+    .map((s) => s[0] + 'x' + s[1].forward + '+' + s[1].backward + (s[1].width != null ? 'w' + s[1].width : '') + (s[1].vmax != null ? 'v' + s[1].vmax : ''))
+    .join(',');
+}
+
+// Text after "test:seg:" for a custom table: steer segments, then lanes if any.
+function customText(cfg) {
+  return segmentsText(cfg.segments) + (cfg.lanes ? ';lanes:' + lanesText(cfg.lanes) : '');
 }
 
 /** Validate run-length segments; returns { ok, value } with a copy. */
@@ -173,6 +206,24 @@ function parseSegmentText(text) {
   return out;
 }
 
+// "60x1+1,120x2+2w3.2v25" -> [[60, { forward: 1, backward: 1 }], [120, { ..., width: 3.2, vmax: 25 }]]
+// A space is read as "+" too: an unencoded "+" in ?world= arrives as a space.
+function parseLaneText(text) {
+  const out = [];
+  const num = '((?:\\d+\\.?\\d*|\\.\\d+))';
+  const re = new RegExp('^\\s*(\\d+)x(\\d+)[+ ](\\d+)(?:w' + num + ')?(?:v' + num + ')?\\s*$', 'i');
+  const parts = String(text).split(',');
+  for (let p = 0; p < parts.length; p++) {
+    const m = re.exec(parts[p]);
+    if (!m) return null;
+    const st = { forward: parseInt(m[2], 10), backward: parseInt(m[3], 10) };
+    if (m[4] != null) st.width = parseFloat(m[4]);
+    if (m[5] != null) st.vmax = parseFloat(m[5]);
+    out.push([parseInt(m[1], 10), st]);
+  }
+  return out;
+}
+
 /** "x,z,a" -> { x, z, a } (unchecked), or null when it is not three numbers. */
 function parsePoseText(text) {
   const v = String(text).split(',').map((s) => (s.trim() === '' ? NaN : Number(s)));
@@ -196,17 +247,28 @@ function parseWorldSpec(text) {
   }
   if (!rest) return worldError('bad_spec', 'use test:<name> or test:seg:<count>x<steer>,...');
   if (rest.indexOf('seg:') === 0) {
-    const segments = parseSegmentText(rest.slice(4));
+    const parts = rest.slice(4).split(';');
+    const segments = parseSegmentText(parts[0]);
     if (!segments) return worldError('bad_spec', 'segments must look like 40x0,3x-1.13');
-    return { ok: true, value: { kind: 'test', segments: segments } };
+    const value = { kind: 'test', segments: segments };
+    if (parts.length > 2 || (parts.length === 2 && parts[1].indexOf('lanes:') !== 0)) {
+      return worldError('bad_spec', 'after the steer table only ;lanes:<count>x<forward>+<backward>,... may follow');
+    }
+    if (parts.length === 2) {
+      const lanes = parseLaneText(parts[1].slice(6));
+      if (!lanes) return worldError('bad_spec', 'lanes must look like 60x1+1,120x2+2w3.2v25');
+      value.lanes = lanes;
+    }
+    return { ok: true, value: value };
   }
+  if (rest.indexOf(';') >= 0) return worldError('bad_spec', 'built-in test tables carry their own lanes; use test:seg:...;lanes:...');
   return { ok: true, value: { kind: 'test', test: rest } };
 }
 
 /**
  * Turn a spec string or a config object into a canonical config, or an error
  * { ok: false, code, message } with code one of bad_spec, unknown_kind,
- * kind_unavailable, unknown_test, bad_table, bad_pose, bad_config.
+ * kind_unavailable, unknown_test, bad_table, bad_lanes, bad_pose, bad_config.
  */
 function normaliseWorld(input) {
   let cfg = input;
@@ -226,8 +288,8 @@ function normaliseWorld(input) {
     return worldError('kind_unavailable', 'world kind "' + kind + '" is not available in this build yet');
   }
   if (kind === 'rural') {
-    if (cfg.test != null || cfg.segments != null || cfg.pose != null) {
-      return worldError('bad_config', 'the rural world takes no test, segments or pose');
+    if (cfg.test != null || cfg.segments != null || cfg.lanes != null || cfg.pose != null) {
+      return worldError('bad_config', 'the rural world takes no test, segments, lanes or pose');
     }
     return { ok: true, value: { kind: 'rural' } };
   }
@@ -240,11 +302,19 @@ function normaliseWorld(input) {
     if (typeof cfg.test !== 'string' || !hasOwn(WORLD_TEST_TABLES, cfg.test)) {
       return worldError('unknown_test', 'unknown test table "' + cfg.test + '"; known: ' + Object.keys(WORLD_TEST_TABLES).join(', '));
     }
+    if (cfg.lanes != null) {
+      return worldError('bad_config', 'built-in test tables carry their own lanes; give lanes with segments');
+    }
     out.test = cfg.test;
   } else {
     const seg = checkSegments(cfg.segments);
     if (!seg.ok) return seg;
     out.segments = seg.value;
+    if (cfg.lanes != null) {
+      const lanes = checkLaneSegments(cfg.lanes);
+      if (!lanes.ok) return lanes;
+      out.lanes = lanes.value;
+    }
   }
   if (cfg.pose != null) {
     const pose = checkPose(cfg.pose);
@@ -258,14 +328,17 @@ function normaliseWorld(input) {
 function worldSpec(cfg) {
   if (!cfg || cfg.kind === 'rural') return 'rural';
   if (cfg.test) return 'test:' + cfg.test;
-  if (cfg.segments) return 'test:seg:' + segmentsText(cfg.segments);
+  if (cfg.segments) return 'test:seg:' + customText(cfg);
   return String(cfg.kind);
 }
 
-/** Stable id of a canonical config. Different geometry, different id. */
+/**
+ * Stable id of a canonical config. Different geometry or lane stamps,
+ * different id (a custom table without lanes keeps its pre-WP5 id).
+ */
 function worldId(cfg) {
   if (!cfg || cfg.kind === 'rural') return 'rural';
-  let id = cfg.test ? 'test:' + cfg.test : 'test:seg:' + fnv1a(segmentsText(cfg.segments));
+  let id = cfg.test ? 'test:' + cfg.test : 'test:seg:' + fnv1a(customText(cfg));
   if (cfg.pose) id += '@' + fnv1a(cfg.pose.x + ',' + cfg.pose.z + ',' + cfg.pose.a);
   return id;
 }
@@ -294,6 +367,25 @@ function worldTerrainName(kind) {
   return name && hasOwn(TERRAIN_PROFILES, name) ? name : null;
 }
 
+/** Lane stamp table of a canonical config (canonical copy), or null. */
+function worldLanes(cfg) {
+  if (!cfg || cfg.kind === 'rural') return null;
+  const lanes = cfg.test ? WORLD_TEST_TABLES[cfg.test].lanes : cfg.lanes;
+  if (!lanes) return null;
+  // Built-in tables are written by hand: canonicalise (and check) them too.
+  const res = checkLaneSegments(lanes);
+  return res.ok ? res.value : null;
+}
+
+/**
+ * Lane width of stamp segments that leave width null: the road width of the
+ * world's terrain profile, which is also the engine's base lane width there.
+ */
+function worldLaneWidth(terrain) {
+  const p = terrain && hasOwn(TERRAIN_PROFILES, terrain) ? TERRAIN_PROFILES[terrain] : null;
+  return p ? p.roadWidth : 3;
+}
+
 /**
  * Resolve a canonical config into the runtime descriptor the facade serves to
  * the engine. Rural resolves to an inactive descriptor (guided: false).
@@ -301,20 +393,24 @@ function worldTerrainName(kind) {
 function resolveWorld(cfg) {
   const id = worldId(cfg);
   if (!cfg || cfg.kind === 'rural') {
-    return { id: id, kind: 'rural', spec: 'rural', label: WORLD_KIND_LABELS.rural, guided: false, segments: null, table: null, pose0: null, suffix: '', terrain: null };
+    return { id: id, kind: 'rural', spec: 'rural', label: WORLD_KIND_LABELS.rural, guided: false, segments: null, table: null, lanes: null, stamps: null, pose0: null, suffix: '', terrain: null };
   }
   const segments = cfg.test ? WORLD_TEST_TABLES[cfg.test].segments : cfg.segments;
+  const terrain = worldTerrainName(cfg.kind);
+  const lanes = worldLanes(cfg);
   return {
     id: id,
     kind: cfg.kind,
     spec: worldSpec(cfg),
-    label: cfg.test ? WORLD_TEST_TABLES[cfg.test].label : 'Custom steer table',
+    label: cfg.test ? WORLD_TEST_TABLES[cfg.test].label : cfg.lanes ? 'Custom steer table with lane stamps' : 'Custom steer table',
     guided: true,
     segments: segments.map((s) => [s[0], s[1]]),
     table: expandWorldSegments(segments),
+    lanes: lanes,
+    stamps: lanes ? compileStamps(lanes, worldLaneWidth(terrain)) : null,
     pose0: cfg.pose ? { x: cfg.pose.x, z: cfg.pose.z, a: cfg.pose.a } : null,
     suffix: worldSuffix(cfg),
-    terrain: worldTerrainName(cfg.kind),
+    terrain: terrain,
   };
 }
 
@@ -332,6 +428,7 @@ function listWorlds() {
       spec: 'test:' + name,
       label: WORLD_TEST_TABLES[name].label,
       nodes: WORLD_TEST_TABLES[name].segments.reduce((n, s) => n + s[0], 0),
+      lanes: !!WORLD_TEST_TABLES[name].lanes,
     })),
   };
 }

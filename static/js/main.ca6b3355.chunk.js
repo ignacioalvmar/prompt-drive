@@ -3368,6 +3368,7 @@
     try {
       cfg = (typeof window !== "undefined" && window.LaneRoads) ? window.LaneRoads.get() : null;
     } catch (laneCfgErr) { cfg = null; }
+    if (WR_lanes()) cfg = null;
     const fwd = cfg ? cfg.forward : 1;
     const bwd = cfg ? cfg.backward : 1;
     const laneWidth = (cfg && cfg.width) ? cfg.width : laneBaseRoadWidth;
@@ -3439,6 +3440,7 @@
   // now-wider carriageway so it can't end up inside a lane.
   const laneRestampAhead = () => {
     if (typeof si === "undefined" || !si || !si.vehicleNode) return;
+    if (WR_lanes()) return;
     let node = si.vehicleNode;
     for (let i = 0; i < LANE_LOOKAHEAD && node.next; i++) node = node.next;
     const from = node.prev || node;
@@ -3567,6 +3569,76 @@
       if (t) console.warn("WorldRoads: incomplete terrain profile; keeping the topography's terrain");
     } catch (wrErr) {}
     return topo;
+  };
+  // Lane stamps (seam S3). True when the world stamps every node's lanes
+  // itself, so a LaneRoads change must leave the road alone. Constant for a
+  // session.
+  const WR_lanes = () => {
+    if (!WR_on()) return false;
+    try {
+      const wr = WR_get();
+      return !!(wr._lanes && wr._lanes());
+    } catch (wrErr) {
+      return false;
+    }
+  };
+  // Replace the LaneRoads stamp of a new node with the world's stamp for its
+  // index: the lane fields, the half-width w (computed as laneRestampAhead
+  // does) and the speed limit vmax in m/s. A missing or unusable stamp keeps
+  // the LaneRoads stamp, so a bad table never leaves a node without a width.
+  let WR_stampWarned = false;
+  const WR_stamp = node => {
+    if (!WR_on()) return;
+    try {
+      const wr = WR_get();
+      const s = wr._stamp ? wr._stamp(node.i) : null;
+      if (!s) return;
+      if (!(isFinite(s.laneTotal) && s.laneTotal >= 1 && isFinite(s.laneWidth) && s.laneWidth > 0 && isFinite(s.laneDivRatio) && isFinite(s.laneEgoRatio))) {
+        if (!WR_stampWarned) {
+          WR_stampWarned = true;
+          console.warn("WorldRoads: unusable lane stamp for node " + node.i + "; keeping the LaneRoads lanes");
+        }
+        return;
+      }
+      node.laneTotal = s.laneTotal;
+      node.laneDivRatio = s.laneDivRatio;
+      node.laneEgoRatio = s.laneEgoRatio;
+      node.laneWidth = s.laneWidth;
+      node.laneIsDefault = false;
+      node.w = node.laneTotal * node.laneWidth / 2;
+      if (typeof s.vmax === "number" && isFinite(s.vmax) && s.vmax > 0) node.vmax = s.vmax;
+    } catch (wrErr) {}
+  };
+  // Autopilot speed limit at the car (m/s): the lowest per-node vmax over the
+  // next WR_VMAX_NODES nodes, each raised by the distance from the car (x, z)
+  // left to brake for it at WR_VMAX_DECEL (v^2 = vmax^2 + 2 a d). A node's
+  // limit holds from that node on, so the one the car is past (the vehicle
+  // node) applies now. Infinity when nothing ahead has a limit, and always on
+  // the rural road. While the limit binds, the autopilot brakes with
+  // WR_VMAX_BRAKE per unit of relative overspeed (the native gain is 1, which
+  // needs ~15% overspeed to follow a 2 m/s^2 curve).
+  const WR_VMAX_DECEL = 2;
+  const WR_VMAX_NODES = 40;
+  const WR_VMAX_BRAKE = 8;
+  const WR_vmaxAhead = (node, x, z) => {
+    if (!node || !WR_on()) return Infinity;
+    let lim = Infinity;
+    let d = 0;
+    for (let j = 0; j < WR_VMAX_NODES && node; j++) {
+      if (node.vmax > 0) {
+        const v = Math.sqrt(node.vmax * node.vmax + 2 * WR_VMAX_DECEL * d);
+        if (v < lim) lim = v;
+      }
+      const nx = node.next;
+      if (!nx) break;
+      const ex = nx.p.x - node.p.x;
+      const ez = nx.p.z - node.p.z;
+      const len = Math.sqrt(ex * ex + ez * ez);
+      // First edge: only what is left of it in front of the car.
+      d += j === 0 && len > 0 ? Math.max(0, len - Math.max(0, ((x - node.p.x) * ex + (z - node.p.z) * ez) / len)) : len;
+      node = nx;
+    }
+    return lim;
   };
   const laneNextWidth = prevW => {
     laneSync();
@@ -14387,6 +14459,7 @@
         prev: null
       };
       laneStampNode(si.head);
+      WR_stamp(si.head);
       si.tail = si.head;
       si.vehicleNode = si.head;
       si.vehicleIndex = si.head.i;
@@ -14887,6 +14960,7 @@
         prev: si.tail
       };
       laneStampNode(i);
+      WR_stamp(i);
       if (this.bridging || this.isStraight && i.p.y <= 2) {
         i.bridge = true;
       }
@@ -18866,6 +18940,9 @@
       }
       this.inputs.steer = Math.max(Math.min(Ae.metrics.maxSteer, this.inputs.steer), -Ae.metrics.maxSteer);
       this.targetSpeed = this.lookahead;
+      const wrVmax = WR_vmaxAhead(si.vehicleNode, Ae.position.x, Ae.position.z);
+      const wrVmaxBound = wrVmax < this.targetSpeed;
+      if (wrVmaxBound) this.targetSpeed = wrVmax;
       if (Ae.speed > this.targetSpeed) {
         this.targetDecel = (this.targetSpeed * this.targetSpeed - Ae.speed * Ae.speed) / (Yd.dist * 2);
         this.inputs.accel = 0;
@@ -18874,11 +18951,13 @@
         } else {
           this.brakeThreshold = Math.max(1.05, 1.5 - this.bendinessMax * Ae.metrics.brake / 4);
         }
+        if (wrVmaxBound) this.brakeThreshold = Math.min(this.brakeThreshold, 1.01);
         this.brakeFactor = 1 + this.bendinessMax * 3;
         this.brakeFactor *= 1 - (Ae.slip * 5 + Math.abs(this.inputs.steer) * 3);
         if (Ae.speed / this.targetSpeed > this.brakeThreshold) {
           this.inputs.brake = Ae.speed / this.targetSpeed - 1;
           this.inputs.brake *= this.brakeFactor;
+          if (wrVmaxBound) this.inputs.brake = Math.max(this.inputs.brake, (Ae.speed / this.targetSpeed - 1) * WR_VMAX_BRAKE);
           this.inputs.brake = Math.min(1, this.inputs.brake);
         } else {
           this.inputs.brake = 0;
@@ -19772,14 +19851,20 @@
           if (si.vehicleNode) {
             const _mp = ii(Ae.position.x, Ae.position.z, si.vehicleNode, true);
             if (_mp) {
-              // Lane position relative to the EGO LANE CENTER. With multi-lane
-              // roads the engine publishes the resolved lane geometry on
-              // window.LaneRoads._resolved; use it when present and non-default.
-              let _geom = null;
-              try { _geom = (typeof window !== "undefined" && window.LaneRoads) ? window.LaneRoads._resolved : null; } catch (_g) { _geom = null; }
-              if (_geom && !_geom.isDefault) {
-                _moff = (_mp.d * _mp.s) - _geom.egoCenterSigned; // signed deviation from ego-lane center
-                _mhalf = _geom.laneWidth / 2; // lane half-width (center to boundary)
+              // Lane position relative to the EGO LANE CENTER, from the lane
+              // stamps of the road under the car, so a lane change tapering in,
+              // or a guided world's stamps, apply exactly where the road
+              // changes. _mp.n is the node behind the car and _mp.t the
+              // fraction to the next one; the lane fields are interpolated
+              // along that segment like the half-width _mp.w, so the lane
+              // centre moves smoothly through a taper.
+              const _ln = _mp.n;
+              if (_ln && _ln.laneIsDefault === false && _ln.laneEgoRatio != null && _ln.laneWidth > 0) {
+                const _lx = _ln.next && _ln.next.laneIsDefault === false && _ln.next.laneEgoRatio != null && _ln.next.laneWidth > 0 ? _ln.next : _ln;
+                const _lt = _mp.t || 0;
+                const _ler = _ln.laneEgoRatio + (_lx.laneEgoRatio - _ln.laneEgoRatio) * _lt;
+                _moff = (_mp.d * _mp.s) - _ler * _mp.w; // signed deviation from ego-lane center
+                _mhalf = (_ln.laneWidth + (_lx.laneWidth - _ln.laneWidth) * _lt) / 2; // lane half-width (center to boundary)
               } else {
                 // Default single carriageway: original behaviour. The engine
                 // treats |rawProx| = 0.5 as the nominal driving line, so the

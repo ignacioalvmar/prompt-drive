@@ -228,6 +228,33 @@ function encodeAtmosphereChange(sceneName, cur, axis, value) {
   return { weatherIndex: encodeWeatherIndex(timeIdx, weatherIdx) };
 }
 
+// A guided world with a lane table stamps every node's lanes itself, so a
+// lane layout cannot reach its road (WorldRoads seam S3, worlds-plan.md WP5).
+// `which` is 'active' (this page) or 'stored' (the world the next load runs).
+// Returns a world_controlled error for `path`, or null when lanes are free.
+function laneWorldError(which, path) {
+  try {
+    const wr = typeof window !== 'undefined' ? window.WorldRoads : null;
+    if (!wr) return null;
+    let world = null;
+    if (which === 'active') {
+      const a = wr.active();
+      if (a && a.lanes) world = a.id;
+    } else if (wr.stampsLanes && wr.stampsLanes()) {
+      world = wr.spec();
+    }
+    if (!world) return null;
+    return err('world_controlled', {
+      path,
+      world,
+      message: 'the guided world ' + world + ' sets the lanes of every road node' +
+        (which === 'active' ? '' : ' on the next load'),
+    });
+  } catch (_e) {
+    return null;
+  }
+}
+
 // --- dynamic apply: map a validated field onto the live engine setter --------
 function applyDynamic(path, value, opts) {
   const h = H();
@@ -251,6 +278,8 @@ function applyDynamic(path, value, opts) {
 
     case 'lanes': {
       if (typeof window === 'undefined' || !window.LaneRoads) return err('unavailable', { path });
+      const locked = laneWorldError('active', path);
+      if (locked) return locked;
       const res = window.LaneRoads.set(value); // clamps ±1 live internally
       return ok(res);
     }
@@ -383,6 +412,11 @@ function stageStatic(partial) {
     if (!f) { results[path] = err('unknown_key', { path }); continue; }
     const v = validateField(path, partial[path]);
     if (!v.ok) { results[path] = v; continue; }
+    // The next load would ignore a lane layout on a world that stamps lanes.
+    if (path === 'lanes') {
+      const locked = laneWorldError('stored', path);
+      if (locked) { results[path] = locked; continue; }
+    }
     // Season / time of day / weather desugar to skin + weatherIndex so the
     // engine's existing static stores carry them across a reload. Multiple axes
     // staged across calls merge, because currentScene() reads back _pending.
@@ -513,6 +547,8 @@ function applyStatic(opts) {
   if (mode === 'ahead') {
     // Lane-style rebuild-ahead — only lanes support it today.
     if (_pending.lanes && typeof window !== 'undefined' && window.LaneRoads) {
+      const locked = laneWorldError('active', 'lanes');
+      if (locked) return locked;
       window.LaneRoads.set(_pending.lanes);
       const applied = Object.assign({}, _pending);
       for (const k in _pending) delete _pending[k];

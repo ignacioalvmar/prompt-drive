@@ -141,9 +141,14 @@ integration map are in
 - **Programmatic API** — `window.LaneRoads`: `get()`, `set({forward, backward, width})`
   (persists and applies ahead, ±1-clamped while driving), `apply()` (rebuild from start
   now), `subscribe(fn)`, `presets`, `resolved()` (the engine-published target geometry —
-  `{halfWidth, laneWidth, dividerOffset, egoCenterSigned, egoRatio, …}`, also read by the
-  metrics subsystem so lane metrics track the **ego lane**), `applied()` (the rounded
-  `{forward, backward}` layout currently under the car) and `driving()`.
+  `{halfWidth, laneWidth, dividerOffset, egoCenterSigned, egoRatio, …}`), `applied()`
+  (the rounded `{forward, backward}` layout currently under the car), `driving()` and
+  `locked()`. Lane metrics read the lane layout of the road under the car, so they track
+  the **ego lane** through a taper too.
+- **Guided worlds** — a guided world with its own lane table (`?world=test:lanes`, see
+  [`API.md`](API.md#guided-worlds-preview)) sets the lanes and speed limits of every road
+  node. The **road lanes** panel is then read-only and `LaneRoads.locked()` names the world;
+  changes made through the API are stored for roads without a table.
 - **Width range** — very wide carriageways (≳18 m) forced onto hilly terrain bank steeply
   and look uneven, so lane width is capped to a well-behaved range; 1+1, 2+2 and one-way
   layouts render cleanly.
@@ -172,7 +177,10 @@ road with the ego vehicle. Design + engine integration map:
   per-node lane geometry from the lanes subsystem). A **front sensor** (~60 m,
   time-headway follower) slows a vehicle behind anything in its lane — another
   traffic vehicle or the ego — down to a **full stop**, and resumes when the
-  lane clears. Oncoming lanes are populated too (optional).
+  lane clears. Oncoming lanes are populated too (optional). Where a lane ends,
+  its vehicles keep to the narrowing carriageway and **zip-merge** with the
+  next lane, taking turns in road order. On a guided world with speed limits
+  ([`worlds-plan.md`](worlds-plan.md)), traffic keeps to the limit.
 - **Configuration** — settings panel → **traffic** section (below *road
   lanes*): enable, number of vehicles (density), speed, oncoming on/off; applies
   on reload (*Apply & restart*). Persists in `localStorage`
