@@ -1,6 +1,6 @@
 # Worlds plan — highway, suburban, urban and OpenStreetMap map worlds
 
-**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 onward not started.
+**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 onward not started.
 **Audience:** AI coding agents implementing and verifying the work packages in §6. Every claim is anchored to a file (and line where load-bearing). `D` = `src-extracted/deobfuscated.js`. Verify anchors before patching — line numbers drift.
 
 Companion docs: [`AGENTS.md`](AGENTS.md) (build pipeline, extension pattern, engine symbol map), [`API.md`](API.md) (integration API), [`docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md`](docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md) (content packs; names `wgs84` / OSM as the future extension point).
@@ -132,7 +132,7 @@ Helpers `WR_on()`, `WR_steer(k)`, `WR_stamp(node)` … are injected once (typeof
 | **S1 steer** | After `cl.gradLon /= dl;` + `cl.bT = 0;` (D:14035-14036); before `if (this.isStraight) {` (D:14342) | Wrap the native steer logic in `if (!WR_on()) { … }`, then `if (WR_on()) cl.bT = WR_steer(si.tail.i);`. Feelers still run, so `gradLat` / `gradLon` stay meaningful. Trackers, retraction and bridging are skipped. `WR_steer(k)` returns the steer that creates node `k+1`; non-finite becomes 0 |
 | **S2 origin** | `getOriginPose(e = 0) {` (D:16334); `a: Math.PI / 2,` (D:13877) | Plan origin and heading. Also avoids `while (n < 20 || o > 0.5)`, which never ends on low terrain. First 6 steers must be 0 (the car spawns at head + 5) |
 | **S3 stamps** | After `laneStampNode(i);` (D:14386) and `laneStampNode(si.head);` (D:13890); early return in `laneRestampAhead` (D:3110) | `WR_stamp(node)` may set `w`, lane fields, `vmax`, `lWallDist` / `rWallDist`, decoration flags, road class, junction flag, edge id. Map worlds lock lanes (`lanes` returns `world_controlled`); synthetic kinds just set the default `LaneRoads` intent |
-| **S4 terrain** | `this.heightmap = new wi(e, Vs.topography[s].heightmap);` + `bt(…)` + `Vt(…)` (D:10693-10705) | Wrap the heightmap; override smooth window and road width. Wrapper must be O(1), allocation-free, and stay above 6 m near the road (water threshold `ll·3`) |
+| **S4 terrain** | `this.heightmap = new wi(e, Vs.topography[s].heightmap);` + `bt(…)` + `Vt(…)` (D:10693-10705) | Build the heightmap, smooth window and road width from the world's terrain profile (`WR_terrain`) instead of the topography's. *Done in WP4 as parameter substitution* (Appendix G): the heightmap is a pure function of (seed, parameters), so no wrapper is needed yet. A wrapper (O(1), allocation-free, above 6 m near the road) comes with DEM or river carving |
 | **S5 decoration** | Walls D:6030-6069; `addObject` D:6346; flatten D:3600 and D:3717-3728; near trees D:9426; grass / bushes D:9495; far trees D:10322; cat's eyes D:10908 | Per-node flags, apron (flatten) width, `veg(x, z)` returning 0 none / 1 grass only / 3 all. Called about 7k times per second: band rule from a corridor spatial hash |
 | **S6 keys** | `getConfigKey() {` (D:13329) and `src/api/PromptDriveApi.js:487-500` | Append `WorldRoads.progressSuffix()`; rural has no suffix. Gate `checkRecordBreak` (D:17465) in world mode |
 | **S7 lifecycle** | Beside `trafficTick` (D:20948); `pregenerate` (D:20586) | `_engineAttach(handles)` lazily from the per-frame tick once `si.vehicleNode` exists (the `RoadTraffic` pattern, not the bridge attach), `_engineUpdate(dt)` every frame, `_engineReset()` on regenerate. Only called while a guided world is active |
@@ -226,7 +226,7 @@ Each kind is a seeded, index-addressable generator of reference-polyline chunks 
 | --- | --- | --- |
 | Turns are widened to about 14-15 m radius | 5 m + 5 m legs. At `|bT| = 1.5` the mean radius is 14.4 m and the tightest point 12.2 m; above 1.5 the autopilot leaves its lane (Appendix E.4, E.5) | Fillet, `THETA_MAX`, clearance rule, per-node `vmax` |
 | A route may not cross or touch itself inside 120 nodes; the rule is written as "within 40 m" (70 m / 320 nodes to avoid distant terrain popping over the road) | Near cells keep the `originNode` of the pass that built them; horizons `Gt + Bt`, `Lt + Bt` at LOD 4. Measured at LOD 2: a crossing 13 or 25 nodes later destroys the road, 64 nodes later is clean, parallel legs 38 m apart are clean (Appendix E.8) | Route validator. "Round the block" is impossible in v1 |
-| Guided roads ignore slope | The native generator steers around steep ground; a steer table does not. Measured 44 % grade on `normal` topography (Appendix E.7) | WP4 terrain wrapper is required for every guided world, including highway |
+| Guided roads ignore slope | The native generator steers around steep ground; a steer table does not. Measured 44 % grade on `normal` topography (Appendix E.7) | WP4 terrain profile is required for every guided world, including highway. *Done:* `gentle` keeps the grade under 6.6 % (Appendix G) |
 | The road may never end | Loader needs 2,000 nodes; `initialiseOverlapMap` never advances on a null `next`; far grid throws | Endless run-out; `worldRouteEnd` marks the real end |
 | Branch choice cannot be rebuilt live | `handleMidlineReset` handlers only log or throw (D:7393, 7560, 14758, 15145, 15569) | Later phase: persist the choice, reload at the junction |
 | Side streets are scenery | Terrain mesh and physics exist only along the chain | Kerbs / barriers via `lWallDist` / `rWallDist` |
@@ -273,10 +273,10 @@ Sizes are T-shirt sizes. Every WP ends with `npm run build`, the tests, and the 
 - **Acceptance:** a 5,000-node corridor matches offline within 1e-6 m; a non-finite steer logs and continues straight; saved progress does not collide between a world and rural on the same seed.
 - **Note from WP0:** the collision is real. A spike drive writes `<seed>_Hills_normal_node`, the next rural load resumes there and `content.map.check()` returns `map_start_offset` (Appendix E.11). S6 lands in the same change that makes a world selectable without the development switch.
 
-### WP4 — Terrain wrapper — **M**
+### WP4 — Terrain wrapper — **M** — done (G)
 
 - **Goal:** S4; gentle terrain parameters per kind. Required by every guided world: without it the road climbs whatever the heightmap holds (Appendix E.7).
-- **Depends on:** WP3.
+- **Files (new):** `packages/world-plan/src/terrain.js`, `packages/world-plan/test/terrain.test.js`, `test/world/terrain.test.js`. **Modified:** `src/world/{registry,WorldRoads}.js`, `scripts/build-world.js`, `scripts/build-main.js`, `index.html`. **Depends on:** WP3.
 - **Acceptance:** load time within 20% of baseline; no water, sea walls or bridges on a test world; grade along a 2,000-node test corridor stays under 8 %.
 
 ### WP5 — Stamps and lanes — **M**
@@ -644,3 +644,69 @@ Not verified:
 - `pregenerate` without a reload (an in-game scene or topography change) on a guided world. `_engineReset` is unit-tested only.
 - Traffic on a guided road, other topographies, the Planet scene (as E.11).
 - Every load in the harness requests `GET /null` (an `<img>` with a null `src`, about 1.1 s after load) and gets a 404. `world.js` creates no DOM, so it is not from this work; not traced further.
+
+## Appendix G — WP4 results
+
+Done on 2026-12-03, same harness and settings as Appendix E.
+
+### G.1 What changed
+
+- `packages/world-plan/src/terrain.js`: `TERRAIN_PROFILES` (one profile, `gentle`), `terrainProfile(name)` (a fresh mutable copy in the topography-table shape), `isTerrainProfile(p)` and `TERRAIN_BOUNDS` (water level 2 m, water feelers 6 m, origin search 20 m, grade 8 %). It is the first package module in the browser bundle: `scripts/build-world.js` puts it ahead of `src/world/`.
+- `src/world/registry.js`: `WORLD_KIND_TERRAIN` maps rural to `null` (native terrain) and every guided kind to `gentle`. `active()` and `list()` report it; `WorldRoads.terrain()` and the engine's `_terrain()` return a copy of the active profile, or `null` on rural.
+- S4 (`scripts/build-main.js`): `WR_terrain(topo)` returns the world's profile when a guided world is active and the profile is complete (finite height scale and offset, non-empty resolutions, positive road width, integer smooth window); otherwise it returns the topography entry unchanged. The Hills `initialise()` passes its result to `new wi(…)`, `bt(…)` and `Vt(…)`.
+
+`gentle` = `{ heightScale: 35, heightOffset: 50, resolutions: [2, 6], compound: false, squared: true, depthHeightFactor: 0.5 }`, road width 3, smooth window 7.
+
+Changes from the plan:
+
+- **Parameter substitution, not a wrapper.** The heightmap is a pure function of (seed, parameters), so a different parameter set is all S4 needs today. The wrapping object in §4.3 waits for DEM or river carving.
+- **One profile for every guided kind.** Urban and map worlds may move to a flatter profile when buildings arrive (WP8, WP16); the per-kind table is the switch.
+- **The smooth window stays at 7.** `nl = Math.floor(ft / 2)`, the generator's pre-roll, is computed once from the window when the engine module loads, so a profile cannot change it safely.
+- **Hills only.** The Planet scene builds its own heightmap class (`Xo`, `Fr.topography`, D:12781) and is not patched; a guided world there keeps its native terrain.
+
+### G.2 Choosing the parameters (offline)
+
+The engine's heightmap code (`var ui = class {` up to the grass texture import, D:4213-4740) runs in Node with the vendored `alea.min.js`, so heights are the game's own. Per seed: the `long` table from pose (1200, −800, 0.6), the `basic` table (2,000 nodes) and eight straight rays of 3,000 nodes, 31,000 nodes in all. Ground is sampled under the road and 20 m and 60 m to each side; grade is the rise between nodes after the engine's 7-node moving average. Worst case over 27 seeds:
+
+| Profile | Height scale / offset | Resolutions | Lowest ground (m) | Highest road (m) | Max grade | 99th pct grade |
+| --- | --- | --- | --- | --- | --- | --- |
+| native `normal` | 160 / 95 | 3, 12, 24 | −90.7 | 308.4 | 117.4 % | 58.8 % |
+| A | 30 / 45 | 3, 9 | 26.4 | 63.4 | 7.5 % | 4.2 % |
+| B | 40 / 50 | 3 | 3.5 | 95.5 | 17.2 % | 11.0 % |
+| C | 25 / 40 | 3 | 10.9 | 68.5 | 10.8 % | 6.9 % |
+| E | 35 / 45 | 2, 6 | 25.1 | 66.0 | 6.4 % | 3.4 % |
+| F | 30 / 40 | 3, 8 | 25.9 | 54.3 | 5.6 % | 3.4 % |
+| **G = `gentle`** | **35 / 50** | **2, 6** | **29.9** | **71.0** | **6.5 %** | **3.4 %** |
+
+A, E, F and G use `depthHeightFactor` 0.5 (F 0.4). A single coarse grid (B, C) is too steep. `gentle` has the most margin above water and the origin search (20 m) of the profiles that stay under 8 %, and 40 m of relief, so the ground still rolls. On six further seeds it gives a lowest ground of 29.4 m and a max grade of 5.9 %. `test/world/terrain.test.js` repeats the scan on four seeds and six corridors (15,000 nodes) on every `npm run test:world`, with the native profile as a control.
+
+### G.3 Verification in the browser
+
+Live nodes after load (`roadState.head` to `tail`), seed `3b2f86cd`. Grade is between consecutive live nodes (`n.p.y`, already smoothed by the engine). Sea walls need a node at or below 3 m (`Ta.waterThreshold`, D:7288); bridges set `n.bridge`.
+
+| World | Nodes | Road height (m) | Max grade | 99th pct | Lowest ground ±60 m | Bridges | Nodes ≤ 3 m |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `test:long` @ (1200, −800, 0.6) | 5-2005 | 32.0-65.3 | 3.8 % | 3.4 % | 31.9 | 0 | 0 |
+| `test:basic`, native origin | 5-2005 | 33.7-63.3 | 3.0 % | 2.9 % | 33.5 | 0 | 0 |
+| `test:long`, native origin | 0-2001 | 39.1-63.0 | 2.3 % | 2.1 % | 38.9 | 0 | 0 |
+| *Control:* `test:long` with S4 disabled | 0-2001 | 2.0-240.0 | 58.8 % | 45.1 % | −20.8 | 0 | 109 |
+| *Control:* rural | 5-2005 | 3.3-215.3 | 18.5 % | 18.0 % | −15.2 | 0 | 0 |
+
+Without S4 a guided road runs straight through the sea at water level (109 nodes at 2 m) and gets no bridge, because bridging is native steering logic that S1 skips. The wall controller only builds segments near the car; on `gentle` they were drystone or none, never sea wall or bridge wall.
+
+| Check | Result |
+| --- | --- |
+| No water, sea walls or bridges | **Pass.** Table above: lowest road node 32.0 m, lowest ground within 60 m 31.9 m, no bridge flag, no wall of type sea wall (1) or bridge (3) |
+| Grade along a 2,000-node corridor under 8 % | **Pass.** 3.8 % max on `test:long` from the pose, 3.0 % and 2.3 % from the native origin |
+| Load time within 20 % of rural | **Pass.** CPU time inside frame callbacks until "Loading complete": rural 2.4-3.5 s over 6 loads (median 3.0 s), guided 2.2-3.7 s over 5 loads (median 2.6 s). Back to back, rural then `test:long`: +11 %, +12 %, 0 %. Building the terrain takes less time on a guided world; the far grid takes more (about 1.5 s against 1.1-1.3 s). The same route on native terrain loads in 1.5 s, probably because sea cells carry no vegetation while `gentle` ground is land everywhere |
+| Road layout unchanged by terrain | `test:long` from the pose: nodes 5-2005 match the offline recurrence at 0 m and 0 rad |
+| Native origin search | Ends on its first probe: node 0 at (0, 63.1, 0) |
+| Driving | Autopilot from node 5 to 48.5 (about 435 m) on `test:long`: 0 off-road frames, no NaN, the car within 0.21 m of the road node height |
+| Rural unchanged | Committed bundle and WP4 bundle, `?world=rural`, nodes 5-2000: SHA-256 of `x, z, a` (`24000b3cac852576…`) and of `y` (`4a9946d1c59a468d…`) identical. Content map on seed `b4e6eba7`: `content.map.check('synth-town-01', '2026.11')` → `{ ok: true }` |
+| Build and tests | `npm run build` (only `world.js` and the main bundle change); `test:world` 38, `test:build` 6, `test:content` 35, all pass |
+
+Not verified:
+
+- Screenshots. Checks are numeric; how the ground looks from the car was not inspected.
+- The Planet scene with a guided world, and frame time while driving (only load CPU was measured).
+- Live nodes beyond 2,005; the offline scan covers 5,000-node corridors.

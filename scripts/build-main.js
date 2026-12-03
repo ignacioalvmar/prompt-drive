@@ -1489,6 +1489,22 @@ src = replaceOnce(
       return null;
     }
   };
+  // Terrain profile (seam S4): { heightmap, roadWidth, smoothWindow } that
+  // replaces the topography's entry, or the entry itself when no world is
+  // active or the profile is incomplete (a NaN height would bury the road).
+  const WR_terrain = topo => {
+    if (!WR_on()) return topo;
+    try {
+      const wr = WR_get();
+      const t = wr._terrain ? wr._terrain() : null;
+      const h = t && t.heightmap;
+      if (h && isFinite(h.heightScale) && isFinite(h.heightOffset) && Array.isArray(h.resolutions) && h.resolutions.length > 0 && isFinite(t.roadWidth) && t.roadWidth > 0 && Number.isInteger(t.smoothWindow) && t.smoothWindow > 0) {
+        return t;
+      }
+      if (t) console.warn("WorldRoads: incomplete terrain profile; keeping the topography's terrain");
+    } catch (wrErr) {}
+    return topo;
+  };
   const laneNextWidth = prevW => {`,
   'WorldRoads helpers',
 );
@@ -1554,6 +1570,23 @@ src = replaceOnce(
         da: 0,
         t: 0,`,
   'WorldRoads initial heading',
+);
+
+// --- Patch (seam S4): in a guided world the Hills scene builds its heightmap,
+// road smoothing and road width from the world's terrain profile instead of
+// the topography's (no water, sea walls or bridges; grades under 8%). The
+// heightmap is a pure function of (seed, parameters), so swapping parameters
+// is all the wrapper needs today. The Planet scene keeps its own terrain. ---
+src = replaceOnce(
+  src,
+  `      this.heightmap = new wi(e, Vs.topography[s].heightmap);
+      bt(Vs.topography[s].smoothWindow);
+      Vt(Vs.topography[s].roadWidth);`,
+  `      const wrTerrain = WR_terrain(Vs.topography[s]);
+      this.heightmap = new wi(e, wrTerrain.heightmap);
+      bt(wrTerrain.smoothWindow);
+      Vt(wrTerrain.roadWidth);`,
+  'WorldRoads terrain',
 );
 
 // --- Patch (seam S6): saved progress is keyed per world. Without this a

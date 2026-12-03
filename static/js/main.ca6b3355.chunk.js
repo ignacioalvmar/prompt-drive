@@ -3552,6 +3552,22 @@
       return null;
     }
   };
+  // Terrain profile (seam S4): { heightmap, roadWidth, smoothWindow } that
+  // replaces the topography's entry, or the entry itself when no world is
+  // active or the profile is incomplete (a NaN height would bury the road).
+  const WR_terrain = topo => {
+    if (!WR_on()) return topo;
+    try {
+      const wr = WR_get();
+      const t = wr._terrain ? wr._terrain() : null;
+      const h = t && t.heightmap;
+      if (h && isFinite(h.heightScale) && isFinite(h.heightOffset) && Array.isArray(h.resolutions) && h.resolutions.length > 0 && isFinite(t.roadWidth) && t.roadWidth > 0 && Number.isInteger(t.smoothWindow) && t.smoothWindow > 0) {
+        return t;
+      }
+      if (t) console.warn("WorldRoads: incomplete terrain profile; keeping the topography's terrain");
+    } catch (wrErr) {}
+    return topo;
+  };
   const laneNextWidth = prevW => {
     laneSync();
     return Yt;
@@ -11165,9 +11181,10 @@
       let s = t.topography;
       this.topoIndex = this.topoList.indexOf(s);
       delete this.heightmap;
-      this.heightmap = new wi(e, Vs.topography[s].heightmap);
-      bt(Vs.topography[s].smoothWindow);
-      Vt(Vs.topography[s].roadWidth);
+      const wrTerrain = WR_terrain(Vs.topography[s]);
+      this.heightmap = new wi(e, wrTerrain.heightmap);
+      bt(wrTerrain.smoothWindow);
+      Vt(wrTerrain.roadWidth);
       if (!Hs) {
         this.initSea();
       }

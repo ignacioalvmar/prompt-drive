@@ -7,13 +7,18 @@ const fs = require('fs');
 const path = require('path');
 
 const root = path.join(__dirname, '..');
-const dir = path.join(root, 'src/world');
 
 // Dependency order: a file may reference only symbols defined above it.
-// A missing file is a build error, not a silently smaller bundle.
-const files = ['registry.js', 'store.js', 'WorldRoads.js'];
+// Shared pure modules from packages/world-plan come first. A missing file is
+// a build error, not a silently smaller bundle.
+const files = [
+  'packages/world-plan/src/terrain.js',
+  'src/world/registry.js',
+  'src/world/store.js',
+  'src/world/WorldRoads.js',
+];
 for (const f of files) {
-  if (!fs.existsSync(path.join(dir, f))) throw new Error(`build-world: missing src/world/${f}`);
+  if (!fs.existsSync(path.join(root, f))) throw new Error(`build-world: missing ${f}`);
 }
 
 function stripModuleSyntax(src) {
@@ -25,13 +30,13 @@ function stripModuleSyntax(src) {
 }
 
 const parts = files.map((f) => {
-  const p = path.join(dir, f);
+  const p = path.join(root, f);
   // Normalize to LF so a CRLF checkout can't leak CRs into the bundle.
   const src = fs.readFileSync(p, 'utf8').replace(/\r\n/g, '\n');
-  return `/* --- ${f} --- */\n${stripModuleSyntax(src)}`;
+  return `/* --- ${path.basename(f)} --- */\n${stripModuleSyntax(src)}`;
 });
 
-const bundle = `/* Guided worlds (WorldRoads) — built from src/world/ */
+const bundle = `/* Guided worlds (WorldRoads) — built from src/world/ and packages/world-plan/ */
 (function () {
 ${parts.join('\n\n')}
 })();

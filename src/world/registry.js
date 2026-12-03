@@ -18,7 +18,12 @@
  * Beyond the table the steer is 0: the road must never end (the loader keeps
  * 2,000 nodes ahead of the car), so every table ends in an endless straight
  * run-out.
+ *
+ * Every guided kind also brings its own terrain profile (seam S4): the
+ * engine builds the heightmap from it instead of the scene's topography.
  */
+
+import { TERRAIN_PROFILES } from '../../packages/world-plan/src/terrain.js';
 
 /** Every kind the design knows about (worlds-plan.md §4.4). */
 const WORLD_KINDS = ['rural', 'highway', 'suburban', 'urban', 'map', 'test'];
@@ -33,6 +38,21 @@ const WORLD_KIND_LABELS = {
   urban: 'Urban',
   map: 'Map (OpenStreetMap pack)',
   test: 'Test steer table (development)',
+};
+
+/**
+ * Terrain profile per kind (packages/world-plan/src/terrain.js). Rural keeps
+ * the topography the player picked; a guided road cannot steer round hills or
+ * water, so every guided kind gets ground with no water and grades under 8%.
+ * Urban and map worlds may move to a flatter profile once buildings arrive.
+ */
+const WORLD_KIND_TERRAIN = {
+  rural: null,
+  highway: 'gentle',
+  suburban: 'gentle',
+  urban: 'gentle',
+  map: 'gentle',
+  test: 'gentle',
 };
 
 const WORLD_LIMITS = {
@@ -268,6 +288,12 @@ function expandWorldSegments(segments) {
   return table;
 }
 
+/** Name of the terrain profile a kind runs on, or null for native terrain. */
+function worldTerrainName(kind) {
+  const name = hasOwn(WORLD_KIND_TERRAIN, kind) ? WORLD_KIND_TERRAIN[kind] : null;
+  return name && hasOwn(TERRAIN_PROFILES, name) ? name : null;
+}
+
 /**
  * Resolve a canonical config into the runtime descriptor the facade serves to
  * the engine. Rural resolves to an inactive descriptor (guided: false).
@@ -275,7 +301,7 @@ function expandWorldSegments(segments) {
 function resolveWorld(cfg) {
   const id = worldId(cfg);
   if (!cfg || cfg.kind === 'rural') {
-    return { id: id, kind: 'rural', spec: 'rural', label: WORLD_KIND_LABELS.rural, guided: false, segments: null, table: null, pose0: null, suffix: '' };
+    return { id: id, kind: 'rural', spec: 'rural', label: WORLD_KIND_LABELS.rural, guided: false, segments: null, table: null, pose0: null, suffix: '', terrain: null };
   }
   const segments = cfg.test ? WORLD_TEST_TABLES[cfg.test].segments : cfg.segments;
   return {
@@ -288,13 +314,20 @@ function resolveWorld(cfg) {
     table: expandWorldSegments(segments),
     pose0: cfg.pose ? { x: cfg.pose.x, z: cfg.pose.z, a: cfg.pose.a } : null,
     suffix: worldSuffix(cfg),
+    terrain: worldTerrainName(cfg.kind),
   };
 }
 
 /** What can be selected, for tools and the (later) panel. */
 function listWorlds() {
   return {
-    kinds: WORLD_KINDS.map((kind) => ({ kind: kind, label: WORLD_KIND_LABELS[kind], available: !!WORLD_AVAILABLE[kind] })),
+    kinds: WORLD_KINDS.map((kind) => ({
+      kind: kind,
+      label: WORLD_KIND_LABELS[kind],
+      available: !!WORLD_AVAILABLE[kind],
+      terrain: worldTerrainName(kind),
+    })),
+    terrains: Object.keys(TERRAIN_PROFILES).map((name) => ({ name: name, label: TERRAIN_PROFILES[name].label })),
     tests: Object.keys(WORLD_TEST_TABLES).map((name) => ({
       spec: 'test:' + name,
       label: WORLD_TEST_TABLES[name].label,

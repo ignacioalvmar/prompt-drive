@@ -5,9 +5,10 @@
  * The engine keeps its single linked-list road. When a guided world is
  * active, the patched midline generator asks this facade for the steering
  * scalar of every new node instead of deriving it from the heightmap feelers
- * (seam S1) and for the pose of node 0 (seam S2). Terrain flattening, road
- * mesh, physics, traffic, autodrive and metrics are untouched. Saved progress
- * is keyed per world (S6) and the facade follows the drive (S7).
+ * (seam S1), for the pose of node 0 (seam S2) and for the terrain profile the
+ * heightmap is built from (seam S4). Terrain flattening, road mesh, physics,
+ * traffic, autodrive and metrics are untouched. Saved progress is keyed per
+ * world (S6) and the facade follows the drive (S7).
  *
  * The world is read once per page load. `set()` stores the intent for the next
  * load and `apply()` reloads, the same model as `LaneRoads` and the seed.
@@ -18,9 +19,11 @@
  *   WorldRoads.reset()            -> back to the rural road (next load)
  *   WorldRoads.apply()            -> reload so the stored world takes effect
  *   WorldRoads.subscribe(fn)      -> fn(cfg) when the stored world changes
- *   WorldRoads.list()             -> { kinds: [...], tests: [...] }
+ *   WorldRoads.list()             -> { kinds: [...], terrains: [...], tests: [...] }
  *   WorldRoads.active()           -> the world this page runs (always an object;
- *                                    guided: false for rural)
+ *                                    guided: false and terrain: null for rural)
+ *   WorldRoads.terrain()          -> terrain profile of the active world (a
+ *                                    copy), or null for native terrain
  *   WorldRoads.segments()         -> active steer table as [count, steer] pairs
  *   WorldRoads.steerAt(k)         -> steer that creates node k + 1 (0 beyond)
  *   WorldRoads.live()             -> { attached, vehicleIndex, routeEndNode,
@@ -43,12 +46,16 @@
  *   _steer(k)         pure function of k (the loader fast-forwards and may
  *                     restart); 0 beyond the table, the endless run-out
  *   _pose0()          { x, z, a } of node 0, or null for the native origin
+ *   _terrain()        fresh { heightmap, roadWidth, smoothWindow } replacing
+ *                     the topography's, or null to keep it (Hills scene only)
  *   _suffix()         saved-progress suffix of the active world
  *   _engineAttach(h)  { roadState, ego, sceneConfig } once the car is placed
  *   _engineUpdate(dt) every frame while attached
  *   _engineReset()    the engine is regenerating the road
  *   _engineSteerError(k, detail)  a steer was unusable; the engine went straight
  */
+
+import { terrainProfile } from '../../packages/world-plan/src/terrain.js';
 
 function readWorldQuery() {
   try {
@@ -152,7 +159,12 @@ function describeActive() {
     nodes: worldActive.guided ? worldActive.table.length : null,
     pose0: worldActive.pose0 ? Object.assign({}, worldActive.pose0) : null,
     suffix: worldActive.suffix,
+    terrain: worldActive.terrain,
   };
+}
+
+function activeTerrain() {
+  return worldActive.guided && worldActive.terrain ? terrainProfile(worldActive.terrain) : null;
 }
 
 function steerOf(k) {
@@ -176,7 +188,8 @@ const WorldRoads = {
     return res.ok ? worldSpec(res.value) : null;
   },
   active: () => describeActive(),
-  segments: () => (worldActive.guided ? worldActive.segments.map((s) => [s[0], s[1]]) : null),
+  terrain: () => activeTerrain(),
+  segments:() => (worldActive.guided ? worldActive.segments.map((s) => [s[0], s[1]]) : null),
   steerAt: (k) => steerOf(k),
   live() {
     const out = Object.assign({}, worldLive);
@@ -207,7 +220,8 @@ const WorldRoads = {
   _on: () => worldActive.guided,
   _steer: (k) => steerOf(k),
   _pose0: () => (worldActive.pose0 ? Object.assign({}, worldActive.pose0) : null),
-  _suffix: () => worldActive.suffix,
+  _terrain: () => activeTerrain(),
+  _suffix:() => worldActive.suffix,
   _engineAttach(handles) {
     worldHandles = handles || null;
     worldLive.attached = !!worldHandles;

@@ -58,8 +58,10 @@ test('with nothing stored the engine runs the native rural road', () => {
   const { WR, storage } = load();
   assert.equal(WR._on(), false);
   assert.deepEqual(host(WR.active()), {
-    id: 'rural', kind: 'rural', spec: 'rural', label: 'Rural (native road)', guided: false, nodes: null, pose0: null, suffix: '',
+    id: 'rural', kind: 'rural', spec: 'rural', label: 'Rural (native road)', guided: false, nodes: null, pose0: null, suffix: '', terrain: null,
   });
+  assert.equal(WR._terrain(), null, 'rural keeps the topography terrain');
+  assert.equal(WR.terrain(), null);
   assert.equal(WR._suffix(), '');
   assert.equal(WR.progressSuffix(), '');
   assert.equal(WR._steer(10), 0);
@@ -258,11 +260,34 @@ test('the engine lifecycle reports attach, route end once, and reset', () => {
   assert.equal(typeof WR.on('nope', () => {}), 'function');
 });
 
+test('a guided world serves its own terrain profile as a fresh copy', async () => {
+  const { WR } = load({ search: '?world=test:basic' });
+  assert.equal(WR.active().terrain, 'gentle');
+  const t = host(WR._terrain());
+  const { TERRAIN_PROFILES } = await import('../../packages/world-plan/index.js');
+  const g = TERRAIN_PROFILES.gentle;
+  assert.deepEqual(t, {
+    name: 'gentle',
+    label: g.label,
+    heightmap: Object.assign({}, g.heightmap, { resolutions: g.heightmap.resolutions.slice() }),
+    roadWidth: g.roadWidth,
+    smoothWindow: g.smoothWindow,
+  });
+  // The engine keeps a reference to what it is given: every call is a copy.
+  const mine = WR._terrain();
+  mine.heightmap.heightScale = 999;
+  mine.heightmap.resolutions.push(99);
+  assert.deepEqual(host(WR._terrain()), t);
+  assert.deepEqual(host(WR.terrain()), t);
+});
+
 test('list() names every kind and the built-in test tables', () => {
   const { WR } = load();
   const l = host(WR.list());
   assert.deepEqual(l.kinds.map((k) => k.kind), ['rural', 'highway', 'suburban', 'urban', 'map', 'test']);
   assert.deepEqual(l.kinds.filter((k) => k.available).map((k) => k.kind), ['rural', 'test']);
+  assert.deepEqual(l.kinds.map((k) => k.terrain), [null, 'gentle', 'gentle', 'gentle', 'gentle', 'gentle']);
+  assert.deepEqual(l.terrains.map((t) => t.name), ['gentle']);
   assert.deepEqual(l.tests.map((t) => [t.spec, t.nodes]), [
     ['test:basic', 162], ['test:turns', 114], ['test:loop', 85], ['test:long', 5000],
   ]);

@@ -1,5 +1,83 @@
-/* Guided worlds (WorldRoads) — built from src/world/ */
+/* Guided worlds (WorldRoads) — built from src/world/ and packages/world-plan/ */
 (function () {
+/* --- terrain.js --- */
+// Terrain profiles for guided worlds (worlds-plan.md, seam S4 / WP4).
+//
+// The rural road climbs whatever the heightmap offers: the native `normal`
+// topography reaches 117% between nodes, and its sea, sea walls and bridges
+// come from ground that dips under the water line. A guided road cannot steer
+// round a hill or a bay, so a guided world swaps the topography's terrain
+// parameters for one of these profiles before the heightmap is built.
+//
+// A profile has the shape of one entry of the engine's topography table
+// (`Ms.topography.<name>` in src-extracted/deobfuscated.js):
+//
+//   heightmap     parameters of the engine heightmap class (`wi`): ground
+//                 height is a sum of seeded bumps over `resolutions` grids,
+//                 scaled by `heightScale` and shifted by `heightOffset`
+//   roadWidth     the topography's road width parameter (engine `Vt`; the
+//                 native `normal` topography uses 3)
+//   smoothWindow  nodes in the moving average that smooths road height
+//                 (engine `bt`). Keep 7: the generator's pre-roll (`nl`) is
+//                 fixed from it when the engine module loads.
+//
+// `gentle` was chosen by scanning the engine's own heightmap code offline over
+// 27 seeds (test/world/terrain.test.js repeats a smaller scan on every run):
+// ground under and beside the road stays above 29.9 m and the smoothed road
+// grade stays under 6.6% (99th percentile 3.4%). See worlds-plan.md Appendix G.
+
+/** Bounds a profile must keep along any road (engine constants in comments). */
+const TERRAIN_BOUNDS = Object.freeze({
+  // Water surface (`ll`). Nodes at or below it become bridges.
+  waterLevel: 2,
+  // Feelers report "by water" below 4 m and add a water factor below 6 m
+  // (`extendMidline`); sea walls follow from both.
+  waterFeel: 6,
+  // `getOriginPose` searches until it finds ground above 20 m; staying above
+  // it everywhere makes that search finish on its first probe.
+  originHeight: 20,
+  // Largest road grade between two nodes after smoothing (rise / run).
+  maxGrade: 0.08,
+});
+const TERRAIN_PROFILES = Object.freeze({
+  gentle: Object.freeze({
+    label: 'Gentle rolling ground, no water',
+    heightmap: Object.freeze({
+      heightScale: 35,
+      heightOffset: 50,
+      resolutions: Object.freeze([2, 6]),
+      compound: false,
+      squared: true,
+      depthHeightFactor: 0.5,
+    }),
+    roadWidth: 3,
+    smoothWindow: 7,
+  }),
+});
+
+/**
+ * A fresh, mutable copy of profile `name` in the engine's topography shape
+ * (the engine keeps references to what it is given), or null if unknown.
+ */
+function terrainProfile(name) {
+  if (typeof name !== 'string' || !Object.prototype.hasOwnProperty.call(TERRAIN_PROFILES, name)) return null;
+  const p = TERRAIN_PROFILES[name];
+  const heightmap = Object.assign({}, p.heightmap, { resolutions: p.heightmap.resolutions.slice() });
+  return { name: name, label: p.label, heightmap: heightmap, roadWidth: p.roadWidth, smoothWindow: p.smoothWindow };
+}
+
+/** True when `p` has everything the engine reads, with finite values. */
+function isTerrainProfile(p) {
+  if (!p || typeof p !== 'object' || !p.heightmap || typeof p.heightmap !== 'object') return false;
+  const h = p.heightmap;
+  if (!Number.isFinite(h.heightScale) || !Number.isFinite(h.heightOffset)) return false;
+  if (!Array.isArray(h.resolutions) || h.resolutions.length === 0) return false;
+  if (!h.resolutions.every((r) => Number.isInteger(r) && r > 0)) return false;
+  if (!Number.isFinite(p.roadWidth) || p.roadWidth <= 0) return false;
+  return Number.isInteger(p.smoothWindow) && p.smoothWindow > 0;
+}
+
+
 /* --- registry.js --- */
 /**
  * World registry: the kinds of world, which of them this build can load, and
@@ -21,7 +99,12 @@
  * Beyond the table the steer is 0: the road must never end (the loader keeps
  * 2,000 nodes ahead of the car), so every table ends in an endless straight
  * run-out.
+ *
+ * Every guided kind also brings its own terrain profile (seam S4): the
+ * engine builds the heightmap from it instead of the scene's topography.
  */
+
+
 
 /** Every kind the design knows about (worlds-plan.md §4.4). */
 const WORLD_KINDS = ['rural', 'highway', 'suburban', 'urban', 'map', 'test'];
@@ -36,6 +119,21 @@ const WORLD_KIND_LABELS = {
   urban: 'Urban',
   map: 'Map (OpenStreetMap pack)',
   test: 'Test steer table (development)',
+};
+
+/**
+ * Terrain profile per kind (packages/world-plan/src/terrain.js). Rural keeps
+ * the topography the player picked; a guided road cannot steer round hills or
+ * water, so every guided kind gets ground with no water and grades under 8%.
+ * Urban and map worlds may move to a flatter profile once buildings arrive.
+ */
+const WORLD_KIND_TERRAIN = {
+  rural: null,
+  highway: 'gentle',
+  suburban: 'gentle',
+  urban: 'gentle',
+  map: 'gentle',
+  test: 'gentle',
 };
 
 const WORLD_LIMITS = {
@@ -271,6 +369,12 @@ function expandWorldSegments(segments) {
   return table;
 }
 
+/** Name of the terrain profile a kind runs on, or null for native terrain. */
+function worldTerrainName(kind) {
+  const name = hasOwn(WORLD_KIND_TERRAIN, kind) ? WORLD_KIND_TERRAIN[kind] : null;
+  return name && hasOwn(TERRAIN_PROFILES, name) ? name : null;
+}
+
 /**
  * Resolve a canonical config into the runtime descriptor the facade serves to
  * the engine. Rural resolves to an inactive descriptor (guided: false).
@@ -278,7 +382,7 @@ function expandWorldSegments(segments) {
 function resolveWorld(cfg) {
   const id = worldId(cfg);
   if (!cfg || cfg.kind === 'rural') {
-    return { id: id, kind: 'rural', spec: 'rural', label: WORLD_KIND_LABELS.rural, guided: false, segments: null, table: null, pose0: null, suffix: '' };
+    return { id: id, kind: 'rural', spec: 'rural', label: WORLD_KIND_LABELS.rural, guided: false, segments: null, table: null, pose0: null, suffix: '', terrain: null };
   }
   const segments = cfg.test ? WORLD_TEST_TABLES[cfg.test].segments : cfg.segments;
   return {
@@ -291,13 +395,20 @@ function resolveWorld(cfg) {
     table: expandWorldSegments(segments),
     pose0: cfg.pose ? { x: cfg.pose.x, z: cfg.pose.z, a: cfg.pose.a } : null,
     suffix: worldSuffix(cfg),
+    terrain: worldTerrainName(cfg.kind),
   };
 }
 
 /** What can be selected, for tools and the (later) panel. */
 function listWorlds() {
   return {
-    kinds: WORLD_KINDS.map((kind) => ({ kind: kind, label: WORLD_KIND_LABELS[kind], available: !!WORLD_AVAILABLE[kind] })),
+    kinds: WORLD_KINDS.map((kind) => ({
+      kind: kind,
+      label: WORLD_KIND_LABELS[kind],
+      available: !!WORLD_AVAILABLE[kind],
+      terrain: worldTerrainName(kind),
+    })),
+    terrains: Object.keys(TERRAIN_PROFILES).map((name) => ({ name: name, label: TERRAIN_PROFILES[name].label })),
     tests: Object.keys(WORLD_TEST_TABLES).map((name) => ({
       spec: 'test:' + name,
       label: WORLD_TEST_TABLES[name].label,
@@ -414,9 +525,10 @@ class WorldStore {
  * The engine keeps its single linked-list road. When a guided world is
  * active, the patched midline generator asks this facade for the steering
  * scalar of every new node instead of deriving it from the heightmap feelers
- * (seam S1) and for the pose of node 0 (seam S2). Terrain flattening, road
- * mesh, physics, traffic, autodrive and metrics are untouched. Saved progress
- * is keyed per world (S6) and the facade follows the drive (S7).
+ * (seam S1), for the pose of node 0 (seam S2) and for the terrain profile the
+ * heightmap is built from (seam S4). Terrain flattening, road mesh, physics,
+ * traffic, autodrive and metrics are untouched. Saved progress is keyed per
+ * world (S6) and the facade follows the drive (S7).
  *
  * The world is read once per page load. `set()` stores the intent for the next
  * load and `apply()` reloads, the same model as `LaneRoads` and the seed.
@@ -427,9 +539,11 @@ class WorldStore {
  *   WorldRoads.reset()            -> back to the rural road (next load)
  *   WorldRoads.apply()            -> reload so the stored world takes effect
  *   WorldRoads.subscribe(fn)      -> fn(cfg) when the stored world changes
- *   WorldRoads.list()             -> { kinds: [...], tests: [...] }
+ *   WorldRoads.list()             -> { kinds: [...], terrains: [...], tests: [...] }
  *   WorldRoads.active()           -> the world this page runs (always an object;
- *                                    guided: false for rural)
+ *                                    guided: false and terrain: null for rural)
+ *   WorldRoads.terrain()          -> terrain profile of the active world (a
+ *                                    copy), or null for native terrain
  *   WorldRoads.segments()         -> active steer table as [count, steer] pairs
  *   WorldRoads.steerAt(k)         -> steer that creates node k + 1 (0 beyond)
  *   WorldRoads.live()             -> { attached, vehicleIndex, routeEndNode,
@@ -452,12 +566,16 @@ class WorldStore {
  *   _steer(k)         pure function of k (the loader fast-forwards and may
  *                     restart); 0 beyond the table, the endless run-out
  *   _pose0()          { x, z, a } of node 0, or null for the native origin
+ *   _terrain()        fresh { heightmap, roadWidth, smoothWindow } replacing
+ *                     the topography's, or null to keep it (Hills scene only)
  *   _suffix()         saved-progress suffix of the active world
  *   _engineAttach(h)  { roadState, ego, sceneConfig } once the car is placed
  *   _engineUpdate(dt) every frame while attached
  *   _engineReset()    the engine is regenerating the road
  *   _engineSteerError(k, detail)  a steer was unusable; the engine went straight
  */
+
+
 
 function readWorldQuery() {
   try {
@@ -561,7 +679,12 @@ function describeActive() {
     nodes: worldActive.guided ? worldActive.table.length : null,
     pose0: worldActive.pose0 ? Object.assign({}, worldActive.pose0) : null,
     suffix: worldActive.suffix,
+    terrain: worldActive.terrain,
   };
+}
+
+function activeTerrain() {
+  return worldActive.guided && worldActive.terrain ? terrainProfile(worldActive.terrain) : null;
 }
 
 function steerOf(k) {
@@ -585,7 +708,8 @@ const WorldRoads = {
     return res.ok ? worldSpec(res.value) : null;
   },
   active: () => describeActive(),
-  segments: () => (worldActive.guided ? worldActive.segments.map((s) => [s[0], s[1]]) : null),
+  terrain: () => activeTerrain(),
+  segments:() => (worldActive.guided ? worldActive.segments.map((s) => [s[0], s[1]]) : null),
   steerAt: (k) => steerOf(k),
   live() {
     const out = Object.assign({}, worldLive);
@@ -616,7 +740,8 @@ const WorldRoads = {
   _on: () => worldActive.guided,
   _steer: (k) => steerOf(k),
   _pose0: () => (worldActive.pose0 ? Object.assign({}, worldActive.pose0) : null),
-  _suffix: () => worldActive.suffix,
+  _terrain: () => activeTerrain(),
+  _suffix:() => worldActive.suffix,
   _engineAttach(handles) {
     worldHandles = handles || null;
     worldLive.attached = !!worldHandles;

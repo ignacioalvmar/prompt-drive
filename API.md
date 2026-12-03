@@ -1162,18 +1162,25 @@ worlds arrive later, and so does the `world.*` config domain on
   `set`/`reset` also drop `?world=` from the address bar, so the reload is not
   overridden by the old URL.
 - **Read:** `active()` (the world this page runs: `id`, `guided`, `nodes`,
-  `pose0`), `get()` (stored for the next load), `list()`, `segments()`,
-  `steerAt(k)`, `live()` (`vehicleIndex`, `routeEndNode`, `routeEnded`,
-  `steerErrors`), `error()`, `on('attach' | 'routeEnd' | 'reset', fn)`.
+  `pose0`, `terrain`), `get()` (stored for the next load), `list()` (kinds
+  with their terrain profile, terrain profiles, test tables), `segments()`,
+  `steerAt(k)`, `terrain()` (the active profile's heightmap parameters,
+  `roadWidth` and `smoothWindow`; `null` on rural), `live()` (`vehicleIndex`,
+  `routeEndNode`, `routeEnded`, `steerErrors`), `error()`,
+  `on('attach' | 'routeEnd' | 'reset', fn)`.
+- **Terrain:** a guided world brings its own ground. Every guided kind uses
+  the `gentle` profile: rolling ground about 30-70 m high, with no water, sea
+  walls or bridges, and road grades under 8 % (about 4 % typical). The
+  `scene.topography` setting is ignored while a guided world is active on the
+  Hills scene; the Planet scene keeps its own terrain.
 - **Behaviour:** the steer table ends in an endless straight run-out;
   `routeEnd` fires once when the car reaches the last table node. Saved
   progress is kept per world (`<seed>_<scene>_<topo>_world-<id>_node`), and
   `config.set({'scene.startNode': n})` stages it for the stored world.
   Fastest-mile records are neither broken nor submitted in a guided world. A
   non-finite steer is logged once and the road continues straight.
-- **Limits:** the terrain is the native heightmap, so a guided road can climb
-  steep ground; lanes, decoration and speed limits are not world-controlled
-  yet (worlds-plan.md WP4-WP6).
+- **Limits:** lanes, decoration and speed limits are not world-controlled yet
+  (worlds-plan.md WP5-WP6).
 
 ---
 
