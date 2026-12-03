@@ -1523,7 +1523,7 @@ src = replaceOnce(
       if (!WR_attached) {
         if (!si || !si.vehicleNode) return;
         WR_attached = true;
-        if (wr._engineAttach) wr._engineAttach({ roadState: si, ego: Ae, sceneConfig: jh });
+        if (wr._engineAttach) wr._engineAttach({ roadState: si, ego: Ae, sceneConfig: jh, THREE: r, world: zl });
       }
       if (wr._engineUpdate) wr._engineUpdate(dt);
     } catch (wrErr) {}
@@ -1629,6 +1629,23 @@ src = replaceOnce(
     } catch (wrErr) {
       node.wrDeco = null;
     }
+    try {
+      // Flat ground beyond the verge under the street kit's pavement (WP8).
+      const ap = WR_get()._apron ? WR_get()._apron(node.i) : 0;
+      node.wrApron = typeof ap === "number" && isFinite(ap) && ap > 0 ? Math.min(ap, 20) : 0;
+    } catch (wrErr) {
+      node.wrApron = 0;
+    }
+  };
+  // Apron (WP8) at a road projection l (node l.n, fraction l.t to the next
+  // node): metres added to the flat strip of the terrain. 0 on the rural road.
+  const WR_apron = l => {
+    if (!WR_decoC()) return 0;
+    const a = l.n;
+    const b = a && a.next;
+    const wa = a && a.wrApron > 0 ? a.wrApron : 0;
+    const wb = b && b.wrApron > 0 ? b.wrApron : 0;
+    return wa === wb ? wa : wa + l.t * (wb - wa);
   };
   // --- Decoration gates (seam S5). Each returns the native answer on the
   // rural road and in a world without a decoration table. ---
@@ -2250,6 +2267,26 @@ src = replaceOnce(
   `          if (Po.nearWall && jh.value.detailLodIndex > 0) {`,
   `          if (Po.nearWall && jh.value.detailLodIndex > 0 && !Po.wrClear) {`,
   'WorldRoads near field walls cleared',
+);
+
+// --- Patch (S5, WP8 apron): the near terrain of the Hills scene is held at
+// road level over the carriageway plus the engine's verge (w + Ut + ga), then
+// blends up to the heightmap. Where a zone has a street kit the flat strip is
+// widened by the kit's apron, so the ground stays below the sidewalk instead
+// of rising through it. The asphalt paint (signedRoadProx, computed before
+// this from the native width) is unchanged. ---
+src = replaceOnce(
+  src,
+  `      i.gfa = i.n.gfa + i.t * (i.n.next.gfa - i.n.gfa);
+      i.ga = Math.max(Math.abs(i.g), Math.abs(i.h)) / 3.6;
+      i.w += Ut + i.ga;`,
+  `      i.gfa = i.n.gfa + i.t * (i.n.next.gfa - i.n.gfa);
+      i.ga = Math.max(Math.abs(i.g), Math.abs(i.h)) / 3.6;
+      i.w += Ut + i.ga;
+      if (WR_decoC()) {
+        i.w += WR_apron(i);
+      }`,
+  'WorldRoads terrain apron',
 );
 
 fs.writeFileSync(outPath, src);

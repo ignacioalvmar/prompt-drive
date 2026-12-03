@@ -1318,7 +1318,8 @@ worlds arrive later. Agents use [`PromptDrive.world.*`](#worlds--world) and the
   that world point), `terrain()` (the active profile's heightmap parameters,
   `roadWidth` and `smoothWindow`; `null` on rural), `live()` (`vehicleIndex`,
   `routeEndNode`, `routeEnded`, `steerErrors`, `clearCells`), `error()`,
-  `on('attach' | 'routeEnd' | 'reset' | 'steerError', fn)`.
+  `on('attach' | 'routeEnd' | 'reset' | 'steerError', fn)`, and `scenery`
+  (see *Kerbs and sidewalks*).
 - **Terrain:** a guided world brings its own ground. Every guided kind uses
   the `gentle` profile: rolling ground about 30-70 m high, with no water, sea
   walls or bridges, and road grades under 8 % (about 4 % typical). The
@@ -1374,11 +1375,45 @@ worlds arrive later. Agents use [`PromptDrive.world.*`](#worlds--world) and the
   segment its projection falls on, and that segment to the zone of its first
   node, as the engine measures it; a grass blade near a zone line takes the
   stricter zone. `test:deco` is a built-in example (702 nodes: rural 2+2,
-  urban 2+2, suburban 1+1, rural 1+1, an 80° turn in 2 nodes in each). The
-  cleared ground is empty for now; buildings and kerbs come later
-  (worlds-plan.md WP8). In every guided world, drystone walls and their caps
-  stand outside the node's own carriageway, and no wall's collision distance
-  is inside it.
+  urban 2+2, suburban 1+1, rural 1+1, an 80° turn in 2 nodes in each).
+  Urban, suburban and industrial zones get kerbs and sidewalks (next item);
+  buildings come later (worlds-plan.md WP16, WP18, WP19). In every guided
+  world, drystone walls and their caps stand outside the node's own
+  carriageway, and no wall's collision distance is inside it.
+- **Kerbs and sidewalks:** each decoration profile has a street kit, swept
+  along both road edges from the carriageway edge outward:
+
+  | Profile | Kit | Cross-section | Flat ground beyond the engine's verge |
+  | --- | --- | --- | --- |
+  | `urban` | `street.urban` | kerb, 2.2 m sidewalk | 2.95 m |
+  | `suburban` | `street.suburban` | kerb, 1 m verge, 1.6 m sidewalk | 3.35 m |
+  | `industrial` | `industrial` | kerb, 2 m sidewalk | 2.75 m |
+  | `motorway` | `motorway` | none yet (guardrails and verge come with the highway kit) | 0 |
+  | `rural` | none | the engine's own verge | 0 |
+
+  The kerb is 12 cm high and 15 cm wide; the pavement is level with its top.
+  The terrain under the pavement, plus 0.6 m, is held at road level, so the
+  ground never shows through it. Kerbs are built from the engine's own road
+  samples in 8-node chunks (one mesh each, at most 7 at a time), from about
+  100 m behind the car to at least 360 m ahead, and are dropped behind it; a kerb is
+  capped only where a zone starts or ends. They are lit, darkened at night,
+  lit by the headlights and fogged like the rest of the scene. Kerbs are
+  visual only: the car can drive over them.
+  `WorldRoads.scenery` reads and checks the layer: `state()` (`active`,
+  `enabled`, `attached`, `failed`, `three` (how each three.js class was
+  found), `range` `{ from, to }` in nodes, `chunks`, `meshes`, `triangles`,
+  `vertices`, `kits` (runs per kit in range), `builds`, `rebuilds`,
+  `disposed`, `resets`, `testBox`, and `env`: the scene's fog and lights);
+  `enabled(on?)` hides or shows it for this page; `testBox({ ahead, side,
+  size, offset })` puts a grey box of `size` m (default 2) on the road
+  `ahead` m from the car (default 30), `side` m to its right, in the
+  kerb material, to check lighting and fog; `clearTestBox()` removes it.
+  On the rural road, or in a world without a kerbed zone, `state()` is
+  `{ active: false, reason: 'rural' | 'no_kerbed_zone' }` and `testBox`
+  answers `no_scenery`; before the car is placed it answers `not_attached`.
+  If the engine's three.js classes cannot be found the layer turns itself
+  off, logs `WorldRoads scenery disabled: …` once, and `state().failed`
+  says why (`testBox` answers `scenery_failed`); the road is unaffected.
 
 ---
 

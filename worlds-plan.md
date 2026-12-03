@@ -1,6 +1,6 @@
 # Worlds plan — highway, suburban, urban and OpenStreetMap map worlds
 
-**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 onward not started.
+**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 onward not started.
 **Audience:** AI coding agents implementing and verifying the work packages in §6. Every claim is anchored to a file (and line where load-bearing). `D` = `src-extracted/deobfuscated.js`. Verify anchors before patching — line numbers drift.
 
 Companion docs: [`AGENTS.md`](AGENTS.md) (build pipeline, extension pattern, engine symbol map), [`API.md`](API.md) (integration API), [`docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md`](docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md) (content packs; names `wgs84` / OSM as the future extension point).
@@ -301,11 +301,12 @@ Sizes are T-shirt sizes. Every WP ends with `npm run build`, the tests, and the 
 - **Acceptance:** `PromptDrive.config.set({ 'world.kind': 'highway' })` + `apply()` loads the world; `PromptDrive.world.position()` is correct; unknown map returns `unknown_map` at stage time; the `api-test.html` map controls (§4.4) load a chosen seed and world in one click, and recover a sim stuck on "Critical Error".
 - **Note:** highway ships in WP9/WP10, so `world.kind: 'highway'` answers `kind_unavailable` at stage time; the same staging and apply path was verified with test worlds (J.3).
 
-### WP8 — Scenery base — **M**
+### WP8 — Scenery base — **M** — done (K)
 
 - **Goal:** resolver, environment binding, streaming, kerbs and sidewalks; the apron (a flattened verge wider than the engine's, moved here from S5, I.3).
 - **Files (new):** `src/world/scenery/{three,env,geom,rng,kits,build-ground,Scenery}.js`. **Depends on:** WP5, WP6.
 - **Acceptance:** a test box is lit at midday, near-black at night, shows the headlight cone within 80 m and fogs out; continuous kerb 300 m ahead with no gap over 2 cm in bends; no grass through pavement; +≤ 8 draw calls; five regenerations return the geometry count to baseline.
+- **As built:** `src/world/scenery/{three,env,Scenery}.js` and `packages/world-plan/src/kits.js` (the kit table and the kerb mesh builder, pure and tested in Node); no `geom.js`, `rng.js` or `build-ground.js` yet (K.4).
 
 ### WP9 — Synthetic framework and highway corridor — **M**
 
@@ -436,7 +437,7 @@ Obtained from `PromptDriveBridge.handles.THREE`. Resolve once and assert by beha
 
 | Need | Letter |
 | --- | --- |
-| Mesh, Object3D, Group | `B`, `G`, `r` |
+| Mesh, Object3D, Group | `B`, `G`, `r` (verified in WP8: `new G()` has type `Object3D`, `new r()` type `Group`; the engine's own containers are `G`) |
 | BufferGeometry, BufferAttribute, Float32BufferAttribute | `g`, `f`, `o` |
 | InstancedMesh, InstancedBufferAttribute | `u`, `t` |
 | MeshBasic / Lambert / Phong / Standard / ShaderMaterial | `C`, `D`, `E`, `F`, `Q` |
@@ -959,3 +960,65 @@ Done on 2026-12-03, same harness as Appendix E. The main bundle is unchanged: WP
 - To reproduce "Critical Error": replace `PromptDriveBridge.handles.world.{farGridLoader, nearGridLoader, postGridLoader, sceneLoader}` with functions that throw, then `handles.sceneConfig.set('topography', …)`; the error screen appears within a few seconds.
 - Restore `localStorage` from a non-engine page on the same origin (e.g. `/README.md`) after closing the engine tab: the engine writes saved progress when its page unloads.
 - The Browser `navigate` tool sometimes fails with a "denied or failed" error page; retrying works.
+
+## Appendix K — WP8 results
+
+Done on 2026-12-03, same harness as Appendix E (seed `3b2f86cd`). Worlds used: `test:deco` and a custom urban world, `test:seg:30x0,2x1.5,400x0;deco:500xurban` (urban from node 0, an 80° turn in 2 nodes at nodes 30-31).
+
+### K.1 What changed
+
+- **Kits** (`packages/world-plan/src/kits.js`, bundled into `world.js`): `KIT_KERB` (12 cm high, 15 cm wide, 10 cm footing); the kit table (`street.urban` 2.2 m sidewalk, `street.suburban` 1 m verge + 1.6 m sidewalk, `industrial` 2 m sidewalk, `motorway` without a kerb until WP10); `kitForProfile` (one frozen kit per decoration profile, compared with `===`); `kitApron` (pavement + 0.6 m: urban 2.95 m, suburban 3.35 m, industrial 2.75 m); the cross-section faces (kerb face, kerb top, pavement, an outer skirt 0.3 m into the ground); and `buildKerbArrays(frames, opts)`: positions, normals, colours and indices for both sides, caps where a run starts or ends, and `strips` (where each face strip lies in the arrays).
+- **Resolver** (`scenery/three.js`): Mesh, Group, BufferGeometry, BufferAttribute and MeshLambertMaterial by name, then by letter, then from live scene objects, each accepted only by behaviour. Live: all five by letter (`B`, `r`, `g`, `f`, `D`).
+- **Environment** (`scenery/env.js`): `state().env` reports the scene's fog (kind, near, far, colour) and lights. The binding itself is three.js's own: one shared `MeshLambertMaterial` with vertex colours under the engine's ambient, hemisphere, sun and two headlight spots, with the scene fog.
+- **Streaming** (`scenery/Scenery.js`): a chunk is 8 nodes and one mesh, kept from 10 nodes behind the car to 36 ahead (at most 7 chunks). A pass every 0.1 s builds at most 2 chunks, nearest first. A chunk is built only once all its nodes are discretised (`ps` / `ns` exist), rebuilt when a node's width or kit changes, kept as built once the car is past it (the engine unlinks the road behind the car), and disposed when it leaves the range or the road regenerates. Frames come from each node's live `ps` / `ns`, with the half-width interpolated along the node chord as the engine's projection does; neighbouring chunks share their boundary sample. The first chunk starts at the road head (the spawn node) and is capped there.
+- **Facade** (`WorldRoads.js`): the layer exists only in a guided world whose decoration table has a kerbed zone. `WorldRoads.scenery` = `state()`, `enabled(on?)`, `testBox(opts)`, `clearTestBox()` (API.md, *Kerbs and sidewalks*). `_engineAttach` now also receives `THREE` and `world`; `_engineUpdate` streams; `_engineReset` disposes everything.
+- **Apron** (seam S5, `scripts/build-main.js`): `WR_stamp` stores `node.wrApron` (`WorldRoads._apron(k)`, at most 20 m). A new patch after the engine's `i.w += Ut + i.ga;` in the terrain projection adds `WR_apron(i)`, interpolated between the node and the next, when the world has a decoration table. On the rural road `WR_decoC()` is false and nothing changes.
+- **Tests:** `packages/world-plan/test/kits.test.js` (6) and `test/world/scenery.test.js` (12) cover kit mapping, the cross-section, a straight road (kerb at |d| = w), an 80° turn in 2 nodes (no fold, the outer edge advances), identical chunk joins, kit-change runs, streaming range and order, width-change rebuilds, the discretisation gate, the road unlinked behind the car, the partial head chunk, five regenerations, the test box, enable / disable, the resolver by name, letter and scene, and a safe failure when classes are missing.
+
+### K.2 Acceptance
+
+| Criterion | Result |
+| --- | --- |
+| Test box lit at midday, near-black at night | **Pass.** 2 m box 30 m ahead, camera-facing face, luma: midday 66, morning 50, dusk 90, night 17 (headlights off) |
+| Headlight cone within 80 m | **Pass.** Night, headlights on: 255 at 30 m, 170 at 60 m, 17 at 120 m (beyond the spots' 80 m) |
+| Fogs out | **Pass.** Fog weather (linear 0-462 m, colour (240, 255, 255)): 65 at 30 m, 85 at 100 m, 133 at 200 m, 205 at 330 m |
+| Continuous kerb 300 m ahead, no gap over 2 cm in bends | **Pass, with one note.** Chunk seams 0 cm (40-48 joins per check); no node of a kerbed zone within 36 nodes lacks a chunk. Kerb face against the engine's own projection (`ii`): 0 cm on straights, and 0 cm over 1,558 samples on the live road ahead after the bend. At the inner apex of an 80° turn in 2 nodes, 3 of 439 samples exceed 2 cm (3.46 cm at `test:deco` node 240, 2.70 cm at node 31 of the custom world). Against the sampled road polyline the face is within 0.42 cm everywhere: the excess is `ii` measuring the apex against an extended neighbouring sub-segment (K.5) |
+| No grass through pavement | **Pass.** Rendered ground (near-cell heights) under the pavement on both sides: at most 0.5 cm above the road and 11.5-12.8 cm below the sidewalk top (8,100 and 6,480 samples). No grass instances in urban or suburban zones; the first trees stand 54 m (suburban) and 127 m (urban) from the road |
+| +≤ 8 draw calls | **Pass.** 76 per frame with the layer off, 82 with it on (6 chunks): +6 |
+| Five regenerations return geometry to baseline | **Pass for the scenery.** Its GPU buffers stay at 24 (6 meshes × 4) after each of five live topography changes; `resets` 1 → 5, `disposed` 6 → 48. The engine's own buffer count grows on every regeneration, on the rural road too (K.5) |
+
+### K.3 Verification in the browser
+
+| Check | Result |
+| --- | --- |
+| Resolver | All five classes by letter; `state().three` reports `letter` for each |
+| Drive through the bend (custom world, autopilot to node 33.5) | 7 chunks built, 0 rebuilt, 0 disposed, at most 7 meshes, 0 off-road frames; seams 0 cm over 48 joins; no missing node |
+| Kerb at spawn | Starts at the car. Before the head chunk was built from the road head, the kerb started 30 m ahead |
+| Ground | K.2. Without the apron the analytic `lerpHeight` came within 2 cm of the pavement top on this gentle terrain (raw terrain up to 0.3 m above the road); with it, 12.8 cm below at worst |
+| Screenshots | Kerb and sidewalk on both sides, along the straight and through the bend |
+| Rural unchanged | Seed `b4e6eba7`, `normal`, no world: `content.map.check('synth-town-01', '2026.11')` → `{ ok: true }` after one `map_pending` retry. The console's 404 for `GET /null` also appears on the rural road with the layer inactive: pre-existing |
+| Build and tests | `npm run build` changes `world.js` and the main bundle (the apron patch); `test:world` 93 (18 new), `test:build` 6, `test:content` 35, all pass |
+
+### K.4 Changes from the plan
+
+1. **Kits live in `packages/world-plan/src/kits.js`**, not `src/world/scenery/kits.js`: the mesh builder is pure, so Node tests check it against the recurrence, and later tools can share it.
+2. **No `geom.js`, `rng.js`, `build-ground.js`, `env.groundY` or road-material clone yet.** Kerbs follow the live road samples, so they need no ground replica, and nothing random is placed. These come with the first layer that needs them (buildings, junction patches).
+3. **A chunk is one mesh, not a Group.** The root is a single Group (`world-scenery`) in the world container.
+4. **The kerb has no collision.** The car can drive over it; the physics knows only the engine road. Follow-up: a kerb strike or a lateral limit.
+5. **`arterial.urban` and parking lanes** wait for map worlds; `motorway` has no kerb, and its guardrails come with WP10.
+6. **The apron covers the pavement plus 0.6 m**, not a building setback; buildings (WP16, WP18, WP19) widen it per kit.
+7. **Range:** 36 nodes ahead (at least 360 m) instead of `[i−16, i+32]`, to meet the 300 m kerb criterion; 2 chunks per pass at about 1 ms each.
+
+### K.5 Not verified, known limits
+
+- **`ii`'s apex artefact:** at an 80° turn in 2 nodes the engine's projection reports up to 3.5 cm between the kerb face and the road edge at 3 samples, while the face is within 0.42 cm of the sampled road. It is the engine's measure, not a visible gap; not changed.
+- **Engine buffers grow on each live regeneration:** 383 → 601 → 739 → 873 → 1,007 → 1,141 in the custom world, and 425 → 762 → 991 → 1,249 on the rural road with no world. Upstream, not the scenery.
+- Industrial and motorway zones were not driven (no test table has them); unit tests cover the industrial kit.
+- Kerbs along a lane table wider than the stock road: covered by the width-change unit test only.
+- Build time per chunk was not profiled frame by frame; streaming showed no hitches in the pumped harness.
+
+### K.6 Harness notes
+
+- The renderer is not reachable from the bridge handles. Draw calls and live buffers were counted by wrapping the `WebGLRenderingContext` / `WebGL2RenderingContext` prototype methods before the engine created its context; pixels were read with `gl.readPixels` right after the frame was drawn, at the projected box centre.
+- The engine's ticker runs on real time, so streaming in the pumped harness needs real-time waits; keep each `javascript_tool` call under about 40 s.
+- Checking kerbs behind the car with `ii` is meaningless: the engine has unlinked those nodes, and `ii` clamps to the head.

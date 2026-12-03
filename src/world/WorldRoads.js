@@ -58,6 +58,11 @@
  *   WorldRoads.on(type, fn)       -> 'attach' | 'routeEnd' | 'reset' |
  *                                    'steerError' (first one per load); returns
  *                                    an unsubscribe function
+ *   WorldRoads.scenery            -> the scenery layer (WP8: kerbs and
+ *                                    sidewalks of kerbed zones, streamed along
+ *                                    the road): state(), enabled(on?),
+ *                                    testBox({ ahead, side, size, offset }),
+ *                                    clearTestBox()
  *
  * Query parameters (persisted like ?seed=):
  *   ?world=rural | test:<name> | test:seg:<count>x<steer>,... | map:<id>@<ver>
@@ -87,10 +92,16 @@
  *                     adds the segment two nodes back (both normals final) to
  *                     the clear raster; returns _decoAt(node.i)
  *   _clearAt(x, z)    trees and field walls cleared at world (x, z)
+ *   _apron(k)         metres beyond the engine's verge where the terrain is
+ *                     held at road level at node k (the pavement of its kit
+ *                     plus a margin), 0 where the engine's verge stays
  *   _terrain()        fresh { heightmap, roadWidth, smoothWindow } replacing
  *                     the topography's, or null to keep it (Hills scene only)
  *   _suffix()         saved-progress suffix of the active world
- *   _engineAttach(h)  { roadState, ego, sceneConfig } once the car is placed
+ *   _engineAttach(h)  { roadState, ego, sceneConfig, THREE, world } once the
+ *                     car is placed (THREE: the engine's three.js module,
+ *                     world: its world manager, whose container the scenery
+ *                     hangs from)
  *   _engineUpdate(dt) every frame while attached
  *   _engineReset()    the engine is regenerating the road
  *   _engineSteerError(k, detail)  a steer was unusable; the engine went straight
@@ -99,6 +110,7 @@
 import { terrainProfile } from '../../packages/world-plan/src/terrain.js';
 import { stampAt } from '../../packages/world-plan/src/stamps.js';
 import { decoAt, isNativeDeco, createClearRaster } from '../../packages/world-plan/src/deco.js';
+import { kitForProfile } from '../../packages/world-plan/src/kits.js';
 
 function readWorldQuery() {
   try {
@@ -298,6 +310,51 @@ function copyDeco(d) {
   return d ? { name: d.name, walls: d.walls, signs: d.signs, grass: d.grass, trees: d.trees } : null;
 }
 
+/** Street kit of node k's decoration zone (kits.js), or null. */
+function kitOf(k) {
+  return kitForProfile(decoOf(k));
+}
+
+/** Metres of extra flat ground beyond the engine's verge at node k (seam S5 apron). */
+function apronOf(k) {
+  const kit = kitOf(k);
+  return kit ? kit.apron : 0;
+}
+
+// Scenery layer (WP8): kerbs and sidewalks along the road of a world with a
+// decoration table. Built only when one of its zones has a kerbed kit.
+function worldHasKerbs() {
+  if (!worldActive.guided || !worldActive.deco) return false;
+  return worldActive.deco.some((s) => {
+    const kit = kitForProfile(s[1]);
+    return !!(kit && kit.kerb);
+  });
+}
+const worldScenery = worldHasKerbs() ? new WorldScenery({ kitAt: kitOf }) : null;
+
+function sceneryState() {
+  if (worldScenery) return worldScenery.state();
+  return { active: false, reason: worldActive.guided ? 'no_kerbed_zone' : 'rural' };
+}
+
+function sceneryRefusal() {
+  return { ok: false, code: 'no_scenery', message: worldActive.guided ? 'this world has no kerbed zone, so no scenery layer' : 'the rural road has no scenery layer' };
+}
+
+const worldSceneryApi = {
+  /** Streaming state, kits in range, environment the material answers to. */
+  state: () => sceneryState(),
+  /** Show (default) or hide the layer for this page; returns whether it is shown. */
+  enabled(on) {
+    if (!worldScenery) return false;
+    return on === undefined ? worldScenery.on : worldScenery.setEnabled(on);
+  },
+  /** Grey box on the road ahead, in the scenery material (acceptance checks). */
+  testBox: (opts) => (worldScenery ? worldScenery.testBox(opts) : sceneryRefusal()),
+  clearTestBox: () => (worldScenery ? worldScenery.clearTestBox() : false),
+  _debugChunks: () => (worldScenery ? worldScenery._debugChunks() : []),
+};
+
 const WorldRoads = {
   get: () => worldStore.get(),
   set: (input) => setWorld(input),
@@ -358,6 +415,7 @@ const WorldRoads = {
   },
   kinds: WORLD_KINDS.slice(),
   limits: Object.assign({}, WORLD_LIMITS),
+  scenery: worldSceneryApi,
 
   // --- engine seam (see header) ---
   _on: () => worldActive.guided,
@@ -373,16 +431,19 @@ const WorldRoads = {
     return engineDecoOf(node.i);
   },
   _clearAt: (x, z) => worldClear.clearedAt(x, z),
+  _apron: (k) => apronOf(k),
   _terrain: () => activeTerrain(),
   _suffix:() => worldActive.suffix,
   _engineAttach(handles) {
     worldHandles = handles || null;
     worldLive.attached = !!worldHandles;
+    if (worldScenery) worldScenery.attach(worldHandles);
     emitWorld('attach', describeActive());
   },
-  _engineUpdate(_dt) {
+  _engineUpdate(dt) {
     const road = worldHandles && worldHandles.roadState;
     if (!road) return;
+    if (worldScenery) worldScenery.update(dt);
     const k = road.vehicleIndex;
     if (typeof k !== 'number' || !isFinite(k)) return;
     worldLive.vehicleIndex = k;
@@ -398,6 +459,7 @@ const WorldRoads = {
   _engineReset() {
     worldHandles = null;
     worldLive.attached = false;
+    if (worldScenery) worldScenery.reset();
     worldLive.vehicleIndex = null;
     worldLive.routeEnded = false;
     emitWorld('reset', describeActive());

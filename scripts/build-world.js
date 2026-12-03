@@ -15,9 +15,13 @@ const files = [
   'packages/world-plan/src/terrain.js',
   'packages/world-plan/src/stamps.js',
   'packages/world-plan/src/deco.js',
+  'packages/world-plan/src/kits.js',
   'src/world/registry.js',
   'src/world/store.js',
   'src/world/WorldPanel.js',
+  'src/world/scenery/three.js',
+  'src/world/scenery/env.js',
+  'src/world/scenery/Scenery.js',
   'src/world/WorldRoads.js',
 ];
 for (const f of files) {

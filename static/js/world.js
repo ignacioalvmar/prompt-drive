@@ -509,6 +509,313 @@ function createClearRaster(cellSize) {
 }
 
 
+/* --- kits.js --- */
+// Street kits for guided worlds (worlds-plan.md §4.9, WP8): what stands at the
+// edge of the carriageway, outward, in each decoration zone.
+//
+// A kit is the cross-section the scenery layer sweeps along the road: a kerb,
+// an optional verge, a sidewalk, and the apron, the strip beside the road the
+// engine's terrain is held flat under (so the ground never pushes up through
+// the pavement). Distances are metres outward from the carriageway edge (the
+// node's half-width w); heights are metres above the road surface.
+//
+// Each decoration profile (deco.js) maps to one kit. `rural` has none: the
+// engine's own verge stays. `motorway` has no kerb; its guardrails and verge
+// come with the highway kit (WP10).
+//
+// buildKerbArrays turns a run of road samples into vertex arrays (positions,
+// normals, colours, indices) for one mesh. It is pure so Node tests can check
+// the geometry against the engine's recurrence.
+//
+// This file is bundled into static/js/world.js as is: keep it free of imports.
+
+/** Kerb stone: height above the road, top width, depth of the face below the road. */
+const KIT_KERB = Object.freeze({ height: 0.12, width: 0.15, footing: 0.1 });
+const KIT_LIMITS = Object.freeze({
+  // Flat ground kept beyond the outer edge of the pavement (m).
+  apronMargin: 0.6,
+  // How far the outer face of the pavement reaches into the ground (m).
+  skirt: 0.3,
+});
+
+// Linear vertex colours (the material multiplies them with the light).
+const KIT_COLOURS = Object.freeze({
+  kerb: Object.freeze([0.62, 0.62, 0.6]),
+  paving: Object.freeze([0.42, 0.42, 0.4]),
+  skirt: Object.freeze([0.3, 0.29, 0.27]),
+});
+const KITS = Object.freeze({
+  'street.urban': Object.freeze({
+    label: 'Urban street: kerb, 2.2 m sidewalk',
+    kerb: true, verge: 0, sidewalk: 2.2,
+  }),
+  'street.suburban': Object.freeze({
+    label: 'Suburban street: kerb, 1 m verge, 1.6 m sidewalk',
+    kerb: true, verge: 1.0, sidewalk: 1.6,
+  }),
+  industrial: Object.freeze({
+    label: 'Industrial: kerb, 2 m sidewalk',
+    kerb: true, verge: 0, sidewalk: 2.0,
+  }),
+  motorway: Object.freeze({
+    label: 'Motorway: no kerb (guardrails and verge come with the highway kit)',
+    kerb: false, verge: 0, sidewalk: 0,
+  }),
+});
+
+/** Kit of each decoration profile (deco.js); null keeps the engine's verge. */
+const KIT_OF_PROFILE = Object.freeze({
+  rural: null,
+  motorway: 'motorway',
+  suburban: 'street.suburban',
+  urban: 'street.urban',
+  industrial: 'industrial',
+});
+
+const kitCache = {};
+
+/**
+ * Kit of a decoration profile name (or of a profile object with a `name`):
+ * a frozen { name, label, kerb, verge, sidewalk, apron, faces }, or null.
+ * The same object is returned for the same kit, so callers may compare kits
+ * with ===.
+ */
+function kitForProfile(profile) {
+  const name = profile && typeof profile === 'object' ? profile.name : profile;
+  if (typeof name !== 'string' || !Object.prototype.hasOwnProperty.call(KIT_OF_PROFILE, name)) return null;
+  const kitName = KIT_OF_PROFILE[name];
+  if (!kitName) return null;
+  if (!kitCache[kitName]) {
+    const k = KITS[kitName];
+    kitCache[kitName] = Object.freeze({
+      name: kitName,
+      label: k.label,
+      kerb: k.kerb,
+      verge: k.verge,
+      sidewalk: k.sidewalk,
+      apron: kitApron(k),
+      faces: kitFaces(k),
+    });
+  }
+  return kitCache[kitName];
+}
+
+/** Outer edge of the pavement, metres from the carriageway edge (0 without a kerb). */
+function kitOuter(kit) {
+  if (!kit || !kit.kerb) return 0;
+  return KIT_KERB.width + kit.verge + kit.sidewalk;
+}
+
+/**
+ * Metres beyond the carriageway edge where the terrain is held at road level,
+ * on top of the engine's own verge: the pavement plus a margin. 0 without a
+ * kerb, so the engine's terrain is unchanged.
+ */
+function kitApron(kit) {
+  const outer = kitOuter(kit);
+  return outer > 0 ? Math.round((outer + KIT_LIMITS.apronMargin) * 1000) / 1000 : 0;
+}
+
+/**
+ * Faces of the cross-section: each { a: { d, y }, b: { d, y }, normal, colour }
+ * with d outward from the carriageway edge and y above the road surface;
+ * normal is 'up', 'in' (toward the road) or 'out'. Swept along the road, each
+ * face becomes one strip of quads. Empty without a kerb.
+ */
+function kitFaces(kit) {
+  if (!kit || !kit.kerb) return [];
+  const h = KIT_KERB.height;
+  const kw = KIT_KERB.width;
+  const foot = -KIT_KERB.footing;
+  const s0 = kw + kit.verge;
+  const s1 = s0 + kit.sidewalk;
+  const faces = [
+    { a: { d: 0, y: foot }, b: { d: 0, y: h }, normal: 'in', colour: KIT_COLOURS.kerb },
+    { a: { d: 0, y: h }, b: { d: kw, y: h }, normal: 'up', colour: KIT_COLOURS.kerb },
+  ];
+  if (kit.verge > 0) {
+    // The verge between kerb and sidewalk is the engine's ground, held flat.
+    faces.push({ a: { d: kw, y: h }, b: { d: kw, y: foot }, normal: 'out', colour: KIT_COLOURS.kerb });
+    faces.push({ a: { d: s0, y: foot }, b: { d: s0, y: h }, normal: 'in', colour: KIT_COLOURS.paving });
+  }
+  faces.push({ a: { d: s0, y: h }, b: { d: s1, y: h }, normal: 'up', colour: KIT_COLOURS.paving });
+  faces.push({ a: { d: s1, y: h }, b: { d: s1, y: -KIT_LIMITS.skirt }, normal: 'out', colour: KIT_COLOURS.skirt });
+  return Object.freeze(faces.map((f) => Object.freeze(f)));
+}
+
+/**
+ * End caps of the cross-section: closed polygons { points: [{ d, y }, ...],
+ * colour } that seal the solid where a kit starts or stops.
+ */
+function kitCaps(kit) {
+  if (!kit || !kit.kerb) return [];
+  const h = KIT_KERB.height;
+  const kw = KIT_KERB.width;
+  const foot = -KIT_KERB.footing;
+  const s0 = kw + kit.verge;
+  const s1 = s0 + kit.sidewalk;
+  const skirt = -KIT_LIMITS.skirt;
+  if (kit.verge > 0) {
+    return [
+      { points: [{ d: 0, y: foot }, { d: kw, y: foot }, { d: kw, y: h }, { d: 0, y: h }], colour: KIT_COLOURS.kerb },
+      { points: [{ d: s0, y: foot }, { d: s1, y: skirt }, { d: s1, y: h }, { d: s0, y: h }], colour: KIT_COLOURS.skirt },
+    ];
+  }
+  return [
+    { points: [{ d: 0, y: foot }, { d: s1, y: skirt }, { d: s1, y: h }, { d: 0, y: h }], colour: KIT_COLOURS.skirt },
+  ];
+}
+
+// --- geometry -----------------------------------------------------------------
+
+function kitPush3(arr, x, y, z) {
+  arr.push(x, y, z);
+}
+
+/**
+ * Vertex arrays for kerbs and sidewalks along one stretch of road.
+ *
+ * frames: road samples in order, each { x, y, z, nx, nz, w, kit }: the road
+ *   centre (y the road surface), the unit normal to the driver's right, the
+ *   carriageway half-width there, and the kit of the segment that starts at
+ *   that sample (null: none). The last frame closes the stretch: its kit is
+ *   the kit of whatever follows, so a run of one kit covers its frames and the
+ *   next one.
+ * opts: { originX, originZ, capStart, capEnd } — positions are relative to the
+ *   origin; capStart / capEnd seal a run that touches the first / last frame
+ *   (false when the neighbouring stretch continues the same kit).
+ *
+ * Both sides of the road get the kit. Returns { positions, normals, colours,
+ * indices, runs, strips, triangles } (plain arrays; the caller wraps them in
+ * typed arrays), with every face wound counter-clockwise seen from its normal.
+ * strips lists each swept face as { run, side, face, base, count }: vertices
+ * base .. base+count-1, two per frame (the face's a then b point).
+ */
+function buildKerbArrays(frames, opts) {
+  const o = opts || {};
+  const ox = o.originX || 0;
+  const oz = o.originZ || 0;
+  const positions = [];
+  const normals = [];
+  const colours = [];
+  const indices = [];
+  const runs = [];
+  const strips = [];
+  const n = Array.isArray(frames) ? frames.length : 0;
+  if (n < 2) return { positions, normals, colours, indices, runs, strips, triangles: 0 };
+
+  // Runs: frames s .. e-1 share a kit; the run's geometry spans s .. e.
+  let s = 0;
+  while (s < n - 1) {
+    const kit = frames[s].kit || null;
+    let e = s + 1;
+    while (e < n - 1 && (frames[e].kit || null) === kit) e++;
+    if (kit && kit.kerb) runs.push({ kit, s, e });
+    s = e;
+  }
+
+  const sideOf = (f, side, d, y) => ({
+    x: f.x - ox + side * f.nx * (f.w + d),
+    y: f.y + y,
+    z: f.z - oz + side * f.nz * (f.w + d),
+  });
+  const normalOf = (f, side, kind) => {
+    if (kind === 'up') return [0, 1, 0];
+    const sgn = kind === 'in' ? -side : side;
+    return [sgn * f.nx, 0, sgn * f.nz];
+  };
+
+  for (let r = 0; r < runs.length; r++) {
+    const run = runs[r];
+    const faces = run.kit.faces || kitFaces(run.kit);
+    for (const side of [-1, 1]) {
+      for (let fi = 0; fi < faces.length; fi++) {
+        const face = faces[fi];
+        const base = positions.length / 3;
+        strips.push({ run: r, side, face: fi, base, count: 2 * (run.e - run.s + 1) });
+        for (let k = run.s; k <= run.e; k++) {
+          const f = frames[k];
+          const pa = sideOf(f, side, face.a.d, face.a.y);
+          const pb = sideOf(f, side, face.b.d, face.b.y);
+          const nn = normalOf(f, side, face.normal);
+          kitPush3(positions, pa.x, pa.y, pa.z);
+          kitPush3(positions, pb.x, pb.y, pb.z);
+          kitPush3(normals, nn[0], nn[1], nn[2]);
+          kitPush3(normals, nn[0], nn[1], nn[2]);
+          kitPush3(colours, face.colour[0], face.colour[1], face.colour[2]);
+          kitPush3(colours, face.colour[0], face.colour[1], face.colour[2]);
+        }
+        // Winding from the first quad: (A0, B0, A1) must face the normal.
+        const flip = kitStripFlip(positions, normals, base);
+        for (let k = 0; k < run.e - run.s; k++) {
+          const a0 = base + 2 * k;
+          const b0 = a0 + 1;
+          const a1 = a0 + 2;
+          const b1 = a0 + 3;
+          if (flip) indices.push(a0, a1, b0, b0, a1, b1);
+          else indices.push(a0, b0, a1, b0, b1, a1);
+        }
+      }
+      const capStart = run.s > 0 || o.capStart !== false;
+      const capEnd = run.e < n - 1 || o.capEnd !== false;
+      if (capStart) kitCap(frames[run.s], run.kit, side, -1, sideOf, positions, normals, colours, indices);
+      if (capEnd) kitCap(frames[run.e], run.kit, side, 1, sideOf, positions, normals, colours, indices);
+    }
+  }
+  return { positions, normals, colours, indices, runs, strips, triangles: indices.length / 3 };
+}
+
+/** True when the first quad of the strip at `base` would face away from its normal. */
+function kitStripFlip(positions, normals, base) {
+  const p = (i) => [positions[3 * i], positions[3 * i + 1], positions[3 * i + 2]];
+  const a0 = p(base);
+  const b0 = p(base + 1);
+  const a1 = p(base + 2);
+  const u = [b0[0] - a0[0], b0[1] - a0[1], b0[2] - a0[2]];
+  const v = [a1[0] - a0[0], a1[1] - a0[1], a1[2] - a0[2]];
+  const c = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+  const nn = [normals[3 * base], normals[3 * base + 1], normals[3 * base + 2]];
+  return c[0] * nn[0] + c[1] * nn[1] + c[2] * nn[2] < 0;
+}
+
+/**
+ * Cap of the cross-section at frame f, facing `dir` (-1 back along the road,
+ * +1 forward). Forward is (nz, -nx) for a normal to the driver's right.
+ */
+function kitCap(f, kit, side, dir, sideOf, positions, normals, colours, indices) {
+  const nx = dir * f.nz;
+  const nz = -dir * f.nx;
+  for (const cap of kitCaps(kit)) {
+    const base = positions.length / 3;
+    for (const pt of cap.points) {
+      const q = sideOf(f, side, pt.d, pt.y);
+      kitPush3(positions, q.x, q.y, q.z);
+      kitPush3(normals, nx, 0, nz);
+      kitPush3(colours, cap.colour[0], cap.colour[1], cap.colour[2]);
+    }
+    // Fan triangulation of the convex quad, wound to face (nx, 0, nz).
+    const m = cap.points.length;
+    const flip = kitFanFlip(positions, base, nx, nz);
+    for (let k = 1; k < m - 1; k++) {
+      if (flip) indices.push(base, base + k + 1, base + k);
+      else indices.push(base, base + k, base + k + 1);
+    }
+  }
+}
+
+function kitFanFlip(positions, base, nx, nz) {
+  const p = (i) => [positions[3 * i], positions[3 * i + 1], positions[3 * i + 2]];
+  const a = p(base);
+  const b = p(base + 1);
+  const c = p(base + 2);
+  const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+  const v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+  const cx = u[1] * v[2] - u[2] * v[1];
+  const cz = u[0] * v[1] - u[1] * v[0];
+  return cx * nx + cz * nz < 0;
+}
+
+
 /* --- registry.js --- */
 /**
  * World registry: the kinds of world, which of them this build can load, and
@@ -1446,6 +1753,653 @@ function wpEsc(s) {
 }
 
 
+/* --- three.js --- */
+// Resolve the three.js classes the scenery layer builds with (worlds-plan.md
+// §4.9, WP8).
+//
+// The engine ships its own three.js (r144) with the exports mangled to one or
+// two letters (Appendix C), and no global THREE. The engine hands its module
+// object over at attach (`handles.THREE`). Each class is looked up by its real
+// name first, then by the letter it has in the shipped bundle, then from a
+// live object of that type in the scene, and accepted only if an instance
+// behaves like the class (the `isMesh`-style flags r144 sets in constructors).
+// A class that cannot be found leaves the scenery layer off; it never guesses.
+//
+// Top-level names carry the SC_ / sc prefix: world.js shares one scope.
+
+// In the shipped bundle Group is `r` and `G` is Object3D (which the engine
+// uses for its own containers). The scenery root only needs add / remove, so
+// a plain Object3D is accepted when no Group is found.
+const SC_CANDIDATES = Object.freeze({
+  Mesh: ['Mesh', 'B'],
+  Group: ['Group', 'r', 'Object3D', 'G'],
+  BufferGeometry: ['BufferGeometry', 'g'],
+  BufferAttribute: ['BufferAttribute', 'f', 'Float32BufferAttribute', 'o'],
+  Lambert: ['MeshLambertMaterial', 'D'],
+});
+
+function scTry(fn) {
+  try {
+    return fn() === true;
+  } catch (_e) {
+    return false;
+  }
+}
+
+// Behavioural checks: construct a throwaway instance and look at its flags.
+const SC_CHECKS = Object.freeze({
+  Mesh: (C) => scTry(() => {
+    const m = new C();
+    return m.isMesh === true && m.type === 'Mesh' && typeof m.add === 'function';
+  }),
+  Group: (C) => scTry(() => {
+    const g = new C();
+    return g.isObject3D === true && (g.type === 'Group' || g.type === 'Object3D') && typeof g.add === 'function' && typeof g.remove === 'function';
+  }),
+  BufferGeometry: (C) => scTry(() => {
+    const g = new C();
+    const ok = g.isBufferGeometry === true && g.type === 'BufferGeometry' && typeof g.setAttribute === 'function' && typeof g.setIndex === 'function';
+    if (typeof g.dispose === 'function') g.dispose();
+    return ok;
+  }),
+  BufferAttribute: (C) => scTry(() => {
+    const a = new C(new Float32Array(6), 3);
+    return a.isBufferAttribute === true && a.itemSize === 3 && a.count === 2 && a.array instanceof Float32Array;
+  }),
+  Lambert: (C) => scTry(() => {
+    const m = new C();
+    const ok = m.isMeshLambertMaterial === true && 'vertexColors' in m;
+    if (typeof m.dispose === 'function') m.dispose();
+    return ok;
+  }),
+});
+
+/** Constructors of live scene objects, as candidates of last resort. */
+function scSceneCandidates(root) {
+  const out = { Mesh: [], Group: [], BufferGeometry: [], BufferAttribute: [], Lambert: [] };
+  if (!root || typeof root.traverse !== 'function') return out;
+  const add = (key, C) => {
+    if (typeof C === 'function' && out[key].indexOf(C) < 0 && out[key].length < 4) out[key].push(C);
+  };
+  try {
+    root.traverse((o) => {
+      if (!o) return;
+      if (o.type === 'Mesh') add('Mesh', o.constructor);
+      if (o.type === 'Group' || o.type === 'Object3D') add('Group', o.constructor);
+      const g = o.geometry;
+      if (g && g.type === 'BufferGeometry') add('BufferGeometry', g.constructor);
+      const pos = g && g.attributes && g.attributes.position;
+      if (pos && pos.isBufferAttribute && !pos.isInterleavedBufferAttribute) add('BufferAttribute', pos.constructor);
+      const mats = Array.isArray(o.material) ? o.material : [o.material];
+      for (const m of mats) if (m && m.isMeshLambertMaterial) add('Lambert', m.constructor);
+    });
+  } catch (_e) {
+    /* a partial scan is fine */
+  }
+  return out;
+}
+
+/**
+ * Resolve the scenery classes from the engine's three.js module object.
+ * Returns { ok, classes: { Mesh, Group, BufferGeometry, BufferAttribute,
+ * Lambert }, sources: { <class>: 'name' | 'letter' | 'scene' }, missing }.
+ */
+function scResolveThree(THREE, sceneRoot) {
+  const classes = {};
+  const sources = {};
+  const missing = [];
+  let scene = null;
+  for (const key of Object.keys(SC_CANDIDATES)) {
+    const names = SC_CANDIDATES[key];
+    let found = null;
+    if (THREE) {
+      for (let i = 0; i < names.length && !found; i++) {
+        let C = null;
+        try {
+          C = THREE[names[i]];
+        } catch (_e) {
+          C = null;
+        }
+        if (typeof C === 'function' && SC_CHECKS[key](C)) {
+          found = C;
+          sources[key] = names[i].length > 2 ? 'name' : 'letter';
+        }
+      }
+    }
+    if (!found) {
+      if (!scene) scene = scSceneCandidates(sceneRoot);
+      for (const C of scene[key]) {
+        if (SC_CHECKS[key](C)) {
+          found = C;
+          sources[key] = 'scene';
+          break;
+        }
+      }
+    }
+    if (found) classes[key] = found;
+    else missing.push(key);
+  }
+  return { ok: missing.length === 0, classes: classes, sources: sources, missing: missing };
+}
+
+
+/* --- env.js --- */
+// Environment binding of the scenery layer (worlds-plan.md §4.9, WP8).
+//
+// The engine lights its scene with standard three.js lights (sun, sky and
+// ambient, the headlight spots) and standard scene fog, so a Lambert material
+// with fog on is lit, darkened at night, caught by the headlights and fogged
+// out like the engine's own meshes with no per-frame work. This file only
+// reads that environment back, for state() and the WP8 acceptance checks.
+//
+// Top-level names carry the SC_ / sc prefix: world.js shares one scope.
+
+/** The scene an object hangs from, or null while it is detached. */
+function scSceneOf(obj) {
+  let o = obj;
+  for (let i = 0; o && o.parent && i < 64; i++) o = o.parent;
+  return o && o.isScene ? o : null;
+}
+
+function scRound(v, digits) {
+  const f = Math.pow(10, digits);
+  return typeof v === 'number' && isFinite(v) ? Math.round(v * f) / f : null;
+}
+
+function scHex(c) {
+  try {
+    return c && typeof c.getHexString === 'function' ? '#' + c.getHexString() : null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+/**
+ * Fog and lights of a scene: { fog: { kind, near, far, density, colour } |
+ * null, lights: [{ type, intensity, colour, distance }], ambient, sun, spots }.
+ * ambient sums ambient and hemisphere intensities, sun is the brightest
+ * directional light and spots counts the lit spot lights (the headlights).
+ */
+function scEnvState(scene) {
+  if (!scene) return null;
+  const out = { fog: null, lights: [], ambient: 0, sun: 0, spots: 0 };
+  const f = scene.fog;
+  if (f) {
+    out.fog = {
+      kind: f.isFogExp2 ? 'exp2' : 'linear',
+      near: f.isFogExp2 ? null : scRound(f.near, 2),
+      far: f.isFogExp2 ? null : scRound(f.far, 2),
+      density: f.isFogExp2 ? scRound(f.density, 6) : null,
+      colour: scHex(f.color),
+    };
+  }
+  try {
+    scene.traverseVisible((o) => {
+      if (!o || !o.isLight) return;
+      const intensity = scRound(o.intensity, 4) || 0;
+      out.lights.push({ type: o.type, intensity: intensity, colour: scHex(o.color), distance: o.isSpotLight || o.isPointLight ? scRound(o.distance, 2) : null });
+      if (o.isAmbientLight || o.isHemisphereLight) out.ambient += intensity;
+      else if (o.isDirectionalLight) out.sun = Math.max(out.sun, intensity);
+      else if (o.isSpotLight && intensity > 0) out.spots += 1;
+    });
+  } catch (_e) {
+    /* report what was read */
+  }
+  out.ambient = scRound(out.ambient, 4);
+  return out;
+}
+
+
+/* --- Scenery.js --- */
+// Scenery layer of guided worlds (worlds-plan.md §4.9, WP8): kerbs and
+// sidewalks streamed along the engine's road.
+//
+// The road is cut into chunks of SC_CHUNK_NODES nodes. Each chunk is one mesh
+// (one draw call) built from the live road samples (node.ps / node.ns, ten per
+// node, the samples the engine's terrain projects onto) and the kit of each
+// node's decoration zone (kits.js). Chunks from SC_BEHIND nodes behind the car
+// to SC_AHEAD nodes ahead are kept; the rest are disposed. The engine unlinks
+// the road behind the car, so a chunk is built while its nodes lie ahead and
+// kept as built once the car has passed. Neighbouring chunks
+// share their boundary sample, so a kerb runs on with no seam; it is capped
+// only where a kit starts or stops.
+//
+// All chunks share one Lambert material with vertex colours: the engine's
+// standard lights and fog light, darken and fog it (env.js). A test box
+// (testBox) shows that binding in the acceptance checks.
+//
+// The facade (WorldRoads.js) calls attach / update / reset from the engine
+// seams. Nothing here may throw into the engine: a failure turns the layer
+// off and is reported by state().
+//
+// Top-level names carry the SC_ / sc prefix: world.js shares one scope.
+
+
+
+const SC_CHUNK_NODES = 8;
+// Nodes kept behind / built ahead of the car. 36 nodes is about 360 m: the
+// kerb is continuous 300 m ahead. The range spans at most 7 chunks.
+const SC_BEHIND = 10;
+const SC_AHEAD = 36;
+// Seconds between streaming passes, and chunks built per pass (a chunk is
+// about a millisecond).
+const SC_PERIOD = 0.1;
+const SC_BUILDS_PER_PASS = 2;
+const SC_BOX_COLOUR = Object.freeze([0.8, 0.8, 0.8]);
+
+function scFinite(v) {
+  return typeof v === 'number' && isFinite(v);
+}
+
+class WorldScenery {
+  /**
+   * opts.kitAt(k): the kit (kits.js, compared with ===) of the segment that
+   * starts at node k, or null for none.
+   */
+  constructor(opts) {
+    this.kitAt = opts && typeof opts.kitAt === 'function' ? opts.kitAt : () => null;
+    this.h = null;
+    this.three = null;
+    this.root = null;
+    this.material = null;
+    this.chunks = new Map();
+    this.box = null;
+    this.on = true;
+    this.failed = null;
+    this.timer = 0;
+    this.range = null;
+    this.stats = { builds: 0, rebuilds: 0, disposed: 0, resets: 0 };
+  }
+
+  attach(h) {
+    this.h = h || null;
+    this.timer = SC_PERIOD;
+    if (!this.h || this.failed) return;
+    try {
+      this._ensureRoot();
+    } catch (e) {
+      this._fail(e);
+    }
+  }
+
+  update(dt) {
+    if (!this.h || this.failed || !this.on) return;
+    this.timer += scFinite(dt) && dt > 0 ? dt : 0;
+    if (this.timer < SC_PERIOD) return;
+    this.timer = 0;
+    try {
+      this._stream();
+    } catch (e) {
+      this._fail(e);
+    }
+  }
+
+  /** The engine is regenerating the road: every chunk is stale. */
+  reset() {
+    this.stats.resets += 1;
+    this._clearChunks();
+    this.clearTestBox();
+    this.range = null;
+    this.h = null;
+  }
+
+  /** Show or hide the layer (not stored). Hidden chunks are disposed. */
+  setEnabled(on) {
+    this.on = on !== false;
+    if (this.root) this.root.visible = this.on;
+    if (!this.on) this._clearChunks();
+    else this.timer = SC_PERIOD;
+    return this.on;
+  }
+
+  // --- streaming -------------------------------------------------------------
+
+  _ensureRoot() {
+    const h = this.h;
+    const parent = h && h.world && h.world.container;
+    if (!parent) throw new Error('no world container');
+    if (!this.three) {
+      const res = scResolveThree(h.THREE, scSceneOf(parent) || parent);
+      if (!res.ok) throw new Error('three.js classes not found: ' + res.missing.join(', '));
+      this.three = res;
+    }
+    const T = this.three.classes;
+    if (!this.material) {
+      this.material = new T.Lambert({ vertexColors: true });
+      this.material.name = 'world-scenery';
+    }
+    if (!this.root) {
+      this.root = new T.Group();
+      this.root.name = 'world-scenery';
+      this.root.visible = this.on;
+    }
+    if (this.root.parent !== parent) {
+      if (this.root.parent) this.root.parent.remove(this.root);
+      parent.add(this.root);
+    }
+  }
+
+  _stream() {
+    const road = this.h.roadState;
+    const car = road && road.vehicleNode;
+    const k = road && road.vehicleIndex;
+    if (!car || !Number.isInteger(k)) return;
+    if (!this.root || !this.root.parent) this._ensureRoot();
+    const c0 = Math.max(0, Math.floor((k - SC_BEHIND) / SC_CHUNK_NODES));
+    const c1 = Math.floor((k + SC_AHEAD) / SC_CHUNK_NODES);
+    this.range = [c0, c1];
+    for (const [c, rec] of this.chunks) {
+      if (c < c0 || c > c1) this._dropChunk(c, rec);
+    }
+    // Nodes of the range by index, walked from the car.
+    const first = c0 * SC_CHUNK_NODES;
+    const last = (c1 + 1) * SC_CHUNK_NODES;
+    const nodes = new Map();
+    for (let n = car; n && n.i >= first; n = n.prev) nodes.set(n.i, n);
+    for (let n = car.next; n && n.i <= last; n = n.next) nodes.set(n.i, n);
+    const tail = road.discretisedTail;
+    const ready = tail && Number.isInteger(tail.i) ? tail.i : -1;
+    // The road starts at its head (the start node of a load): a chunk the
+    // head falls in starts there.
+    const head = road.head && Number.isInteger(road.head.i) ? road.head.i : 0;
+    let builds = 0;
+    // Nearest chunks first.
+    const order = [];
+    for (let c = c0; c <= c1; c++) order.push(c);
+    const kc = k / SC_CHUNK_NODES;
+    order.sort((a, b) => Math.abs(a + 0.5 - kc) - Math.abs(b + 0.5 - kc));
+    for (const c of order) {
+      if (builds >= SC_BUILDS_PER_PASS) break;
+      const end = (c + 1) * SC_CHUNK_NODES;
+      // The closing sample of a chunk (ps[0] / ns[0] of node `end`, and the
+      // last normal of node end - 1) is final once node `end` is discretised.
+      if (end > ready) continue;
+      const start = Math.max(c * SC_CHUNK_NODES, head);
+      if (start >= end) continue;
+      const rec = this.chunks.get(c);
+      // The engine unlinks the road behind the car (its head is the car's
+      // node): a chunk the head has moved into keeps what it was built with.
+      if (rec && start > rec.start) continue;
+      const sig = this._signature(c, start, nodes);
+      if (sig === null) continue;
+      if (rec && rec.sig === sig) continue;
+      if (rec) this.stats.rebuilds += 1;
+      this._buildChunk(c, start, nodes, sig);
+      builds += 1;
+    }
+  }
+
+  /**
+   * What a chunk's geometry depends on besides the (final) road samples: its
+   * first node, each node's width and kit. A lane change that restamps widths
+   * ahead rebuilds the chunks it touches. null while a node of the chunk is
+   * missing.
+   */
+  _signature(c, start, nodes) {
+    const prevKit = this.kitAt(start - 1);
+    let sig = start + '|' + (prevKit ? prevKit.name : '-') + '|';
+    for (let j = start; j <= (c + 1) * SC_CHUNK_NODES; j++) {
+      const kit = this.kitAt(j);
+      const n = nodes.get(j);
+      if (!n || !scFinite(n.w)) return null;
+      sig += n.w + ':' + (kit ? kit.name : '-') + '|';
+    }
+    return sig;
+  }
+
+  /** Frames for buildKerbArrays: every sample of nodes start .. end of chunk c, plus the closing one. */
+  _frames(c, start, nodes) {
+    const frames = [];
+    const j0 = start;
+    const j1 = (c + 1) * SC_CHUNK_NODES;
+    for (let j = j0; j < j1; j++) {
+      const n = nodes.get(j);
+      const next = nodes.get(j + 1);
+      if (!n || !next || !Array.isArray(n.ps) || !Array.isArray(n.ns) || n.ps.length < 2 || n.ns.length < n.ps.length) return null;
+      const kit = this.kitAt(j);
+      const ex = next.p.x - n.p.x;
+      const ez = next.p.z - n.p.z;
+      const len2 = ex * ex + ez * ez;
+      for (let s = 0; s < n.ps.length; s++) {
+        const p = n.ps[s];
+        const q = n.ns[s];
+        if (!p || !q || !scFinite(p.x) || !scFinite(p.y) || !scFinite(p.z) || !scFinite(q.x) || !scFinite(q.z)) return null;
+        // Width where the engine's projection (ii) puts this sample: along the
+        // chord from node j to node j + 1.
+        let t = len2 > 0 ? ((p.x - n.p.x) * ex + (p.z - n.p.z) * ez) / len2 : 0;
+        t = t < 0 ? 0 : t > 1 ? 1 : t;
+        frames.push({ x: p.x, y: p.y, z: p.z, nx: q.x, nz: q.z, w: n.w + t * (next.w - n.w), kit: kit });
+      }
+    }
+    const end = nodes.get(j1);
+    const p = end && end.ps && end.ps[0];
+    const q = end && end.ns && end.ns[0];
+    if (!p || !q || !scFinite(p.y) || !scFinite(q.x)) return null;
+    frames.push({ x: p.x, y: p.y, z: p.z, nx: q.x, nz: q.z, w: end.w, kit: this.kitAt(j1) });
+    return frames;
+  }
+
+  _buildChunk(c, start, nodes, sig) {
+    const old = this.chunks.get(c);
+    const frames = this._frames(c, start, nodes);
+    if (!frames) return;
+    const j0 = start;
+    const j1 = (c + 1) * SC_CHUNK_NODES;
+    const ox = Math.round(frames[0].x);
+    const oz = Math.round(frames[0].z);
+    const arrays = buildKerbArrays(frames, {
+      originX: ox,
+      originZ: oz,
+      // Sealed where the kit changes, and at the start of the road.
+      capStart: j0 > c * SC_CHUNK_NODES || this.kitAt(j0 - 1) !== this.kitAt(j0),
+      capEnd: this.kitAt(j1) !== this.kitAt(j1 - 1),
+    });
+    if (old) this._dropChunk(c, old, true);
+    const rec = { c: c, start: j0, sig: sig, mesh: null, geometry: null, triangles: arrays.triangles, vertices: arrays.positions.length / 3, runs: arrays.runs.map((r) => ({ kit: r.kit.name, from: j0 + r.s / 10, to: j0 + r.e / 10 })) };
+    if (arrays.triangles > 0) {
+      const T = this.three.classes;
+      const g = new T.BufferGeometry();
+      g.setAttribute('position', new T.BufferAttribute(new Float32Array(arrays.positions), 3));
+      g.setAttribute('normal', new T.BufferAttribute(new Float32Array(arrays.normals), 3));
+      g.setAttribute('color', new T.BufferAttribute(new Float32Array(arrays.colours), 3));
+      g.setIndex(arrays.indices);
+      g.computeBoundingSphere();
+      const mesh = new T.Mesh(g, this.material);
+      mesh.name = 'world-scenery-' + c;
+      // Strip layout ({ run, side, face, base, count }, kits.js) for checks.
+      mesh.userData.strips = arrays.strips;
+      mesh.position.set(ox, 0, oz);
+      mesh.updateMatrix();
+      mesh.matrixAutoUpdate = false;
+      this.root.add(mesh);
+      rec.mesh = mesh;
+      rec.geometry = g;
+    }
+    this.chunks.set(c, rec);
+    this.stats.builds += 1;
+  }
+
+  _dropChunk(c, rec, replacing) {
+    if (rec.mesh && rec.mesh.parent) rec.mesh.parent.remove(rec.mesh);
+    if (rec.geometry) {
+      try {
+        rec.geometry.dispose();
+      } catch (_e) {
+        /* disposed anyway */
+      }
+    }
+    this.chunks.delete(c);
+    if (!replacing) this.stats.disposed += 1;
+  }
+
+  _clearChunks() {
+    for (const [c, rec] of Array.from(this.chunks)) this._dropChunk(c, rec);
+  }
+
+  _fail(e) {
+    this.failed = String(e && e.message ? e.message : e);
+    console.error('WorldRoads scenery disabled: ' + this.failed);
+    try {
+      this._clearChunks();
+      this.clearTestBox();
+      if (this.root && this.root.parent) this.root.parent.remove(this.root);
+    } catch (_e) {
+      /* already off */
+    }
+  }
+
+  // --- test box ----------------------------------------------------------------
+
+  /**
+   * Place a grey box `ahead` metres along the road from the car (to the
+   * nearest node), `side` metres to the right of the centre line, standing on
+   * the road surface (+ `offset` m). It uses the scenery material, so it shows
+   * how the environment lights and fogs the scenery. One box at a time.
+   */
+  testBox(opts) {
+    const o = opts || {};
+    const ahead = scFinite(o.ahead) ? o.ahead : 30;
+    const side = scFinite(o.side) ? o.side : 0;
+    const size = scFinite(o.size) && o.size > 0 ? Math.min(o.size, 50) : 2;
+    const offset = scFinite(o.offset) ? o.offset : 0;
+    if (this.failed) return { ok: false, code: 'scenery_failed', message: this.failed };
+    const road = this.h && this.h.roadState;
+    const car = road && road.vehicleNode;
+    if (!car) return { ok: false, code: 'not_attached', message: 'the engine is not attached yet' };
+    try {
+      this._ensureRoot();
+    } catch (e) {
+      this._fail(e);
+      return { ok: false, code: 'scenery_failed', message: this.failed };
+    }
+    let n = car;
+    let walked = 0;
+    if (ahead >= 0) {
+      while (n.next && walked + Math.hypot(n.next.p.x - n.p.x, n.next.p.z - n.p.z) <= ahead + 5) {
+        walked += Math.hypot(n.next.p.x - n.p.x, n.next.p.z - n.p.z);
+        n = n.next;
+      }
+    } else {
+      while (n.prev && walked + Math.hypot(n.prev.p.x - n.p.x, n.prev.p.z - n.p.z) <= -ahead + 5) {
+        walked += Math.hypot(n.prev.p.x - n.p.x, n.prev.p.z - n.p.z);
+        n = n.prev;
+      }
+      walked = -walked;
+    }
+    this.clearTestBox();
+    const T = this.three.classes;
+    const g = new T.BufferGeometry();
+    const a = scBoxArrays(size);
+    g.setAttribute('position', new T.BufferAttribute(new Float32Array(a.positions), 3));
+    g.setAttribute('normal', new T.BufferAttribute(new Float32Array(a.normals), 3));
+    g.setAttribute('color', new T.BufferAttribute(new Float32Array(a.colours), 3));
+    g.setIndex(a.indices);
+    g.computeBoundingSphere();
+    const mesh = new T.Mesh(g, this.material);
+    mesh.name = 'world-scenery-testbox';
+    const x = n.p.x + side * n.n.x;
+    const z = n.p.z + side * n.n.z;
+    const y = n.p.y + size / 2 + offset;
+    mesh.position.set(x, y, z);
+    mesh.rotation.y = -n.a;
+    mesh.updateMatrix();
+    mesh.matrixAutoUpdate = false;
+    this.root.add(mesh);
+    this.box = { mesh: mesh, geometry: g, node: n.i, x: x, y: y, z: z, size: size, ahead: Math.round(walked * 100) / 100 };
+    return { ok: true, node: n.i, x: x, y: y, z: z, size: size, ahead: this.box.ahead };
+  }
+
+  clearTestBox() {
+    const b = this.box;
+    if (!b) return false;
+    if (b.mesh.parent) b.mesh.parent.remove(b.mesh);
+    try {
+      b.geometry.dispose();
+    } catch (_e) {
+      /* disposed anyway */
+    }
+    this.box = null;
+    return true;
+  }
+
+  // --- state -------------------------------------------------------------------
+
+  state() {
+    let triangles = 0;
+    let vertices = 0;
+    let meshes = 0;
+    const kits = {};
+    for (const rec of this.chunks.values()) {
+      triangles += rec.triangles;
+      vertices += rec.vertices;
+      if (rec.mesh) meshes += 1;
+      for (const r of rec.runs) kits[r.kit] = (kits[r.kit] || 0) + 1;
+    }
+    const scene = this.root ? scSceneOf(this.root) : null;
+    return {
+      active: true,
+      enabled: this.on,
+      attached: !!this.h,
+      failed: this.failed,
+      three: this.three ? Object.assign({}, this.three.sources) : null,
+      chunkNodes: SC_CHUNK_NODES,
+      range: this.range ? { from: this.range[0] * SC_CHUNK_NODES, to: (this.range[1] + 1) * SC_CHUNK_NODES } : null,
+      chunks: this.chunks.size,
+      meshes: meshes + (this.box ? 1 : 0),
+      triangles: triangles,
+      vertices: vertices,
+      kits: kits,
+      builds: this.stats.builds,
+      rebuilds: this.stats.rebuilds,
+      disposed: this.stats.disposed,
+      resets: this.stats.resets,
+      testBox: this.box ? { node: this.box.node, x: this.box.x, y: this.box.y, z: this.box.z, size: this.box.size, ahead: this.box.ahead } : null,
+      env: scEnvState(scene),
+    };
+  }
+
+  /**
+   * Chunks for tests and debugging: [{ c, nodes: [from, to], runs, triangles,
+   * vertices, mesh }], mesh being the name of the chunk's mesh in the scene
+   * (null for a chunk with no kerb).
+   */
+  _debugChunks() {
+    return Array.from(this.chunks.values())
+      .sort((a, b) => a.c - b.c)
+      .map((r) => ({ c: r.c, nodes: [r.c * SC_CHUNK_NODES, (r.c + 1) * SC_CHUNK_NODES], runs: r.runs.slice(), triangles: r.triangles, vertices: r.vertices, mesh: r.mesh ? r.mesh.name : null }));
+  }
+}
+
+/** A box of edge `size` centred on the origin: 6 faces of 4 vertices, outward normals. */
+function scBoxArrays(size) {
+  const h = size / 2;
+  const positions = [];
+  const normals = [];
+  const colours = [];
+  const indices = [];
+  // Each face: normal axis and sign, and two in-plane axes wound so that
+  // (u x v) points along the normal.
+  const faces = [
+    [[1, 0, 0], [0, 0, -1], [0, 1, 0]],
+    [[-1, 0, 0], [0, 0, 1], [0, 1, 0]],
+    [[0, 1, 0], [1, 0, 0], [0, 0, -1]],
+    [[0, -1, 0], [1, 0, 0], [0, 0, 1]],
+    [[0, 0, 1], [1, 0, 0], [0, 1, 0]],
+    [[0, 0, -1], [-1, 0, 0], [0, 1, 0]],
+  ];
+  for (const [nn, u, v] of faces) {
+    const base = positions.length / 3;
+    for (const [su, sv] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+      positions.push(h * (nn[0] + su * u[0] + sv * v[0]), h * (nn[1] + su * u[1] + sv * v[1]), h * (nn[2] + su * u[2] + sv * v[2]));
+      normals.push(nn[0], nn[1], nn[2]);
+      colours.push(SC_BOX_COLOUR[0], SC_BOX_COLOUR[1], SC_BOX_COLOUR[2]);
+    }
+    indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+  }
+  return { positions: positions, normals: normals, colours: colours, indices: indices };
+}
+
+
 /* --- WorldRoads.js --- */
 /**
  * Public facade for guided worlds, exposed as `window.WorldRoads`
@@ -1507,6 +2461,11 @@ function wpEsc(s) {
  *   WorldRoads.on(type, fn)       -> 'attach' | 'routeEnd' | 'reset' |
  *                                    'steerError' (first one per load); returns
  *                                    an unsubscribe function
+ *   WorldRoads.scenery            -> the scenery layer (WP8: kerbs and
+ *                                    sidewalks of kerbed zones, streamed along
+ *                                    the road): state(), enabled(on?),
+ *                                    testBox({ ahead, side, size, offset }),
+ *                                    clearTestBox()
  *
  * Query parameters (persisted like ?seed=):
  *   ?world=rural | test:<name> | test:seg:<count>x<steer>,... | map:<id>@<ver>
@@ -1536,14 +2495,21 @@ function wpEsc(s) {
  *                     adds the segment two nodes back (both normals final) to
  *                     the clear raster; returns _decoAt(node.i)
  *   _clearAt(x, z)    trees and field walls cleared at world (x, z)
+ *   _apron(k)         metres beyond the engine's verge where the terrain is
+ *                     held at road level at node k (the pavement of its kit
+ *                     plus a margin), 0 where the engine's verge stays
  *   _terrain()        fresh { heightmap, roadWidth, smoothWindow } replacing
  *                     the topography's, or null to keep it (Hills scene only)
  *   _suffix()         saved-progress suffix of the active world
- *   _engineAttach(h)  { roadState, ego, sceneConfig } once the car is placed
+ *   _engineAttach(h)  { roadState, ego, sceneConfig, THREE, world } once the
+ *                     car is placed (THREE: the engine's three.js module,
+ *                     world: its world manager, whose container the scenery
+ *                     hangs from)
  *   _engineUpdate(dt) every frame while attached
  *   _engineReset()    the engine is regenerating the road
  *   _engineSteerError(k, detail)  a steer was unusable; the engine went straight
  */
+
 
 
 
@@ -1747,6 +2713,51 @@ function copyDeco(d) {
   return d ? { name: d.name, walls: d.walls, signs: d.signs, grass: d.grass, trees: d.trees } : null;
 }
 
+/** Street kit of node k's decoration zone (kits.js), or null. */
+function kitOf(k) {
+  return kitForProfile(decoOf(k));
+}
+
+/** Metres of extra flat ground beyond the engine's verge at node k (seam S5 apron). */
+function apronOf(k) {
+  const kit = kitOf(k);
+  return kit ? kit.apron : 0;
+}
+
+// Scenery layer (WP8): kerbs and sidewalks along the road of a world with a
+// decoration table. Built only when one of its zones has a kerbed kit.
+function worldHasKerbs() {
+  if (!worldActive.guided || !worldActive.deco) return false;
+  return worldActive.deco.some((s) => {
+    const kit = kitForProfile(s[1]);
+    return !!(kit && kit.kerb);
+  });
+}
+const worldScenery = worldHasKerbs() ? new WorldScenery({ kitAt: kitOf }) : null;
+
+function sceneryState() {
+  if (worldScenery) return worldScenery.state();
+  return { active: false, reason: worldActive.guided ? 'no_kerbed_zone' : 'rural' };
+}
+
+function sceneryRefusal() {
+  return { ok: false, code: 'no_scenery', message: worldActive.guided ? 'this world has no kerbed zone, so no scenery layer' : 'the rural road has no scenery layer' };
+}
+
+const worldSceneryApi = {
+  /** Streaming state, kits in range, environment the material answers to. */
+  state: () => sceneryState(),
+  /** Show (default) or hide the layer for this page; returns whether it is shown. */
+  enabled(on) {
+    if (!worldScenery) return false;
+    return on === undefined ? worldScenery.on : worldScenery.setEnabled(on);
+  },
+  /** Grey box on the road ahead, in the scenery material (acceptance checks). */
+  testBox: (opts) => (worldScenery ? worldScenery.testBox(opts) : sceneryRefusal()),
+  clearTestBox: () => (worldScenery ? worldScenery.clearTestBox() : false),
+  _debugChunks: () => (worldScenery ? worldScenery._debugChunks() : []),
+};
+
 const WorldRoads = {
   get: () => worldStore.get(),
   set: (input) => setWorld(input),
@@ -1807,6 +2818,7 @@ const WorldRoads = {
   },
   kinds: WORLD_KINDS.slice(),
   limits: Object.assign({}, WORLD_LIMITS),
+  scenery: worldSceneryApi,
 
   // --- engine seam (see header) ---
   _on: () => worldActive.guided,
@@ -1822,16 +2834,19 @@ const WorldRoads = {
     return engineDecoOf(node.i);
   },
   _clearAt: (x, z) => worldClear.clearedAt(x, z),
+  _apron: (k) => apronOf(k),
   _terrain: () => activeTerrain(),
   _suffix:() => worldActive.suffix,
   _engineAttach(handles) {
     worldHandles = handles || null;
     worldLive.attached = !!worldHandles;
+    if (worldScenery) worldScenery.attach(worldHandles);
     emitWorld('attach', describeActive());
   },
-  _engineUpdate(_dt) {
+  _engineUpdate(dt) {
     const road = worldHandles && worldHandles.roadState;
     if (!road) return;
+    if (worldScenery) worldScenery.update(dt);
     const k = road.vehicleIndex;
     if (typeof k !== 'number' || !isFinite(k)) return;
     worldLive.vehicleIndex = k;
@@ -1847,6 +2862,7 @@ const WorldRoads = {
   _engineReset() {
     worldHandles = null;
     worldLive.attached = false;
+    if (worldScenery) worldScenery.reset();
     worldLive.vehicleIndex = null;
     worldLive.routeEnded = false;
     emitWorld('reset', describeActive());

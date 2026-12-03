@@ -88,14 +88,25 @@ ignores the `LaneRoads` intent, and the API answers `world_controlled` for
 lanes. A world with a decoration table (seam S5) marks every node with its
 zone's profile (`node.wrDeco`), and gates in the engine drop walls, signs,
 grass and trees there; far terrain asks a 10 m clear raster that `WorldRoads`
-fills as nodes are created. `packages/world-plan/` holds the pure math
+fills as nodes are created. Kerbed zones (urban, suburban, industrial) also
+get the scenery layer (`src/world/scenery/`): kerbs and sidewalks of the
+zone's street kit (`packages/world-plan/src/kits.js`), built per 8-node chunk
+from the live `node.ps` / `ns` samples and streamed from `_engineUpdate`; the
+apron patch widens the engine's flattened verge under the pavement
+(`node.wrApron`). The scenery gets the engine's three.js module object
+(`handles.THREE`, the `r` import) and `world` (`zl`) at `_engineAttach`, and
+resolves each class by name, then by its mangled letter, then from a live
+scene object, accepting it only by behaviour (`scenery/three.js`). In the
+shipped bundle `G` is **Object3D** and `r` is **Group** (worlds-plan Appendix
+C). `packages/world-plan/` holds the pure math
 (recurrence, WGS84 projection, terrain profiles, lane stamps, decoration
-profiles and raster) shared by tools and tests: plain ES modules, no
+profiles and raster, street kits) shared by tools and tests: plain ES modules, no
 dependencies, no I/O. `scripts/build-world.js` also bundles
-`packages/world-plan/src/terrain.js`, `stamps.js` and `deco.js` into
+`packages/world-plan/src/terrain.js`, `stamps.js`, `deco.js` and `kits.js` into
 `world.js`, in one scope with `src/world/`, so keep those files free of
 imports and their top-level names distinct (`src/world/WorldPanel.js`, the
-settings-sidebar section, prefixes its names `WP_` / `wp`). The API side
+settings-sidebar section, prefixes its names `WP_` / `wp`; the scenery files
+use `SC_` / `sc`). The API side
 (`world.*` config keys, `PromptDrive.world.*`, world events) delegates to the
 facade: validation lives in `src/world/registry.js` (`WorldRoads.check`), not
 in `src/api/`. `stamps.js` reproduces the engine's `laneSync` /
