@@ -58,9 +58,16 @@ test('with nothing stored the engine runs the native rural road', () => {
   const { WR, storage } = load();
   assert.equal(WR._on(), false);
   assert.deepEqual(host(WR.active()), {
-    id: 'rural', kind: 'rural', spec: 'rural', label: 'Rural (native road)', guided: false, nodes: null, pose0: null, suffix: '', terrain: null, lanes: false,
+    id: 'rural', kind: 'rural', spec: 'rural', label: 'Rural (native road)', guided: false, nodes: null, pose0: null, suffix: '', terrain: null, lanes: false, deco: false,
   });
   assert.equal(WR._lanes(), false);
+  assert.equal(WR._deco(), false, 'rural keeps the engine decoration');
+  assert.equal(WR._decoAt(10), null);
+  assert.equal(WR._decoNode({ i: 10 }), null);
+  assert.equal(WR._clearAt(0, 0), false);
+  assert.equal(WR.deco(), null);
+  assert.equal(WR.decoAt(10), null);
+  assert.equal(WR.live().clearCells, 0);
   assert.equal(WR._stamp(10), null, 'rural keeps the LaneRoads stamps');
   assert.equal(WR.lanes(), null);
   assert.equal(WR.stampsLanes(), false);
@@ -292,8 +299,13 @@ test('list() names every kind and the built-in test tables', () => {
   assert.deepEqual(l.kinds.filter((k) => k.available).map((k) => k.kind), ['rural', 'test']);
   assert.deepEqual(l.kinds.map((k) => k.terrain), [null, 'gentle', 'gentle', 'gentle', 'gentle', 'gentle']);
   assert.deepEqual(l.terrains.map((t) => t.name), ['gentle']);
-  assert.deepEqual(l.tests.map((t) => [t.spec, t.nodes, t.lanes]), [
-    ['test:basic', 162, false], ['test:turns', 114, false], ['test:loop', 85, false], ['test:long', 5000, false], ['test:lanes', 276, true],
+  assert.deepEqual(l.tests.map((t) => [t.spec, t.nodes, t.lanes, t.deco]), [
+    ['test:basic', 162, false, false], ['test:turns', 114, false, false], ['test:loop', 85, false, false], ['test:long', 5000, false, false],
+    ['test:lanes', 276, true, false], ['test:deco', 702, true, true],
+  ]);
+  assert.deepEqual(l.decoProfiles.map((p) => [p.name, p.walls, p.signs, p.grass, p.trees]), [
+    ['rural', true, true, 0, 0], ['motorway', false, false, 1.5, 10], ['suburban', false, false, 12, 45],
+    ['urban', false, false, 25, 120], ['industrial', false, false, 20, 80],
   ]);
 });
 
@@ -393,6 +405,125 @@ test('invalid lane tables are rejected', () => {
     assert.equal(r.code, code, JSON.stringify(input) + ' -> ' + r.code);
   }
   assert.deepEqual(host(WR.get()), { kind: 'test', test: 'lanes' });
+});
+
+test('test:deco serves each node its zone (seam S5)', () => {
+  const { WR } = load({ search: '?world=test:deco' });
+  assert.equal(WR.active().deco, true);
+  assert.equal(WR.active().lanes, true);
+  assert.equal(WR._deco(), true);
+  assert.deepEqual(host(WR.deco()), [[160, 'rural'], [220, 'urban'], [140, 'suburban'], [1, 'rural']]);
+  WR.deco()[0][1] = 'urban';
+  assert.equal(WR.deco()[0][1], 'rural', 'deco() is a copy');
+  const name = (k) => (WR.decoAt(k) ? WR.decoAt(k).name : null);
+  assert.deepEqual([0, 159, 160, 379, 380, 519, 520, 1e6].map(name), ['rural', 'rural', 'urban', 'urban', 'suburban', 'suburban', 'rural', 'rural']);
+  assert.equal(WR.decoAt(-1), null);
+  assert.deepEqual(host(WR.decoAt(200)), { name: 'urban', walls: false, signs: false, grass: 25, trees: 120 });
+  WR.decoAt(200).trees = 0;
+  assert.equal(WR.decoAt(200).trees, 120, 'decoAt() is a copy');
+  // The engine gets null where it keeps its own decoration, else the shared profile.
+  assert.equal(WR._decoAt(100), null);
+  assert.equal(WR._decoAt(600), null);
+  assert.equal(WR._decoAt(200).name, 'urban');
+  assert.equal(WR._decoAt(200), WR._decoAt(300), 'one shared object per profile');
+  assert.equal(WR._decoAt(450).name, 'suburban');
+  // Its lane stamps: 2+2 at 3.2 m, then 1+1 at the road width.
+  assert.equal(WR.stampAt(100).w, 6.4);
+  assert.equal(WR.stampAt(379).w, 6.4);
+  assert.equal(WR.stampAt(500).w, 3);
+});
+
+test('custom tables take deco, in the object and the string form', () => {
+  const page = load();
+  const deco = [[40, 'rural'], [60, 'urban'], [1, 'motorway']];
+  const r = page.WR.set({ kind: 'test', segments: [[10, 0], [5, 0.25]], deco });
+  assert.equal(r.ok, true, r.message);
+  assert.equal(page.WR.spec(), 'test:seg:10x0,5x0.25;deco:40xrural,60xurban,1xmotorway');
+  const both = { kind: 'test', segments: [[10, 0]], lanes: [[20, { forward: 1, backward: 1 }]], deco };
+  assert.equal(page.WR.spec(both), 'test:seg:10x0;lanes:20x1+1;deco:40xrural,60xurban,1xmotorway');
+  // Either order, any case, round-trips to the same canonical config.
+  const swapped = load({ search: '?world=' + encodeURIComponent('test:seg:10x0;deco:40xRural,60xURBAN,1xmotorway;lanes:20x1+1') });
+  assert.equal(swapped.WR.error(), null);
+  assert.deepEqual(host(swapped.WR.get()), host(load({ search: '?world=' + encodeURIComponent(page.WR.spec(both)) }).WR.get()));
+  const next = load({ storage: page.storage });
+  assert.equal(next.WR.active().deco, true);
+  assert.equal(next.WR.active().label, 'Custom steer table with decoration');
+  assert.equal(swapped.WR.active().label, 'Custom steer table with lane stamps and decoration');
+  assert.equal(next.WR.decoAt(50).name, 'urban');
+  assert.equal(next.WR.decoAt(5000).name, 'motorway');
+  // Decoration is part of the world: its own saved-progress key.
+  const plain = page.WR.progressSuffix('test:seg:10x0,5x0.25');
+  const decorated = page.WR.progressSuffix(page.WR.spec());
+  assert.notEqual(plain, decorated);
+  assert.notEqual(decorated, page.WR.progressSuffix('test:seg:10x0,5x0.25;deco:40xrural,61xurban,1xmotorway'));
+  // A rural-only table removes nothing but is kept: the world decorates itself.
+  const ruralOnly = load({ search: '?world=test:seg:10x0;deco:5xrural' });
+  assert.equal(ruralOnly.WR._deco(), true);
+  assert.equal(ruralOnly.WR._decoAt(3), null);
+});
+
+test('invalid decoration tables are rejected', () => {
+  const { WR } = load({ search: '?world=test:deco' });
+  const cases = [
+    ['test:seg:10x0;deco:', 'bad_spec'],
+    ['test:seg:10x0;deco:10', 'bad_spec'],
+    ['test:seg:10x0;deco:10xurban;deco:5xrural', 'bad_spec'],
+    ['test:seg:10x0;deco:10x-urban', 'bad_spec'],
+    ['test:deco;deco:10xurban', 'bad_spec'],
+    ['test:seg:10x0;deco:10xcity', 'bad_deco'],
+    ['test:seg:10x0;deco:0xurban', 'bad_deco'],
+    ['test:seg:10x0;deco:100001xurban', 'bad_deco'],
+    [{ kind: 'test', segments: [[10, 0]], deco: [] }, 'bad_deco'],
+    [{ kind: 'test', segments: [[10, 0]], deco: [[10, 'urban', 1]] }, 'bad_deco'],
+    [{ kind: 'test', test: 'basic', deco: [[10, 'urban']] }, 'bad_config'],
+    [{ kind: 'rural', deco: [[10, 'urban']] }, 'bad_config'],
+  ];
+  for (const [input, code] of cases) {
+    const r = WR.set(input);
+    assert.equal(r.ok, false, JSON.stringify(input));
+    assert.equal(r.code, code, JSON.stringify(input) + ' -> ' + r.code);
+  }
+  assert.deepEqual(host(WR.get()), { kind: 'test', test: 'deco' });
+});
+
+test('_decoNode rasters the live road for far trees; the car prunes it', async () => {
+  const { WR } = load({ search: '?world=test:deco' });
+  const { runCorridor, normalAt } = await import('../../packages/world-plan/index.js');
+  const steer = (k) => WR._steer(k);
+  const nodes = runCorridor({ x: 0, z: 0, a: 0 }, steer, 720).map((r) => ({ i: r.i, p: { x: r.x, z: r.z }, n: normalAt(r.a), w: WR.stampAt(r.i).w }));
+  const seen = [];
+  nodes.forEach((node, k) => {
+    node.prev = nodes[k - 1] || null;
+    seen.push(WR._decoNode(node));
+  });
+  assert.equal(seen[100], null, 'rural nodes keep the engine decoration');
+  assert.equal(seen[200].name, 'urban');
+  assert.equal(seen[450].name, 'suburban');
+  assert.equal(seen[600], null);
+  assert.ok(WR.live().clearCells > 1000, 'cells: ' + WR.live().clearCells);
+  // A point `d` metres to the right of node k (negative: to the left).
+  const beside = (k, d) => [nodes[k].p.x + nodes[k].n.x * d, nodes[k].p.z + nodes[k].n.z * d];
+  const cleared = (k, d) => WR.clearAt(...beside(k, d));
+  assert.equal(cleared(200, 100), true, 'urban: trees from 120 m past the edge');
+  assert.equal(cleared(200, -100), true);
+  assert.equal(cleared(300, 6.4 + 119), true);
+  assert.equal(cleared(400, 40), true, 'suburban: trees from 45 m');
+  assert.equal(cleared(480, -40), true);
+  assert.equal(cleared(100, 30), false, 'rural before the zones');
+  assert.equal(cleared(150, 60), false, 'the urban band stops at node 160');
+  assert.equal(cleared(650, 30), false, 'rural after the zones');
+  assert.equal(WR._clearAt(...beside(200, 100)), true);
+  // The raster follows the car: cells cleared 300 nodes behind it are dropped.
+  const road = { vehicleIndex: 400 };
+  WR._engineAttach({ roadState: road });
+  WR._engineUpdate(0.016);
+  const kept = WR.live().clearCells;
+  assert.ok(kept > 0);
+  assert.equal(cleared(400, 40), true);
+  road.vehicleIndex = 1000;
+  WR._engineUpdate(0.016);
+  assert.equal(WR.live().clearCells, 0);
+  assert.equal(cleared(400, 40), false);
 });
 
 test('a content map fails closed when a guided world is loaded', () => {

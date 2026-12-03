@@ -6,10 +6,11 @@
  * active, the patched midline generator asks this facade for the steering
  * scalar of every new node instead of deriving it from the heightmap feelers
  * (seam S1), for the pose of node 0 (seam S2), for the lane stamp and speed
- * limit of every new node when the world has a lane table (seam S3) and for
- * the terrain profile the heightmap is built from (seam S4). Terrain
- * flattening, road mesh, physics, traffic, autodrive and metrics read the
- * nodes as they always do. Saved progress is keyed per world (S6) and the
+ * limit of every new node when the world has a lane table (seam S3), for the
+ * terrain profile the heightmap is built from (seam S4) and for the roadside
+ * decoration of every node when the world has a decoration table (seam S5).
+ * Terrain flattening, road mesh, physics, traffic, autodrive and metrics read
+ * the nodes as they always do. Saved progress is keyed per world (S6) and the
  * facade follows the drive (S7).
  *
  * The world is read once per page load. `set()` stores the intent for the next
@@ -24,7 +25,8 @@
  *   WorldRoads.list()             -> { kinds: [...], terrains: [...], tests: [...] }
  *   WorldRoads.active()           -> the world this page runs (always an object;
  *                                    guided: false and terrain: null for rural;
- *                                    lanes: true when it stamps its own lanes)
+ *                                    lanes: true when it stamps its own lanes;
+ *                                    deco: true when it decorates its roadside)
  *   WorldRoads.terrain()          -> terrain profile of the active world (a
  *                                    copy), or null for native terrain
  *   WorldRoads.segments()         -> active steer table as [count, steer] pairs
@@ -37,8 +39,16 @@
  *                                    world has no lane table (vmax in m/s)
  *   WorldRoads.stampsLanes(c?)    -> whether the stored world (or config c)
  *                                    stamps its own lanes
+ *   WorldRoads.deco()             -> active decoration table as [count,
+ *                                    profile] pairs, or null
+ *   WorldRoads.decoAt(k)          -> decoration of node k { name, walls, signs,
+ *                                    grass, trees }, or null when the world
+ *                                    has no decoration table
+ *   WorldRoads.clearAt(x, z)      -> true when trees and field walls are
+ *                                    cleared at world (x, z), from the raster
+ *                                    the engine fills as the road is generated
  *   WorldRoads.live()             -> { attached, vehicleIndex, routeEndNode,
- *                                      routeEnded, steerErrors }
+ *                                      routeEnded, steerErrors, clearCells }
  *   WorldRoads.error()            -> why ?world= was rejected, or null
  *   WorldRoads.progressSuffix(c?) -> saved-progress key suffix of the stored
  *                                    world (or of config c)
@@ -61,6 +71,14 @@
  *                     node's lanes, so LaneRoads changes must not restamp them
  *   _stamp(k)         lane stamp of node k (a fresh object, as stampAt), or
  *                     null to keep the LaneRoads stamp
+ *   _deco()           boolean, constant for the page: the world has a
+ *                     decoration table, so the engine's decoration gates run
+ *   _decoAt(k)        shared frozen { name, walls, signs, grass, trees } of
+ *                     node k, or null where the engine decorates as usual
+ *   _decoNode(node)   called with every new node once its lanes are stamped:
+ *                     adds the segment two nodes back (both normals final) to
+ *                     the clear raster; returns _decoAt(node.i)
+ *   _clearAt(x, z)    trees and field walls cleared at world (x, z)
  *   _terrain()        fresh { heightmap, roadWidth, smoothWindow } replacing
  *                     the topography's, or null to keep it (Hills scene only)
  *   _suffix()         saved-progress suffix of the active world
@@ -72,6 +90,7 @@
 
 import { terrainProfile } from '../../packages/world-plan/src/terrain.js';
 import { stampAt } from '../../packages/world-plan/src/stamps.js';
+import { decoAt, isNativeDeco, createClearRaster } from '../../packages/world-plan/src/deco.js';
 
 function readWorldQuery() {
   try {
@@ -107,7 +126,7 @@ function bootWorld(store) {
   }
   const world = resolveWorld(store.get());
   if (world.guided) {
-    console.log('WorldRoads: guided world ' + world.id + ' (' + world.table.length + ' table nodes, then straight' + (world.lanes ? '; lane stamps for ' + world.stamps.nodes + ' nodes' : '') + ')');
+    console.log('WorldRoads: guided world ' + world.id + ' (' + world.table.length + ' table nodes, then straight' + (world.lanes ? '; lane stamps for ' + world.stamps.nodes + ' nodes' : '') + (world.deco ? '; decoration for ' + world.decoCompiled.nodes + ' nodes' : '') + ')');
   }
   return { world: world, error: error };
 }
@@ -153,6 +172,15 @@ const worldLive = {
 };
 let worldHandles = null;
 
+// Cells where trees and field walls are cleared (seam S5). Filled from the
+// live road as nodes are created, pruned behind the car. Its content is a
+// pure function of the world's geometry, so an engine reset that rebuilds
+// the same road needs no clear.
+const worldClear = createClearRaster();
+// Cells last cleared by a node this far behind the car are dropped.
+const CLEAR_KEEP_BEHIND = 300;
+let worldClearPrunedAt = -Infinity;
+
 const worldListeners = { attach: new Set(), routeEnd: new Set(), reset: new Set() };
 
 function emitWorld(type, payload) {
@@ -177,6 +205,7 @@ function describeActive() {
     suffix: worldActive.suffix,
     terrain: worldActive.terrain,
     lanes: !!worldActive.lanes,
+    deco: !!worldActive.deco,
   };
 }
 
@@ -195,6 +224,46 @@ function stampOf(k) {
 
 function copyLanes(lanes) {
   return lanes ? lanes.map((s) => [s[0], Object.assign({}, s[1])]) : null;
+}
+
+/** Shared profile of node k, or null without a decoration table. */
+function decoOf(k) {
+  return worldActive.guided && worldActive.decoCompiled ? decoAt(worldActive.decoCompiled, k) : null;
+}
+
+/** As decoOf, but null where the engine keeps its own decoration. */
+function engineDecoOf(k) {
+  const d = decoOf(k);
+  return d && !isNativeDeco(d) ? d : null;
+}
+
+/**
+ * Add the road segment a -> b (b = node.prev, a = b.prev) to the clear
+ * raster when its zone has a tree band. The segment belongs to a's zone and
+ * its band to the slab between the normal lines of a and b, as the engine
+ * projects. Called for every new node; by then the normals of a and b are
+ * final (a node's normal is set when the next node is created).
+ */
+function rasterSegment(node) {
+  const b = node && node.prev;
+  const a = b && b.prev;
+  if (!a || !a.p || !b.p || !a.n || !b.n) return;
+  const d = decoOf(a.i);
+  if (!d || !(d.trees > 0)) return;
+  const wa = typeof a.w === 'number' && isFinite(a.w) ? a.w : 0;
+  const wb = typeof b.w === 'number' && isFinite(b.w) ? b.w : 0;
+  worldClear.add({
+    ax: a.p.x, az: a.p.z, bx: b.p.x, bz: b.p.z,
+    w: Math.max(wa, wb),
+    trees: d.trees,
+    node: a.i,
+    start: { x: a.p.x, z: a.p.z, nx: a.n.x, nz: a.n.z },
+    end: { x: b.p.x, z: b.p.z, nx: b.n.x, nz: b.n.z },
+  });
+}
+
+function copyDeco(d) {
+  return d ? { name: d.name, walls: d.walls, signs: d.signs, grass: d.grass, trees: d.trees } : null;
 }
 
 const WorldRoads = {
@@ -228,9 +297,13 @@ const WorldRoads = {
     const res = normaliseWorld(input);
     return res.ok ? !!resolveWorld(res.value).lanes : false;
   },
+  deco: () => (worldActive.guided && worldActive.deco ? worldActive.deco.map((s) => [s[0], s[1]]) : null),
+  decoAt: (k) => copyDeco(decoOf(k)),
+  clearAt: (x, z) => worldClear.clearedAt(x, z),
   live() {
     const out = Object.assign({}, worldLive);
     out.firstSteerError = worldLive.firstSteerError ? Object.assign({}, worldLive.firstSteerError) : null;
+    out.clearCells = worldClear.size();
     return out;
   },
   error: () => (worldBoot.error ? Object.assign({}, worldBoot.error) : null),
@@ -259,6 +332,14 @@ const WorldRoads = {
   _pose0: () => (worldActive.pose0 ? Object.assign({}, worldActive.pose0) : null),
   _lanes: () => !!(worldActive.guided && worldActive.lanes),
   _stamp: (k) => stampOf(k),
+  _deco: () => !!(worldActive.guided && worldActive.deco),
+  _decoAt: (k) => engineDecoOf(k),
+  _decoNode(node) {
+    if (!node) return null;
+    rasterSegment(node);
+    return engineDecoOf(node.i);
+  },
+  _clearAt: (x, z) => worldClear.clearedAt(x, z),
   _terrain: () => activeTerrain(),
   _suffix:() => worldActive.suffix,
   _engineAttach(handles) {
@@ -272,6 +353,10 @@ const WorldRoads = {
     const k = road.vehicleIndex;
     if (typeof k !== 'number' || !isFinite(k)) return;
     worldLive.vehicleIndex = k;
+    if (k - worldClearPrunedAt >= 100) {
+      worldClearPrunedAt = k;
+      worldClear.prune(k - CLEAR_KEEP_BEHIND);
+    }
     if (!worldLive.routeEnded && worldLive.routeEndNode !== null && k >= worldLive.routeEndNode) {
       worldLive.routeEnded = true;
       emitWorld('routeEnd', { world: worldActive.id, node: k, routeEndNode: worldLive.routeEndNode });

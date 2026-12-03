@@ -1156,29 +1156,35 @@ worlds arrive later, and so does the `world.*` config domain on
 (`src/world/` → `static/js/world.js`).
 
 - **Query params:** `?world=rural`, `?world=test:<name>` (`basic`, `turns`,
-  `loop`, `long`, `lanes`) or `?world=test:seg:<count>x<steer>,…` (run-length
-  steer table; steer > 0 turns left by `steer × 0.463` rad per 10 m node,
-  |steer| ≤ 2.5, the first 6 steers must be 0). Append
+  `loop`, `long`, `lanes`, `deco`) or `?world=test:seg:<count>x<steer>,…`
+  (run-length steer table; steer > 0 turns left by `steer × 0.463` rad per
+  10 m node, |steer| ≤ 2.5, the first 6 steers must be 0). Append
   `;lanes:<count>x<forward>+<backward>[w<width>][v<vmax>],…` for a lane table
-  (see *Lanes and speed limits*). `&worldPose=x,z,heading` places node 0.
+  (see *Lanes and speed limits*) and `;deco:<count>x<profile>,…` for a
+  decoration table (see *Roadside decoration*), each at most once, in either
+  order. `&worldPose=x,z,heading` places node 0.
   A valid `?world=` is persisted (`localStorage['pd-world-config']`) like
   `?seed=`; an invalid one is logged and the stored world is kept.
 - **Script:** `WorldRoads.set('test:basic')` → `{ ok, value }` or
   `{ ok:false, code, message }` (`bad_spec`, `unknown_kind`,
-  `kind_unavailable`, `unknown_test`, `bad_table`, `bad_lanes`, `bad_pose`,
-  `bad_config`), then `WorldRoads.apply()` reloads. `WorldRoads.reset()`
-  returns to rural. `set`/`reset` also drop `?world=` from the address bar, so
-  the reload is not overridden by the old URL. An object works too:
-  `set({ kind: 'test', segments: [[60, 0], …], lanes: [[60, { forward: 1, backward: 1 }], …] })`.
+  `kind_unavailable`, `unknown_test`, `bad_table`, `bad_lanes`, `bad_deco`,
+  `bad_pose`, `bad_config`), then `WorldRoads.apply()` reloads.
+  `WorldRoads.reset()` returns to rural. `set`/`reset` also drop `?world=`
+  from the address bar, so the reload is not overridden by the old URL. An
+  object works too:
+  `set({ kind: 'test', segments: [[60, 0], …], lanes: [[60, { forward: 1, backward: 1 }], …], deco: [[60, 'rural'], [100, 'urban']] })`.
 - **Read:** `active()` (the world this page runs: `id`, `guided`, `nodes`,
-  `pose0`, `terrain`, `lanes`), `get()` (stored for the next load), `list()`
-  (kinds with their terrain profile, terrain profiles, test tables with a
-  `lanes` flag), `segments()`, `steerAt(k)`, `lanes()` (the active lane table
-  or `null`), `stampAt(k)` (node `k`'s lane stamp or `null`),
-  `stampsLanes(world?)` (does the stored, or the given, world stamp lanes),
-  `terrain()` (the active profile's heightmap parameters, `roadWidth` and
-  `smoothWindow`; `null` on rural), `live()` (`vehicleIndex`, `routeEndNode`,
-  `routeEnded`, `steerErrors`), `error()`,
+  `pose0`, `terrain`, `lanes`, `deco`), `get()` (stored for the next load),
+  `list()` (kinds with their terrain profile, terrain profiles, decoration
+  profiles, test tables with `lanes` and `deco` flags), `segments()`,
+  `steerAt(k)`, `lanes()` (the active lane table or `null`), `stampAt(k)`
+  (node `k`'s lane stamp or `null`), `stampsLanes(world?)` (does the stored,
+  or the given, world stamp lanes), `deco()` (the active decoration table or
+  `null`), `decoAt(k)` (node `k`'s profile `{ name, walls, signs, grass,
+  trees }` or `null`), `clearAt(x, z)` (are trees and field walls cleared at
+  that world point), `terrain()` (the active profile's heightmap parameters,
+  `roadWidth` and `smoothWindow`; `null` on rural), `live()` (`vehicleIndex`,
+  `routeEndNode`, `routeEnded`, `steerErrors`, `clearCells`), `error()`,
   `on('attach' | 'routeEnd' | 'reset', fn)`.
 - **Terrain:** a guided world brings its own ground. Every guided kind uses
   the `gentle` profile: rolling ground about 30-70 m high, with no water, sea
@@ -1215,7 +1221,31 @@ worlds arrive later, and so does the `world.*` config domain on
     limit. Traffic does the same: it spawns and cruises at most at the limit,
     picks a lane that exists at its spawn point, and zip-merges where a lane
     ends. A manual driver is not limited.
-- **Limits:** decoration is not world-controlled yet (worlds-plan.md WP6).
+- **Roadside decoration:** a world may carry a decoration table, run-length
+  over nodes like the lane table: `deco: [[count, profile], …]`, string form
+  `<count>x<profile>`, e.g. `test:seg:400x0;deco:100xrural,200xurban,1xsuburban`.
+  The last segment runs on into the run-out. A profile says what the engine
+  may put beside the road; distances are metres outside the carriageway edge:
+
+  | Profile | Walls, fences, guardrails | Warning signs | Grass and bushes from | Trees and field walls from |
+  | --- | --- | --- | --- | --- |
+  | `rural` | yes | yes | 0 | 0 |
+  | `motorway` | no | no | 1.5 | 10 |
+  | `suburban` | no | no | 12 | 45 |
+  | `urban` | no | no | 25 | 120 |
+  | `industrial` | no | no | 20 | 80 |
+
+  `rural` is the engine's own decoration. The other profiles drop road walls
+  (drystone, barriers, fences), their caps and end markers, and turn,
+  gradient and chevron signs, and clear the bands. A point belongs to the road
+  segment its projection falls on, and that segment to the zone of its first
+  node, as the engine measures it; a grass blade near a zone line takes the
+  stricter zone. `test:deco` is a built-in example (702 nodes: rural 2+2,
+  urban 2+2, suburban 1+1, rural 1+1, an 80° turn in 2 nodes in each). The
+  cleared ground is empty for now; buildings and kerbs come later
+  (worlds-plan.md WP8). In every guided world, drystone walls and their caps
+  stand outside the node's own carriageway, and no wall's collision distance
+  is inside it.
 
 ---
 

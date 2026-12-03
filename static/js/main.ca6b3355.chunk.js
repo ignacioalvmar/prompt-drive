@@ -3582,33 +3582,171 @@
       return false;
     }
   };
+  // Cached WR_on() for hot paths (terrain vertices, walls). Constant for a page.
+  let WR_onCache = null;
+  const WR_onC = () => (WR_onCache === null ? (WR_onCache = WR_on()) : WR_onCache);
+  // Decoration (seam S5): true when the world has a decoration table, so the
+  // gates below run. Constant for a page; false on the rural road.
+  let WR_decoCache = null;
+  const WR_decoC = () => {
+    if (WR_decoCache === null) {
+      WR_decoCache = false;
+      if (WR_onC()) {
+        try {
+          const wr = WR_get();
+          WR_decoCache = !!(wr._deco && wr._deco());
+        } catch (wrErr) {}
+      }
+    }
+    return WR_decoCache;
+  };
   // Replace the LaneRoads stamp of a new node with the world's stamp for its
   // index: the lane fields, the half-width w (computed as laneRestampAhead
   // does) and the speed limit vmax in m/s. A missing or unusable stamp keeps
   // the LaneRoads stamp, so a bad table never leaves a node without a width.
+  // Then the node's decoration (seam S5), which needs the final width.
   let WR_stampWarned = false;
+  const WR_stampLanes = (wr, node) => {
+    const s = wr._stamp ? wr._stamp(node.i) : null;
+    if (!s) return;
+    if (!(isFinite(s.laneTotal) && s.laneTotal >= 1 && isFinite(s.laneWidth) && s.laneWidth > 0 && isFinite(s.laneDivRatio) && isFinite(s.laneEgoRatio))) {
+      if (!WR_stampWarned) {
+        WR_stampWarned = true;
+        console.warn("WorldRoads: unusable lane stamp for node " + node.i + "; keeping the LaneRoads lanes");
+      }
+      return;
+    }
+    node.laneTotal = s.laneTotal;
+    node.laneDivRatio = s.laneDivRatio;
+    node.laneEgoRatio = s.laneEgoRatio;
+    node.laneWidth = s.laneWidth;
+    node.laneIsDefault = false;
+    node.w = node.laneTotal * node.laneWidth / 2;
+    if (typeof s.vmax === "number" && isFinite(s.vmax) && s.vmax > 0) node.vmax = s.vmax;
+  };
   const WR_stamp = node => {
     if (!WR_on()) return;
     try {
-      const wr = WR_get();
-      const s = wr._stamp ? wr._stamp(node.i) : null;
-      if (!s) return;
-      if (!(isFinite(s.laneTotal) && s.laneTotal >= 1 && isFinite(s.laneWidth) && s.laneWidth > 0 && isFinite(s.laneDivRatio) && isFinite(s.laneEgoRatio))) {
-        if (!WR_stampWarned) {
-          WR_stampWarned = true;
-          console.warn("WorldRoads: unusable lane stamp for node " + node.i + "; keeping the LaneRoads lanes");
-        }
-        return;
-      }
-      node.laneTotal = s.laneTotal;
-      node.laneDivRatio = s.laneDivRatio;
-      node.laneEgoRatio = s.laneEgoRatio;
-      node.laneWidth = s.laneWidth;
-      node.laneIsDefault = false;
-      node.w = node.laneTotal * node.laneWidth / 2;
-      if (typeof s.vmax === "number" && isFinite(s.vmax) && s.vmax > 0) node.vmax = s.vmax;
+      WR_stampLanes(WR_get(), node);
     } catch (wrErr) {}
+    if (!WR_decoC()) return;
+    try {
+      // A shared frozen profile, or null where the engine decorates as usual.
+      node.wrDeco = WR_get()._decoNode(node) || null;
+    } catch (wrErr) {
+      node.wrDeco = null;
+    }
   };
+  // --- Decoration gates (seam S5). Each returns the native answer on the
+  // rural road and in a world without a decoration table. ---
+  // Road walls, fences, guardrails, caps and end markers allowed at a node.
+  const WR_wallsAt = node => !(WR_decoC() && node && node.wrDeco && node.wrDeco.walls === false);
+  // Vegetation edgeDist metres outside the carriageway of the segment that
+  // starts at node: 0 none, 1 grass only, 3 grass and trees.
+  const WR_vegLevel = (node, edgeDist) => {
+    const d = node && node.wrDeco;
+    if (!d) return 3;
+    return edgeDist < d.grass ? 0 : edgeDist < d.trees ? 1 : 3;
+  };
+  // Edge distance of world (x, z) for a decoration gate. edgeDist is the
+  // engine's (ii: from the segment whose node normal lines bracket the
+  // point). Inside a tight turn those lines cross a few metres from the road,
+  // and past the crossing the bracketing segment need not be the nearest, so
+  // ii can overstate the distance (by about a metre 12 m inside an 80° turn in
+  // two nodes). The chords of the two segments either side are checked too; a
+  // chord lies inside the curve, so this only ever makes a gate stricter.
+  const WR_edgeNear = (node, edgeDist, x, z) => {
+    let e = edgeDist;
+    let a = node;
+    for (let k = 0; k < 2 && a.prev; k++) a = a.prev;
+    for (let k = 0; k < 5 && a && a.next; k++, a = a.next) {
+      const b = a.next;
+      const dx = b.p.x - a.p.x;
+      const dz = b.p.z - a.p.z;
+      const len2 = dx * dx + dz * dz;
+      if (!(len2 > 0)) continue;
+      let u = ((x - a.p.x) * dx + (z - a.p.z) * dz) / len2;
+      u = u < 0 ? 0 : u > 1 ? 1 : u;
+      const d = Math.hypot(a.p.x + u * dx - x, a.p.z + u * dz - z) - (a.w + u * (b.w - a.w));
+      if (d < e) e = d;
+    }
+    return e;
+  };
+  // Record the vegetation level of near-terrain vertex t (row * res1 + col,
+  // as heights and treeMask; at world x, z) on its cell, for the grass
+  // placer. A grass blade or bush lands up to half a metre from its vertex on
+  // each axis (Ao), so the vertex must be that much farther out for the blade
+  // to stay outside the grass band, and a vertex that close to a zone line
+  // (the normal line of the node where a zone starts) takes the stricter zone.
+  const WR_GRASS_JITTER = Math.SQRT1_2;
+  const WR_ahead = (node, x, z) => node.n.z * (x - node.p.x) - node.n.x * (z - node.p.z);
+  const WR_vegOf = (d, edge) => (!d ? 3 : d.grass > 0 && edge < d.grass + WR_GRASS_JITTER ? 0 : edge < d.trees ? 1 : 3);
+  const WR_vegNear = (cell, t, node, edgeDist, x, z) => {
+    const size = cell.res1 * cell.res1;
+    if (!cell.wrVeg || cell.wrVeg.length !== size) cell.wrVeg = new Uint8Array(size);
+    if (!node) {
+      cell.wrVeg[t] = 3;
+      return;
+    }
+    const d = node.wrDeco;
+    const dPrev = node.prev ? node.prev.wrDeco : d;
+    const dNext = node.next ? node.next.wrDeco : d;
+    if (!d && !dPrev && !dNext) {
+      cell.wrVeg[t] = 3;
+      return;
+    }
+    const edge = WR_edgeNear(node, edgeDist, x, z);
+    let level = WR_vegOf(d, edge);
+    if (dPrev !== d && WR_ahead(node, x, z) < WR_GRASS_JITTER) level = Math.min(level, WR_vegOf(dPrev, edge));
+    if (dNext !== d && WR_ahead(node.next, x, z) > -WR_GRASS_JITTER) level = Math.min(level, WR_vegOf(dNext, edge));
+    cell.wrVeg[t] = level;
+  };
+  // A near tree at world (x, z), edgeDist outside the carriageway by ii.
+  const WR_nearTreeOk = (node, edgeDist, x, z) => !(node && node.wrDeco) || WR_vegLevel(node, WR_edgeNear(node, edgeDist, x, z)) === 3;
+  // Trees and field walls cleared at world (x, z), beyond the near terrain.
+  const WR_clearAt = (x, z) => {
+    try {
+      return WR_get()._clearAt(x, z) === true;
+    } catch (wrErr) {
+      return false;
+    }
+  };
+  // A roadside object (engine type name) at node index k: warning signs
+  // follow the zone's signs flag; wall caps and verge (wall-end) markers its
+  // walls flag; anything else (bridge supports) stays.
+  const WR_objectOk = (type, k) => {
+    if (type !== "WarningSign" && type !== "WallCap" && type !== "VergeMarker") return true;
+    let d = null;
+    try {
+      d = WR_get()._decoAt(k);
+    } catch (wrErr) {
+      return true;
+    }
+    if (!d) return true;
+    return type === "WarningSign" ? d.signs !== false : d.walls !== false;
+  };
+  // Trim a road wall segment (startNode .. endNode, both drawn) to the nodes
+  // whose zone allows walls: the first allowed run from its start. A segment
+  // that loses an end is a copy, so the generator's own record (which a later
+  // contiguous segment updates) is untouched. Null when nothing is left.
+  const WR_wallSeg = e => {
+    if (!WR_decoC()) return e;
+    let s = e.startNode;
+    const end = e.endNode;
+    while (s && s.i < end.i && !WR_wallsAt(s)) s = s.next;
+    if (!s || s.i >= end.i) return null;
+    let t = s;
+    while (t.i < end.i && t.next && WR_wallsAt(t.next)) t = t.next;
+    if (t.i - s.i < 1) return null;
+    if (s === e.startNode && t === end) return e;
+    const c = new e.constructor(s, t, e.type, e.distance);
+    c.contiguousStart = s === e.startNode && e.contiguousStart;
+    return c;
+  };
+  // Collision distance of a road wall at a node: in a guided world never
+  // inside the node's carriageway plus verge, wherever the segment's own
+  // distance came from (the rule laneRestampAhead applies on the rural road).
+  const WR_wallMag = (node, dist) => (WR_onC() ? Math.max(dist, node.w + Ut) : dist);
   // Autopilot speed limit at the car (m/s): the lowest per-node vmax over the
   // next WR_VMAX_NODES nodes, each raised by the distance from the car (x, z)
   // left to brake for it at WR_VMAX_DECEL (v^2 = vmax^2 + 2 a d). A node's
@@ -4231,6 +4369,7 @@
         }
         this.heights[t] = s;
         this.roadProx[t] = i;
+        if (WR_decoC()) WR_vegNear(this, t, n.n, i, a, o);
         this.treeMask[t] = 0;
         this.verts[e] = a - this.tileset.origin.x;
         this.verts[e + 1] = s - this.tileset.origin.y;
@@ -6669,8 +6808,8 @@
       if (e.i - t.i < 1) {
         if (e.i == t.i) {
           this.p.copy(e.p);
-          this.p.x += e.n.x * (Yt + 1.1) * this.side;
-          this.p.z += e.n.z * (Yt + 1.1) * this.side;
+          this.p.x += e.n.x * ((WR_onC() ? e.w : Yt) + 1.1) * this.side;
+          this.p.z += e.n.z * ((WR_onC() ? e.w : Yt) + 1.1) * this.side;
           ta.addObject(ea.WallCap, this.p, Math.PI - e.a, e.i);
         }
         return null;
@@ -6706,7 +6845,7 @@
       this.mesh.material = Jn;
     }
     getDistFromGradient(e) {
-      return Yt + 1;
+      return (WR_onC() && this.drawNode ? this.drawNode.w : Yt) + 1;
     }
     drawSegment(e) {
       this.seg = e;
@@ -6902,6 +7041,9 @@
       this.active.splice(a, 0, e);
     }
     addObject(e, t, i, s, n = null) {
+      if (WR_decoC() && !WR_objectOk(e, s)) {
+        return;
+      }
       if (!(e in $n)) {
         console.error("Unrecognised roadside object type ", e);
         return;
@@ -7999,10 +8141,15 @@
       if (!e) {
         return;
       }
+      e = WR_wallSeg(e);
+      if (!e) {
+        return;
+      }
       let t = e.startNode;
       while (t.i < e.endNode.i) {
-        if (!t.rWallDist || t.rWallDist > e.distance) {
-          t.rWallDist = e.distance;
+        const wrDist = WR_wallMag(t, e.distance);
+        if (!t.rWallDist || t.rWallDist > wrDist) {
+          t.rWallDist = wrDist;
           t.wallSide = -1;
         }
         t = t.next;
@@ -8013,10 +8160,15 @@
       if (!e) {
         return;
       }
+      e = WR_wallSeg(e);
+      if (!e) {
+        return;
+      }
       let t = e.startNode;
       while (t.i < e.endNode.i) {
-        if (!t.lWallDist || t.lWallDist > -e.distance) {
-          t.lWallDist = -e.distance;
+        const wrDist = WR_wallMag(t, -e.distance);
+        if (!t.lWallDist || t.lWallDist > wrDist) {
+          t.lWallDist = wrDist;
           t.wallSide = 1;
         }
         t = t.next;
@@ -9981,13 +10133,13 @@
           };
           s = ii(e.position[0] * Tt + this.originPos.x, e.position[1] * Tt + this.originPos.z, this.originNode, false);
           s.e = Ut + Math.abs(s.da);
-          if (s.d - (s.w + s.e) > 2) {
+          if (s.d - (s.w + s.e) > 2 && (!WR_decoC() || WR_nearTreeOk(s.n, s.d - s.w, e.position[0] * Tt + this.originPos.x, e.position[1] * Tt + this.originPos.z))) {
             this.trees.push(e);
           }
         }
       } else if (this.originNode.dswl || this.originNode.dswr) {
         let e = ii(this.originPos.x + 5, this.originPos.z + 5, this.originNode);
-        if (e.d < e.w + 4 && (e.s > 0 && this.originNode.dswl || e.s < 0 && this.originNode.dswr)) {
+        if (e.d < e.w + 4 && (e.s > 0 && this.originNode.dswl || e.s < 0 && this.originNode.dswr) && (!WR_decoC() || WR_nearTreeOk(e.n, e.d - e.w, this.originPos.x + 5, this.originPos.z + 5))) {
           let t = (e.w + 2 - e.d) / 10;
           if (t > 0 && t < 0.2) {
             this.trees.push({
@@ -10049,8 +10201,8 @@
         if (Mo.r < 2) {
           Mo.tm *= Mo.r / 2;
         }
-        this.treeMask[Mo.ind] = Mo.tm;
-        if (this.renderFoliage && (Mo.grassProb = Mo.j < this.res1 && Mo.r > 0.2 && Mo.r < 20 ? Mo.h > 2 ? this.grads[Mo.ind] < 0.2 ? 1 : 0.4 - this.grads[Mo.ind] : Mo.h - 1 : 0, Mo.grassProb > bo.next())) {
+        this.treeMask[Mo.ind] = this.wrVeg && this.wrVeg[Mo.ind] < 3 ? 0 : Mo.tm;
+        if (this.renderFoliage && !(this.wrVeg && this.wrVeg[Mo.ind] === 0) && (Mo.grassProb = Mo.j < this.res1 && Mo.r > 0.2 && Mo.r < 20 ? Mo.h > 2 ? this.grads[Mo.ind] < 0.2 ? 1 : 0.4 - this.grads[Mo.ind] : Mo.h - 1 : 0, Mo.grassProb > bo.next())) {
           if (Mo.r < Ut) {
             Mo.h -= Ut - Mo.r;
           } else {
@@ -10572,7 +10724,7 @@
                   this.leftWallNodes.push(Po.rd.n);
                   Po.leftIndex = this.wallsToDraw.length;
                 }
-                Po.d = Lo + 0.1;
+                Po.d = (WR_onC() ? Po.rd.n.w + 1.25 : Lo) + 0.1;
                 Po.na.set(Po.rd.n.p.x - Po.rd.n.n.x * Po.d * Po.rd.s, Po.rd.n.p.z - Po.rd.n.n.z * Po.d * Po.rd.s);
                 this.wallsToDraw.push([Po.node[0], Po.node[1], Po.na.x - this.originPos.x - Po.offset[0], Po.na.y - this.originPos.z - Po.offset[1], Po.rd.n]);
                 this.wallOffsets.push(Po.offset);
@@ -10646,8 +10798,12 @@
           Po.nextVert.x += Po.fieldToTile.x;
           Po.nextVert.y += Po.fieldToTile.z;
           Po.byWater = Po.h < 5;
+          Po.wrClear = WR_decoC() && WR_clearAt(Po.nextVert.x + this.originPos.x, Po.nextVert.y + this.originPos.z);
+          if (Po.wrClear) {
+            Po.byWater = true;
+          }
           Po.h -= Po.hOffset;
-          if (Po.nearWall && jh.value.detailLodIndex > 0) {
+          if (Po.nearWall && jh.value.detailLodIndex > 0 && !Po.wrClear) {
             this.verts[this.curVertIndex++] = Po.nextVert.x + Po.ti.x * 0.2;
             this.verts[this.curVertIndex++] = Po.h;
             this.verts[this.curVertIndex++] = Po.nextVert.y + Po.ti.y * 0.2;
@@ -10732,10 +10888,10 @@
           Po.target = this.leftWallNodes[Po.ci + 1];
           if (Po.target.i - Po.curNode.i < 30) {
             while (Po.curNode.i <= Po.target.i) {
-              Po.curNode.dswl = Lo;
+              if (WR_wallsAt(Po.curNode)) Po.curNode.dswl = WR_onC() ? Po.curNode.w + 1.25 : Lo;
               Po.curNode = Po.curNode.next;
             }
-          } else if (!Po.curNode.prev?.dswl) {
+          } else if (!Po.curNode.prev?.dswl && WR_wallsAt(Po.curNode)) {
             Po.curNode.dsel = true;
           }
         }
@@ -10748,10 +10904,10 @@
           Po.target = this.rightWallNodes[Po.ci + 1];
           if (Po.target.i - Po.curNode.i < 30) {
             while (Po.curNode.i <= Po.target.i) {
-              Po.curNode.dswr = -Lo;
+              if (WR_wallsAt(Po.curNode)) Po.curNode.dswr = WR_onC() ? -(Po.curNode.w + 1.25) : -Lo;
               Po.curNode = Po.curNode.next;
             }
-          } else if (!Po.curNode.prev?.dswr) {
+          } else if (!Po.curNode.prev?.dswr && WR_wallsAt(Po.curNode)) {
             Po.curNode.dser = true;
           }
         }
@@ -10994,6 +11150,9 @@
         Zo.index = e * this.res1 * 3 + Zo.i * 3;
         Zo.index3 = e * this.res1 + Zo.i;
         Zo.tm = this.treeMap[Zo.index3];
+        if (Zo.tm != 0 && WR_decoC() && WR_clearAt(this.originPos.x + e * 10 + 5, this.originPos.z + Zo.i * 10 + 5)) {
+          Zo.tm = 0;
+        }
         if (Zo.tm != 0 && (Zo.doContinue = false, this.heights[Zo.index3] < 0 && (this.treeMask[Zo.index3] = 0, Zo.doContinue = true), this.heights[Zo.index3 + 1] < 0 && (this.treeMask[Zo.index3 + 1] = 0, Zo.doContinue = true), this.heights[Zo.index3 + this.res1] < 0 && (this.treeMask[Zo.index3 + this.res1] = 0, Zo.doContinue = true), this.heights[Zo.index3 + 1 + this.res1] < 0 && (this.treeMask[Zo.index3 + 1 + this.res1] = 0, Zo.doContinue = true), !Zo.doContinue)) {
           if (this.grads[Zo.index] > 0.2) {
             this.treeMask[Zo.index3] = 0;

@@ -148,7 +148,10 @@ integration map are in
 - **Guided worlds** — a guided world with its own lane table (`?world=test:lanes`, see
   [`API.md`](API.md#guided-worlds-preview)) sets the lanes and speed limits of every road
   node. The **road lanes** panel is then read-only and `LaneRoads.locked()` names the world;
-  changes made through the API are stored for roads without a table.
+  changes made through the API are stored for roads without a table. A world can also
+  decorate its own roadside, zone by zone (`?world=test:deco`): urban, suburban, motorway
+  and industrial zones drop the engine's walls, guardrails and warning signs, and keep a
+  band beside the road free of grass and trees.
 - **Width range** — very wide carriageways (≳18 m) forced onto hilly terrain bank steeply
   and look uneven, so lane width is capped to a well-behaved range; 1+1, 2+2 and one-way
   layouts render cleanly.

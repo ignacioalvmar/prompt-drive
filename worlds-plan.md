@@ -1,6 +1,6 @@
 # Worlds plan — highway, suburban, urban and OpenStreetMap map worlds
 
-**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 onward not started.
+**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 onward not started.
 **Audience:** AI coding agents implementing and verifying the work packages in §6. Every claim is anchored to a file (and line where load-bearing). `D` = `src-extracted/deobfuscated.js`. Verify anchors before patching — line numbers drift.
 
 Companion docs: [`AGENTS.md`](AGENTS.md) (build pipeline, extension pattern, engine symbol map), [`API.md`](API.md) (integration API), [`docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md`](docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md) (content packs; names `wgs84` / OSM as the future extension point).
@@ -133,7 +133,7 @@ Helpers `WR_on()`, `WR_steer(k)`, `WR_stamp(node)` … are injected once (typeof
 | **S2 origin** | `getOriginPose(e = 0) {` (D:16334); `a: Math.PI / 2,` (D:13877) | Plan origin and heading. Also avoids `while (n < 20 || o > 0.5)`, which never ends on low terrain. First 6 steers must be 0 (the car spawns at head + 5) |
 | **S3 stamps** | After `laneStampNode(i);` (D:14386) and `laneStampNode(si.head);` (D:13890); early return in `laneRestampAhead` (D:3110) | `WR_stamp(node)` may set `w`, lane fields, `vmax`, `lWallDist` / `rWallDist`, decoration flags, road class, junction flag, edge id. Map worlds lock lanes (`lanes` returns `world_controlled`); synthetic kinds just set the default `LaneRoads` intent. *Done in WP5* (Appendix H) for the lane fields, `w` and `vmax`: any world with a lane table locks lanes, and `laneSync` (D:3036) also ignores the stored intent there, so the global half-width `Yt` stays the topography's |
 | **S4 terrain** | `this.heightmap = new wi(e, Vs.topography[s].heightmap);` + `bt(…)` + `Vt(…)` (D:10693-10705) | Build the heightmap, smooth window and road width from the world's terrain profile (`WR_terrain`) instead of the topography's. *Done in WP4 as parameter substitution* (Appendix G): the heightmap is a pure function of (seed, parameters), so no wrapper is needed yet. A wrapper (O(1), allocation-free, above 6 m near the road) comes with DEM or river carving |
-| **S5 decoration** | Walls D:6030-6069; `addObject` D:6346; flatten D:3600 and D:3717-3728; near trees D:9426; grass / bushes D:9495; far trees D:10322; cat's eyes D:10908 | Per-node flags, apron (flatten) width, `veg(x, z)` returning 0 none / 1 grass only / 3 all. Called about 7k times per second: band rule from a corridor spatial hash |
+| **S5 decoration** | Walls D:6030-6069; `addObject` D:6346; flatten D:3600 and D:3717-3728; near trees D:9426; grass / bushes D:9495; far trees D:10322; cat's eyes D:10908 | Per-node flags, apron (flatten) width, `veg(x, z)` returning 0 none / 1 grass only / 3 all. Called about 7k times per second: band rule from a corridor spatial hash. *Done in WP6* (Appendix I) as a per-node profile (`node.wrDeco`) from a decoration table, gates at each placement site, and a 10 m clear raster for far terrain. The apron moves to WP8 |
 | **S6 keys** | `getConfigKey() {` (D:13329) and `src/api/PromptDriveApi.js:487-500` | Append `WorldRoads.progressSuffix()`; rural has no suffix. Gate `checkRecordBreak` (D:17465) in world mode |
 | **S7 lifecycle** | Beside `trafficTick` (D:20948); `pregenerate` (D:20586) | `_engineAttach(handles)` lazily from the per-frame tick once `si.vehicleNode` exists (the `RoadTraffic` pattern, not the bridge attach), `_engineUpdate(dt)` every frame, `_engineReset()` on regenerate. Only called while a guided world is active |
 
@@ -287,10 +287,10 @@ Sizes are T-shirt sizes. Every WP ends with `npm run build`, the tests, and the 
 - **Files (new):** `packages/world-plan/src/stamps.js`, `packages/world-plan/test/stamps.test.js`. **Modified:** `scripts/build-main.js`, `scripts/build-world.js`, `src/world/{registry,WorldRoads}.js`, `src/traffic/{TrafficManager,config}.js`, `src/lanes/{LaneRoads,LanePanel,config}.js`, `src/api/PromptDriveApi.js`, `test/world/facade.test.js`, `index.html`. **Depends on:** WP3.
 - **Acceptance:** a 2-to-4-lane taper mid-route survives a lane-config change; lane metrics and traffic spawns match the per-node stamps; autopilot holds its lane through a 3-node 90° turn.
 
-### WP6 — Decoration gates — **M**
+### WP6 — Decoration gates — **M** — done (I)
 
 - **Goal:** S5.
-- **Depends on:** WP5.
+- **Files (new):** `packages/world-plan/src/deco.js`, `packages/world-plan/test/deco.test.js`. **Modified:** `scripts/build-main.js`, `scripts/build-world.js`, `packages/world-plan/index.js`, `src/world/{registry,WorldRoads}.js`, `test/world/facade.test.js`, `index.html`. **Depends on:** WP5.
 - **Acceptance:** an urban flag gives zero walls, signs, trees and grass inside the footprint; rural worlds are unchanged.
 - **Note from WP5:** drystone walls (`getDistFromGradient` = `Yt + 1`, D:6151), their caps (`Yt + 1.1`, D:6114) and the wall segment distance (`Lo = Yt + 1.25`, fixed at 4.25 m when the module loads, D:9775) use the global half-width, not the node's `w`. On a stamped section wider than the topography's road (a 2+2 at 6.4 m) a drystone wall would stand inside the carriageway, and traffic clamps to `rWallDist`. A check after loading `test:lanes` found no drystone segment near the car, but walls were not watched during the drives. The same holds for rural multi-lane roads today. S5 must place walls from the node's `w`.
 
@@ -302,7 +302,7 @@ Sizes are T-shirt sizes. Every WP ends with `npm run build`, the tests, and the 
 
 ### WP8 — Scenery base — **M**
 
-- **Goal:** resolver, environment binding, streaming, kerbs and sidewalks.
+- **Goal:** resolver, environment binding, streaming, kerbs and sidewalks; the apron (a flattened verge wider than the engine's, moved here from S5, I.3).
 - **Files (new):** `src/world/scenery/{three,env,geom,rng,kits,build-ground,Scenery}.js`. **Depends on:** WP5, WP6.
 - **Acceptance:** a test box is lit at midday, near-black at night, shows the headlight cone within 80 m and fogs out; continuous kerb 300 m ahead with no gap over 2 cm in bends; no grass through pavement; +≤ 8 draw calls; five regenerations return the geometry count to baseline.
 
@@ -572,7 +572,7 @@ The threshold at LOD 2 lies between 25 and 64 nodes, consistent with `Gt + Bt` =
 1. **WP3, S6 is not optional.** A spike drive saves its progress under the rural key (`<seed>_Hills_normal_node`). The next rural load on that seed resumes mid-road and `content.map.check()` returns `map_start_offset`. Until S6 lands, clear that key after using the development switch.
 2. **WP4 gates Milestone A** (E.7). §7 and WP10 are updated.
 3. **WP5:** the autopilot already slows for curvature, so per-node `vmax` is for speed limits, not for turn safety. *Confirmed in WP5* (H.3): the curvature target already holds the car under the 2+2 section's limit, which binds only ahead of a lower one.
-4. **WP6:** the engine places chevrons and guardrails on tight turns on its own. The decoration gate must cover them in urban worlds.
+4. **WP6:** the engine places chevrons and guardrails on tight turns on its own. The decoration gate must cover them in urban worlds. *Done:* chevrons are warning signs and guardrails are road walls, both gated per zone (I.2).
 5. **WP8:** `ps` / `ns` exist only for about 110 nodes ahead of the car at LOD 2 (`wt`). Scenery that needs the smooth centreline farther out evaluates the spline from `packages/world-plan`.
 6. **WP5:** `LaneRoads.set` on a live road clamps to ±1 lane per direction per apply. World stamps must not go through the live setter. *Done in WP5:* stamps are written by `WR_stamp` straight onto each new node; `LaneRoads` only stores intent while a world with a lane table runs.
 7. **WP1:** `scripts/build-main.js` now has a `replaceUnique` helper (throws unless the anchor matches exactly once). The WP0 patches use it; WP1 moves the older patches onto it. *Done in WP1:* the strict helper is `replaceOnce` in `scripts/lib/replace-once.js` and every patch uses it (Appendix F.1).
@@ -783,7 +783,7 @@ Done on 2026-12-03, same harness and settings as Appendix E (seed `3b2f86cd`).
 - Rural `LaneRoads` tapers with traffic. The edge hold and zip merge apply there too but ran only on `test:lanes`.
 - One-way layouts (backward 0), and an oncoming side that ends (`laneEnded` recycling).
 - Deviation in the 4→2 and 2+1 tapers with the interpolated metric. The 2→4 taper was re-driven after the fix (H.2.6); the others were measured with the stepped metric (within 0.51 m, steps included).
-- Drystone walls on stamped wide sections (WP6 note).
+- Drystone walls on stamped wide sections (WP6 note). *Done in WP6* (I.1, I.2).
 - A manual driver: `vmax` is a target for the autopilot and traffic, not a governor. Telemetry exposure is WP7 (`road.maxspeedKmh`).
 - Load and frame time. The stamp lookup is a binary search per new node.
 
@@ -792,3 +792,85 @@ Done on 2026-12-03, same harness and settings as Appendix E (seed `3b2f86cd`).
 - A drive saves `<seed>_Hills_normal_world-test-lanes_node`, and the next load restores the car there. Clear it between drives.
 - `RoadTraffic.set` applies on reload.
 - `content.map.apply()` changes the stored seed, scene, topography and start node. Restore them after the check.
+
+## Appendix I — WP6 results
+
+Done on 2026-12-03, same harness and settings as Appendix E (seed `3b2f86cd`).
+
+### I.1 What changed
+
+**Decoration tables** (`packages/world-plan/src/deco.js`, bundled into `world.js` after `stamps.js`, no imports):
+
+- A world may carry `deco: [[count, profile], …]`, run-length over nodes like the lane table. The last segment runs on into the run-out. A profile says what the engine may put beside the road; distances are metres outside the carriageway edge (the node's `w`):
+
+  | Profile | Walls, fences, guardrails, caps, end markers, drystone | Warning signs (turn, gradient, chevron) | Grass and bushes from | Trees and field walls from |
+  | --- | --- | --- | --- | --- |
+  | `rural` | yes | yes | 0 | 0 |
+  | `motorway` | no | no | 1.5 | 10 |
+  | `suburban` | no | no | 12 | 45 |
+  | `urban` | no | no | 25 | 120 |
+  | `industrial` | no | no | 20 | 80 |
+
+- `checkDecoSegments` (canonical copy or `bad_deco`), `compileDeco`, `decoAt(compiled, k)` (binary search; one shared frozen profile object per profile, so a node keeps a reference without allocating), `isNativeDeco`.
+- `createClearRaster(cell)`: 10 m cells, each remembering the newest node that cleared it. `add(seg)` clears every cell that may lie in the segment's slab between its two node normal lines (centre at most half a diagonal outside either line) and within `w + trees` of the segment (plus half a diagonal). The band is never smaller than the profile's and spills at most half a diagonal into the next zone. Also `clearedAt(x, z)`, `prune(minNode)`, `clear()`.
+- `packages/world-plan/test/deco.test.js` (8 tests): profiles, validation, lookups, the raster band both ways, slab clipping against round caps, pruning, bad input, and a zone band through an 80° turn on `runCorridor` geometry (footprint ⇒ cleared; cleared ⇒ within two half-diagonals of a zone slab).
+
+**Registry and facade** (`src/world/`):
+
+- String form: `;deco:<count>x<profile>,…` after the steer table, with or without `;lanes:`, each once, in either order. A custom world's id hashes the decoration table too; a table without one keeps its WP5 id.
+- Built-in `test:deco` (702 nodes): rural 0-159 (2+2 at 3.2 m), urban 160-379 (2+2), suburban 380-519 (1+1), rural from 520 (1+1). Each zone has an 80° turn in 2 nodes at the steer cap 1.5, where the engine puts up chevrons: 81-82 right, 241-242 left, 431-432 right, 561-562 left.
+- Errors: `bad_deco` for an invalid table; `bad_config` for `deco` on rural or on a built-in table.
+- `WorldRoads.deco()`, `decoAt(k)`, `clearAt(x, z)`; `active().deco`; `list()` gives `decoProfiles` and marks test tables with `deco`; `live().clearCells`. Engine contract: `_deco()`, `_decoAt(k)`, `_decoNode(node)` (adds the segment two nodes back, whose normals are final, to the raster, and returns the node's profile), `_clearAt(x, z)`. Every 100 nodes the car prunes cells last cleared more than 300 nodes behind it. The raster is a pure function of the road, so an engine reset that rebuilds the same road needs no clear.
+
+**Engine** (seam S5, `scripts/build-main.js`). Every gate runs only when the world has a decoration table (`WR_decoC()`, fixed for a page); on the rural road and on guided worlds without a table the engine decorates as before.
+
+- `WR_stamp` also sets `node.wrDeco` (the shared profile, or `null`).
+- Roadside objects: `addObject` drops `WarningSign` where the zone's `signs` is false, and `WallCap` / `VergeMarker` where its `walls` is false. Bridge supports stay.
+- Road walls (Hills wall controller): `addLeftSegment` / `addRightSegment` trim each segment to the first run of nodes whose zone allows walls (a trimmed copy, so the generator's own record is untouched) and drop it if less than one node is left. This covers guardrails and fences, including those the engine puts on tight turns.
+- Drystone: the marks where field walls meet the road (`dswl` / `dswr`) are not set on nodes whose zone has no walls, so the drystone generator places no run and no cap there.
+- Near terrain cells: once per vertex, `WR_vegNear` stores a level in `cell.wrVeg` (0 nothing, 1 grass only, 3 grass and trees). Grass placement (`placeGrassRow`) skips level 0, and the near tree mask is 0 below level 3. Near trees and the trees at wall ends ask `WR_nearTreeOk` for their own position.
+- Far trees (`computeTreeRow`, one 10 m cell at a time) and field walls ask the clear raster. A cleared tree cell gets no trees; a field-wall vertex in a cleared cell is treated like one by water (no wall), and the near field wall there is skipped.
+- Walls from the node's `w`, in every guided world (`WR_onC()`, with or without a table): drystone distance `w + 1` (native `Yt + 1`), caps `w + 1.1`, drystone marks and field-wall ends `w + 1.25` (native `Lo = Yt + 1.25`), and a road wall's collision distance at least `w + Ut` (0.4 m, `WR_wallMag`), the rule `laneRestampAhead` applies on the rural road. The rural road keeps `Yt` and `Lo`.
+
+### I.2 Verification in the browser
+
+| Check | Result |
+| --- | --- |
+| No walls, signs or drystone in urban and suburban zones | **Pass.** Autopilot over `test:deco` nodes 5-717, and again over 145-560: 0 roadside objects, 0 wall segments and 0 drystone marks on all 220 urban and 140 suburban nodes, including the 80° turns at 241-242 and 431-432 |
+| Rural zones keep the engine's decoration | **Pass.** First drive, both rural zones (turns at 81-82 and 561-562): 8 warning signs, 2 verge markers and 2 wall caps; road walls of two types (engine types 0 and 2); right walls on 11 nodes, left on 2, drystone on 10. The re-run over 500-560 alone (the rural 1+1 from node 520): 4 warning signs, 1 verge marker, 2 wall caps, walls of types 0 and 2 |
+| Walls stand outside the node's carriageway | **Pass.** Every node with a wall in those drives: wall distance ≥ `w + 0.4` m (0 nodes closer, on the 2+2 at `w` = 6.4 m and on the 1+1) |
+| No trees or grass inside the bands | **Pass.** Every visible tree and grass or bush instance was surveyed (world position from the instance matrices; owner segment by the engine's slab rule): 24 surveys over nodes 145-490 and 8 over 500-556. Tolerance 0.5 m; 0 instances inside their zone's band. Closest: urban trees 123.9 m (band 120), urban grass 134.6 m (band 25); suburban trees 51.4 m (band 45; 79.0 m just before the suburban/rural line), suburban grass 12.16 m (band 12); rural trees 2 m and grass 0.05 m, as the engine places them |
+| Zone lines | **Pass.** Rural/urban (160), urban/suburban (380) and suburban/rural (520) crossed with 0 violations. The rural zone after 520 has its grass back at 0.05 m from the edge |
+| Driving | **Pass.** 0 off-road frames apart from one spawn sample after a reload (offset 0 before the car is placed), no NaN, no wrong-way frame. Mean lateral offset: urban 2+2 −1.60 m (ego lane centre −1.6), suburban 1+1 −1.50 m, rural 1+1 −1.50 m |
+| Rural unchanged | **Pass.** `?world=rural` at load (head 0, tail 2001), nodes 5-2000: SHA-256 of `x, z, a` (`24000b3cac852576…`) and of `y` (`4a9946d1c59a468d…`) identical to WP4 and WP5; no node has `wrDeco`, `active().deco` is false. Seed `b4e6eba7`: `content.map.check('synth-town-01', '2026.11')` → `{ ok: true }` |
+| Build and tests | `npm run build` (only `world.js` and the main bundle change); `test:world` 62 (8 new decoration tests, 4 new facade tests), `test:build` 6, `test:content` 35, all pass |
+
+### I.3 Changes from the plan, and what verification found
+
+1. **The apron moved to WP8.** S5 listed an apron (a flattened verge wider than the engine's, D:3600 / D:3717). Nothing stands on it until WP8 brings kerbs, pavements and buildings, and its width comes from the WP8 kit table. Changing the flatten now would change the terrain mesh and the physics ground for no visible gain. Until then the cleared ground is the engine's own terrain, without walls, signs or vegetation.
+2. **The `veg(x, z)` mask has two parts.** Near the road the gate is exact for each grass vertex and tree: it uses the engine's own projection and is stored as one byte per cell vertex. Farther out it is the 10 m raster the facade fills as nodes are created. A single function of `(x, z)` would have to project every point onto the road again, which the engine's near cells already do.
+3. **Zone ownership follows the engine.** A point belongs to the segment whose two node normal lines bracket it, and that segment to the zone of its first node. The first raster gave each segment round caps, which spilled each zone's band about 130 m back into the previous zone at the urban line. Every segment is now clipped at both node normal lines.
+4. **Grass jitter.** The engine moves each grass blade up to 0.5 m per axis from its vertex. The first build left blades up to 0.71 m inside the band. The grass gate now widens the band by √½ m, and a vertex within that distance of a zone line takes the stricter zone.
+5. **Tight turns.** On the inside of a 2-node 80° turn the node normals cross, and the engine's distance (`ii`) comes out up to about 1 m too large; grass sat 0.4 m inside the band there. The gates take the smaller of that and the distance to the chords of the two segments on either side (`WR_edgeNear`). This only ever makes a gate stricter.
+6. **Walls follow `w` in every guided world**, not only in decorated zones (the WP5 note in H.4). On a stamped 2+2 (`w` = 6.4 m) on `gentle` ground (`Yt` = 3 m), drystone stood at 4 m, inside the carriageway; it now stands at 7.4 m.
+7. **Signs and walls are separate flags**, so a later profile can keep chevrons without guardrails, or the reverse. Every non-rural profile drops both today.
+
+### I.4 Not verified
+
+- Screenshots. The gates were checked from the scene graph and the instance matrices, not looked at.
+- The `motorway` and `industrial` profiles: unit tests only; no built-in table uses them.
+- Field walls. They share the raster with far trees, which the surveys covered, but field-wall vertices in cleared cells were not counted.
+- Traffic in decorated zones, where no road wall bounds the carriageway (traffic clamps to `rWallDist` where there is one).
+- Load and frame time. Single loads only (`test:deco`: 3.6 s; `?world=rural`: 4.3-4.6 s with the harness pump). The near gate runs once per cell vertex; the raster scans about 800 cells per new node in an urban zone.
+- An engine reset in the middle of a decorated drive.
+
+### I.5 Pre-existing findings (not WP6)
+
+1. **Far trees on the carriageway.** Far-tile tree instances stand on the road, mostly 450-600 m ahead of the car. On `?world=rural`, with no table, a drive over nodes 5-126 counted 78, up to 2.9 m inside the edge at nodes 60-75, one of them at the car's own node. The same showed on `test:lanes` and in the rural zone of `test:deco`. They are absent at load, and the far-tree shader has no distance cull. Whether fog or the near terrain hides them was not checked.
+2. **Left wall sign on the rural road.** `laneRestampAhead` (D:3131) sets `lWallDist = -(node.w + Ut)` when a lane change widens the road past a left wall. Every generator stores the left distance as a positive magnitude (`-e.distance` of a segment built with `side = −1`, D:7461), and physics reads it as one (`a.d - lWallDist`, D:15166-15172). With the negative value the left wall at those nodes stops colliding. Guided worlds return early from `laneRestampAhead` and are not affected.
+
+### I.6 Harness notes
+
+- A saved-progress key set before a reload is overwritten when the page unloads. Set it from a `pagehide` / `beforeunload` listener added after the game's.
+- The rural hashes are taken when loading completes (head 0, tail 2001). Once the pump runs on, the tail grows to 2005 and node heights near the old tail change, so pause the pump on "Loading complete" before hashing.
+- The wall controller's staged segment lists can hold entries without a start node; skip them when sampling.

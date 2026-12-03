@@ -14,6 +14,7 @@ const root = path.join(__dirname, '..');
 const files = [
   'packages/world-plan/src/terrain.js',
   'packages/world-plan/src/stamps.js',
+  'packages/world-plan/src/deco.js',
   'src/world/registry.js',
   'src/world/store.js',
   'src/world/WorldRoads.js',

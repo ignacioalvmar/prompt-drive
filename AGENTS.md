@@ -85,11 +85,16 @@ topography's terrain parameters with its own profile (seam S4), so the road
 never meets water or steep ground. A world with a lane table (seam S3) stamps
 every node's lanes, width and speed limit (`vmax`, m/s) itself: the engine then
 ignores the `LaneRoads` intent, and the API answers `world_controlled` for
-lanes. `packages/world-plan/` holds the pure math (recurrence, WGS84
-projection, terrain profiles, lane stamps) shared by tools and tests: plain ES
-modules, no dependencies, no I/O. `scripts/build-world.js` also bundles
-`packages/world-plan/src/terrain.js` and `stamps.js` into `world.js`, so keep
-those files free of imports. `stamps.js` reproduces the engine's `laneSync` /
+lanes. A world with a decoration table (seam S5) marks every node with its
+zone's profile (`node.wrDeco`), and gates in the engine drop walls, signs,
+grass and trees there; far terrain asks a 10 m clear raster that `WorldRoads`
+fills as nodes are created. `packages/world-plan/` holds the pure math
+(recurrence, WGS84 projection, terrain profiles, lane stamps, decoration
+profiles and raster) shared by tools and tests: plain ES modules, no
+dependencies, no I/O. `scripts/build-world.js` also bundles
+`packages/world-plan/src/terrain.js`, `stamps.js` and `deco.js` into
+`world.js`, in one scope with `src/world/`, so keep those files free of
+imports and their top-level names distinct. `stamps.js` reproduces the engine's `laneSync` /
 `laneRestampAhead` math bit for bit; its test compares the two, so change both
 together. The engine seams (`WR_*` helpers and the patches after
 them in `build-main.js`) must leave the rural path byte-identical: with no
