@@ -1390,6 +1390,58 @@ src = replaceOnce(
 );
 
 // ---------------------------------------------------------------------------
+// Off-world (Planet) scene removed. Its meshes and textures (marsrock.obj,
+// marsmarker.obj, marsbarrier.obj, earthrise.webp, mars_*/venus_*/moon_*
+// textures, road_offworld.webp, ...) were never shipped in static/media/, so
+// its asset loader waits forever and the engine shows "Critical Error"
+// (LOAD ERROR: Stuck at progress scene). The choice is saved, and the error
+// screen's reload only changes the seed, so every later load failed too.
+// Hills is the only scene: the menu no longer offers Off-world, a stored
+// Planet falls back to Hills on load, and a live switch to Planet is refused.
+// Map selection is redone by the worlds plan (worlds-plan.md WP7).
+// ---------------------------------------------------------------------------
+
+// --- Patch: the scene menu offers Hills only. ---
+src = replaceOnce(
+  src,
+  `            options: ["HILLS", "OFF-WORLD"],
+            bgs: [Ap, yp],`,
+  `            options: ["HILLS"],
+            bgs: [Ap],`,
+  'scene menu without Off-world',
+);
+
+// --- Patch: a stored Planet scene loads as Hills (and is saved as Hills), so a
+// browser stuck in the Off-world crash loop recovers on its next load. ---
+src = replaceOnce(
+  src,
+  `          if (!(e in yh)) {
+            console.warn("Loaded unrecognsied scene name " + e + ", restoring default");`,
+  `          if (e === "Planet") {
+            console.warn("SceneConfig: the Off-world (Planet) scene is unavailable (its assets are not shipped); loading Hills");
+            e = Ch.sceneName;
+          } else if (!(e in yh)) {
+            console.warn("Loaded unrecognsied scene name " + e + ", restoring default");`,
+  'stored Planet scene loads as Hills',
+);
+
+// --- Patch: refuse a live switch to Planet from any other path. ---
+src = replaceOnce(
+  src,
+  `    set(e, t, i = false) {
+      if (i || !d.value) {
+        if (e == "verticalFov") {`,
+  `    set(e, t, i = false) {
+      if (e == "sceneName" && t === "Planet") {
+        console.warn("SceneConfig: the Off-world (Planet) scene is unavailable (its assets are not shipped); staying on " + this.value.sceneName);
+        return;
+      }
+      if (i || !d.value) {
+        if (e == "verticalFov") {`,
+  'refuse a switch to Planet',
+);
+
+// ---------------------------------------------------------------------------
 // Guided worlds (window.WorldRoads, src/world/ -> static/js/world.js).
 // See worlds-plan.md §4.3. The engine keeps its single linked-list road; when
 // a world is active the midline generator takes its steering scalar from

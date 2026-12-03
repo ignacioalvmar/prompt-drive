@@ -26,8 +26,10 @@ const FieldType = {
 
 // Topography + scene enums taken verbatim from the engine (deobfuscated.js:13041,
 // :13057). Skins/weathers are per-scene and discovered at runtime from the
-// engine's sceneMeta, so they are not hard-coded here.
-const SCENES = ['Hills', 'Planet'];
+// engine's sceneMeta, so they are not hard-coded here. The engine also has an
+// Off-world scene ('Planet'), but its assets are not shipped in static/media/
+// and loading it hangs, so it is not offered (scripts/build-main.js).
+const SCENES = ['Hills'];
 const TOPOGRAPHIES = ['straight', 'casual', 'easy', 'normal', 'hard'];
 const DRIVE_MODES = ['AWD', 'FWD', 'RWD'];
 const INPUT_MODES = ['keyboard', 'mouse', 'gamepad'];

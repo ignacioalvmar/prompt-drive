@@ -13713,6 +13713,10 @@
       return this.sceneMeta;
     }
     set(e, t, i = false) {
+      if (e == "sceneName" && t === "Planet") {
+        console.warn("SceneConfig: the Off-world (Planet) scene is unavailable (its assets are not shipped); staying on " + this.value.sceneName);
+        return;
+      }
       if (i || !d.value) {
         if (e == "verticalFov") {
           Ct = t;
@@ -13731,7 +13735,10 @@
       for (t in this.value) {
         e = window.localStorage.getItem(Dh[t]) || Ch[t];
         if (t == "sceneName") {
-          if (!(e in yh)) {
+          if (e === "Planet") {
+            console.warn("SceneConfig: the Off-world (Planet) scene is unavailable (its assets are not shipped); loading Hills");
+            e = Ch.sceneName;
+          } else if (!(e in yh)) {
             console.warn("Loaded unrecognsied scene name " + e + ", restoring default");
             e = Ch.sceneName;
           }
@@ -23000,8 +23007,8 @@
             },
             children: "scene"
           }), Object(vc.jsx)(Rp, {
-            options: ["HILLS", "OFF-WORLD"],
-            bgs: [Ap, yp],
+            options: ["HILLS"],
+            bgs: [Ap],
             selectedIndex: Ih.indexOf(v),
             onSelectIndex: e => {
               if (e < 2) {

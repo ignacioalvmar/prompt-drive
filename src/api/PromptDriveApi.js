@@ -718,6 +718,7 @@ const PromptDrive = {
       if (meta && meta.scenes) {
         const scenes = {};
         for (const name in meta.scenes) {
+          if (SCENES.indexOf(name) < 0) continue; // e.g. Planet: assets not shipped
           scenes[name] = {
             topography: meta.scenes[name].topography,
             skins: meta.scenes[name].skins,

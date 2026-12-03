@@ -202,13 +202,12 @@ descriptors plus the API field table, so it survives content additions.
   version: "1.0",
   fields: {
     "vehicle.gripFactor": { type:"float", class:"both", min:0.25, max:3, step:0.01, desc:"…" },
-    "scene.sceneName":     { type:"enum",  class:"static", values:["Hills","Planet"], desc:"…" },
+    "scene.sceneName":     { type:"enum",  class:"static", values:["Hills"], desc:"…" },
     …
   },
   // runtime-discovered, when the sim is live:
   scenes: {
-    Hills:  { topography:[…], skins:[…], skinWeathers:{ summer:[…], winter:[…] } },
-    Planet: { … }
+    Hills:  { topography:[…], skins:[…], skinWeathers:{ summer:[…], winter:[…] } }
   }
 }
 ```
@@ -286,8 +285,8 @@ recommended replacement for the old opaque `scene.weatherIndex`, which conflated
 time of day and weather in one flat list. Under the hood they desugar to the
 engine's `skin` + `weatherIndex` (on the Hills scene, `weatherIndex = timeIdx*4 +
 weatherIdx`); `scene.skin` / `scene.weatherIndex` remain for advanced use.
-Caveats: the three axes apply fully to the **Hills** scene (Planet keeps raw
-skin/weatherIndex); `fog` has no dedicated engine preset, so it is synthesized as
+Caveats: the three axes apply to the **Hills** scene (the only scene offered;
+see `scene.sceneName`); `fog` has no dedicated engine preset, so it is synthesized as
 thick haze (tightened fog distance) on top of the chosen time of day; and `rain`
 is conveyed by overcast light + wet haze + rain audio (the engine has no rain
 particle mesh), while `snow` shows falling snow. `seasons()`, `timesOfDay()` and
@@ -460,7 +459,7 @@ PromptDrive.wheel.captureButton('weatherNext'); // bind the next pressed button
 - **Atmosphere buttons**: `weatherNext/Prev` and `timeNext/Prev` step one axis
   by name (clear → rain → snow → fog, morning → midday → dusk → night,
   wrapping) through `dynamic.weather` / `dynamic.timeOfDay`, leaving the other
-  axes untouched. They act on the Hills scene only (no-op on Planet).
+  axes untouched.
   `skinNext/Prev` cycle the season.
 - **Live buttons**: `wheel.state().value.buttons[i].pressed` is the raw
   per-button state (the test console shows it as a live chip row); every bound
@@ -909,7 +908,7 @@ Every field addressable via `get`/`set`, with its class. **S** = static (needs
 | --- | --- | --- | --- |
 | `scene.seed` | string | **S** | any seed string; change reloads |
 | `scene.startNode` | integer | **S** | ≥ 0. Without it the sim resumes where the last drive on the same seed/scene/topography stopped (saved per map in localStorage). |
-| `scene.sceneName` | enum | **S** | `Hills`, `Planet` |
+| `scene.sceneName` | enum | **S** | `Hills`. The engine's Off-world scene (`Planet`) is not offered: its assets are not shipped in `static/media/` and loading it hangs. `Planet` returns `bad_value`, and a stored `Planet` loads as `Hills`. |
 | `scene.topography` | enum | **S** | `straight`, `casual`, `easy`, `normal`, `hard` |
 | `scene.season` | enum | **S+D** | `spring`, `summer`, `fall`, `winter` (Hills). The palette/skin. |
 | `scene.timeOfDay` | enum | **S+D** | `morning`, `midday`, `dusk`, `night` (Hills). Independent of weather. |
@@ -1171,8 +1170,7 @@ worlds arrive later, and so does the `world.*` config domain on
 - **Terrain:** a guided world brings its own ground. Every guided kind uses
   the `gentle` profile: rolling ground about 30-70 m high, with no water, sea
   walls or bridges, and road grades under 8 % (about 4 % typical). The
-  `scene.topography` setting is ignored while a guided world is active on the
-  Hills scene; the Planet scene keeps its own terrain.
+  `scene.topography` setting is ignored while a guided world is active.
 - **Behaviour:** the steer table ends in an endless straight run-out;
   `routeEnd` fires once when the car reaches the last table node. Saved
   progress is kept per world (`<seed>_<scene>_<topo>_world-<id>_node`), and

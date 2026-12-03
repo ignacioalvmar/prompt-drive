@@ -9,7 +9,7 @@ Companion docs: [`AGENTS.md`](AGENTS.md) (build pipeline, extension pattern, eng
 
 ## 1. Purpose & scope
 
-Prompt Drive generates one kind of world: a single endless rural road (Hills / Planet) grown node by node from a seeded heightmap. This plan adds
+Prompt Drive generates one kind of world: a single endless rural road (Hills; the engine's Off-world scene is not offered, §4.4) grown node by node from a seeded heightmap. This plan adds
 
 1. **synthetic highway, suburban and urban worlds**, endless and seeded like the rural ones, and
 2. **map worlds** built from an OpenStreetMap extract, so the generated road follows a real layout and the surroundings follow real building footprints and land use (first target: Ingolstadt, Germany).
@@ -146,7 +146,9 @@ First-party changes that go with S3: the metrics patch reads `vehicleNode.laneEg
 - `PromptDrive.world = { get, set, apply, list, info, position, toLocal, toWgs84 }`. It must not duplicate `PromptDrive.content.map.*` (`src/content/VehicleContent.js:115-158`). Events: `worldReady`, `worldError`, `worldEdge`, `worldRouteEnd`.
 - Telemetry gains `road = { node, edge, name, maxspeedKmh, junction, lat, lon }`.
 - Query params `?world=` and `?map=`, persisted like `?seed` / `?topo`.
-- Panel: `src/world/WorldPanel.js`, injected like `src/lanes/LanePanel.js`.
+- Panel: `src/world/WorldPanel.js`, injected like `src/lanes/LanePanel.js`. It replaces the engine's scene menu (scene, road complexity, seed) as the place to pick a world.
+- **Hills is the only scene.** The engine's Off-world scene (`Planet`) was removed on 2026-12-03: its meshes and textures (`marsrock.obj`, `marsmarker.obj`, `marsbarrier.obj`, `earthrise.webp`, the `mars_*` / `venus_*` / `moon_*` textures, `road_offworld.webp`, …) are not in `static/media/`, so its loader waited forever and the engine showed "Critical Error" (`LOAD ERROR: Stuck at progress scene, 0.32`). The choice was saved and the error screen's reload only changes the seed, so every later load failed too. `scripts/build-main.js` now offers Hills only in the scene menu, loads a stored `Planet` as Hills and refuses a live switch to it; `scene.sceneName` accepts `Hills` only.
+- **`api-test.html` map controls** (requested while testing WP4), on the Static tab: seed with a random-seed button, road complexity, guided world (kind, test table or custom spec, map pack), start node, a "load map now" button that applies only these fields and reloads, and a "recover" button that resets the scene and world and reloads. Recover must work while the sim shows "Critical Error": `config.set` and `config.apply` need no engine, but the console only counts the sim as connected once `get` returns a scene. Seeds should be validated at stage time (the engine rejects empty seeds and seeds containing `?` or a space).
 
 ### 4.5 Data
 
@@ -295,7 +297,7 @@ Sizes are T-shirt sizes. Every WP ends with `npm run build`, the tests, and the 
 
 - **Goal:** §4.4.
 - **Files (modified):** `src/api/config.js`, `src/api/PromptDriveApi.js`, `api-test.html`, `API.md`, `README.md`. **New:** `src/world/WorldPanel.js`. **Depends on:** WP3.
-- **Acceptance:** `PromptDrive.config.set({ 'world.kind': 'highway' })` + `apply()` loads the world; `PromptDrive.world.position()` is correct; unknown map returns `unknown_map` at stage time.
+- **Acceptance:** `PromptDrive.config.set({ 'world.kind': 'highway' })` + `apply()` loads the world; `PromptDrive.world.position()` is correct; unknown map returns `unknown_map` at stage time; the `api-test.html` map controls (§4.4) load a chosen seed and world in one click, and recover a sim stuck on "Critical Error".
 
 ### WP8 — Scenery base — **M**
 
@@ -662,7 +664,7 @@ Changes from the plan:
 - **Parameter substitution, not a wrapper.** The heightmap is a pure function of (seed, parameters), so a different parameter set is all S4 needs today. The wrapping object in §4.3 waits for DEM or river carving.
 - **One profile for every guided kind.** Urban and map worlds may move to a flatter profile when buildings arrive (WP8, WP16); the per-kind table is the switch.
 - **The smooth window stays at 7.** `nl = Math.floor(ft / 2)`, the generator's pre-roll, is computed once from the window when the engine module loads, so a profile cannot change it safely.
-- **Hills only.** The Planet scene builds its own heightmap class (`Xo`, `Fr.topography`, D:12781) and is not patched; a guided world there keeps its native terrain.
+- **Hills only.** The Planet scene builds its own heightmap class (`Xo`, `Fr.topography`, D:12781) and is not patched. Since then the Planet (Off-world) scene has been removed altogether (its assets are not shipped and its loader hangs; see §4.4), so Hills is the only scene.
 
 ### G.2 Choosing the parameters (offline)
 
@@ -708,5 +710,5 @@ Without S4 a guided road runs straight through the sea at water level (109 nodes
 Not verified:
 
 - Screenshots. Checks are numeric; how the ground looks from the car was not inspected.
-- The Planet scene with a guided world, and frame time while driving (only load CPU was measured).
+- Frame time while driving (only load CPU was measured). The Planet scene with a guided world is moot: the scene was removed later (§4.4).
 - Live nodes beyond 2,005; the offline scan covers 5,000-node corridors.
