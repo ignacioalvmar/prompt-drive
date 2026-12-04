@@ -166,6 +166,26 @@ fails on the stale file. Never commit a real Overpass response outside a
 are not bundled yet; when WP15 bundles them, the `poly` / `tri` / `pk` / `PK_`
 prefixes keep their top-level names distinct.
 
+**Routes, corridors and map chains** (WP13, worlds-plan Appendix P) are
+Node-only too: `route/` (route graph and edge-based A*: one-ways, no U-turns,
+turns up to `THETA_MAX`, validated restrictions), `corridor/reference.js`
+(lead-in, merged and filleted corners, run-out), `corridor/march.js` (the
+engine road marched along it, one quantised steer per node) and
+`corridor/route-corridor.js` (tracking and self-proximity checks, lane and
+decoration stamps per node), and `chain/chain.js` (`route.json` +
+`corridor.json`, canonical JSON, pinned to the world pack's SHA-256). Bump
+`WORLD_ROUTE_VERSION` whenever the router or corridor output for the same input
+changes; `world:check` then reports every committed map as built by an old
+router until it is rebuilt. The CLIs in `packages/world-plan/cli/` do the I/O:
+`npm run world:import -- …` (Overpass fetch with retries and a generic client
+name, or `--input`; `--keep-raw` keeps `source.osm.json`), `npm run
+world:route -- …` and `npm run world:check`, which re-imports every
+`worlds/*/*` pack that keeps its source and rebuilds every `maps/*/*` chain,
+byte for byte and offline. The committed sample is synthetic (MIT):
+`worlds/fixture-town/2026.12/` (the `town` fixture) and
+`maps/fixture-town-01/2026.12/`. Map directories without a `route.json`
+(content maps such as `synth-town-01`) are not chains and are skipped.
+
 **Script load order matters** (see `index.html`): `cluster → metrics → lanes →
 traffic → world → … → api → content → feedback → main`. The API bundle must
 load after `lanes.js` and `traffic.js` (it delegates lane changes to
@@ -231,7 +251,8 @@ than re-deriving them when possible.
 ## Build & validate
 
 There is no linter and only targeted test suites (`npm run test:content`,
-`npm run test:world`, `npm run test:build`, plain `node --test`), so
+`npm run test:world`, `npm run test:build`, plain `node --test`; `npm run
+world:check` re-derives the committed world packs and map chains), so
 **validation is: the build succeeds, the relevant suite passes, then the change
 is verified in the browser.**
 
@@ -284,6 +305,8 @@ is verified in the browser.**
 | `index.html` | Runtime entry; `<script>` load order for all bundles |
 | `src/*/` | Editable subsystem sources |
 | `packages/*/` | Shared dependency-free packages (`vehicle-content`, `world-plan`) |
+| `worlds/<id>/<ver>/` | World packs (`manifest.json`, `network.json`, `areas.json`, licence files, optional `source.osm.json`) |
+| `maps/<id>/<ver>/` | Content maps (`road-graph.json`, `slots.json`) and map chains (`route.json`, `corridor.json`) |
 | `scripts/build-*.js` | Build pipeline (one per subsystem + `build-main.js`) |
 | `scripts/lib/replace-once.js` | Strict anchored replacement used by every engine patch |
 | `src-extracted/deobfuscated.js` | Deobfuscated engine; input to `build-main.js` patches |

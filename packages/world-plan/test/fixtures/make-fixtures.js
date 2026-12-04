@@ -329,6 +329,68 @@ const BUILDERS = {
     f.road(1005, [10005, 10006], { highway: 'residential', motor_vehicle: 'private' });
     f.road(1006, [10008, 10009], { highway: 'residential', access: 'destination' });
   },
+
+  // A small town for the router and corridor tests (WP13): a 600 m grid with
+  // a one-way street, a turn restriction, a dead end, a chamfered corner, a
+  // curved road (R = 200 m drawn every 5 degrees), a service road, land-use
+  // zones and a few buildings. It is also the world of the sample map
+  // maps/fixture-town-01.
+  town(f) {
+    f.pt(11001, -300, -300);
+    f.pt(11002, -300, -150);
+    f.pt(11003, -300, 0);
+    f.pt(11004, -300, 150);
+    f.pt(11005, -300, 294);
+    f.pt(11006, -294, 300);
+    f.pt(11010, 0, 300);
+    f.pt(11011, 300, 300);
+    f.pt(11012, 500, 300);
+    f.pt(11020, -150, 0);
+    f.pt(11021, 0, 0, { highway: 'traffic_signals' });
+    f.pt(11022, 150, 0);
+    f.pt(11023, 300, 0);
+    f.pt(11030, 0, -300);
+    f.pt(11031, 300, -300);
+    f.pt(11040, -150, -100);
+    f.pt(11041, 150, -40);
+    f.road(1101, [11001, 11002, 11003, 11004, 11005], { highway: 'primary', lanes: '4', maxspeed: '50', name: 'Westring' });
+    f.road(1102, [11005, 11006, 11010, 11011, 11012], { highway: 'residential', maxspeed: '30', name: 'Nordweg' });
+    f.road(1103, [11003, 11020, 11021], { highway: 'secondary', lanes: '2', maxspeed: '50', name: 'Marktstraße' });
+    f.road(1104, [11021, 11022, 11023], { highway: 'secondary', lanes: '2', maxspeed: '50', name: 'Marktstraße' });
+    f.road(1105, [11030, 11021], { highway: 'tertiary', name: 'Mittelstraße' });
+    f.road(1106, [11021, 11010], { highway: 'tertiary', oneway: 'yes', name: 'Mittelstraße' });
+    f.road(1107, [11031, 11023, 11011], { highway: 'tertiary', maxspeed: '30', name: 'Oststraße' });
+    f.road(1108, [11001, 11030, 11031], { highway: 'residential', maxspeed: '30', name: 'Südweg' });
+    f.road(1109, [11020, 11040], { highway: 'residential', name: 'Sackgasse' });
+    f.road(1110, [11022, 11041], { highway: 'service' });
+    // Bogenstraße: a quarter circle from (300, -300) to (500, -100), then north.
+    const bogen = [11031];
+    for (let k = 1; k <= 18; k++) {
+      const a = (k * 5 * Math.PI) / 180;
+      f.pt(11100 + k, 300 + 200 * Math.sin(a), -100 - 200 * Math.cos(a));
+      bogen.push(11100 + k);
+    }
+    f.pt(11130, 500, 0);
+    f.pt(11131, 500, 150);
+    f.road(1111, bogen.concat([11130, 11131, 11012]), { highway: 'secondary', lanes: '2', maxspeed: '70', name: 'Bogenstraße' });
+    f.restriction(1190, 'no_left_turn', 1103, 11021, 1106);
+    // Zones and buildings.
+    const box = (id0, x0, n0, x1, n1) => {
+      f.pt(id0, x0, n0);
+      f.pt(id0 + 1, x1, n0);
+      f.pt(id0 + 2, x1, n1);
+      f.pt(id0 + 3, x0, n1);
+      return [id0, id0 + 1, id0 + 2, id0 + 3, id0];
+    };
+    f.area(1150, box(11500, -360, -360, -20, 360), { landuse: 'residential' });
+    f.area(1151, box(11510, 20, -60, 280, 60), { landuse: 'commercial' });
+    f.area(1152, box(11520, 320, -360, 600, 360), { landuse: 'industrial' });
+    let b = 0;
+    for (const [x, n] of [[-270, 15], [-240, 15], [-210, 15], [-270, -25], [-240, -25], [60, 15], [90, 15], [120, -25], [100, 315], [130, 315], [160, 315], [190, 315]]) {
+      f.area(1160 + b, box(11600 + 4 * b, x, n, x + 20, n + 12), { building: 'yes' });
+      b++;
+    }
+  },
 };
 
 /** Fixture names, in file order. */
@@ -338,6 +400,16 @@ export const FIXTURE_NAMES = Object.freeze(Object.keys(BUILDERS));
 export function buildFixture(name) {
   const f = fixture();
   BUILDERS[name](f);
+  return f.done();
+}
+
+/**
+ * Overpass JSON of an ad-hoc network: `build(f)` calls f.pt / f.road / ...
+ * as the builders above do. For tests that need a layout no file fixture has.
+ */
+export function buildWith(build) {
+  const f = fixture();
+  build(f);
   return f.done();
 }
 

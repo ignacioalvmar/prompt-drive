@@ -1,6 +1,6 @@
 # Worlds plan — highway, suburban, urban and OpenStreetMap map worlds
 
-**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 onward not started.
+**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 (router and corridor) done on 2026-12-04, results in Appendix P. WP14 onward not started.
 **Audience:** AI coding agents implementing and verifying the work packages in §6. Every claim is anchored to a file (and line where load-bearing). `D` = `src-extracted/deobfuscated.js`. Verify anchors before patching — line numbers drift.
 
 Companion docs: [`AGENTS.md`](AGENTS.md) (build pipeline, extension pattern, engine symbol map), [`API.md`](API.md) (integration API), [`docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md`](docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md) (content packs; names `wgs84` / OSM as the future extension point).
@@ -162,6 +162,7 @@ First-party changes that go with S3: the metrics patch reads `vehicleNode.laneEg
 - One world can serve several maps; a map is exactly one pinned chain, which is what the content layer already expects (`src/content/maps.js:40-42`).
 - The loader fails closed (blocking overlay + `worldError`); it never falls back silently.
 - *As built (WP12, O.2):* a text file's hash covers its LF-normalised text; the pack's identity is the SHA-256 of the canonical manifest, which pins every file. Maps pin a world by that id. Packs from a test fixture carry an MIT `LICENSE` instead of ODbL.
+- *As built (WP13, P.4):* `route.json` holds the request (waypoints, router options, hand) and the route found; `corridor.json` pins `route.json` by its hash and holds the start pose, the steer table as runs of `[count, round(bT·1e4)]`, lane and decoration runs, edges and junctions per node, and a report. Both are canonical JSON, so `world:check` rebuilds them byte for byte. A pack may keep its Overpass response as `source.osm.json` (not in the manifest) so it can be re-imported offline. Building exclusions come with WP16, `road-graph.json` and `slots.json` with WP17.
 
 ### 4.6 Corridor builder
 
@@ -173,6 +174,8 @@ First-party changes that go with S3: the metrics patch reads `vehicleNode.laneEg
 6. Append an endless synthetic run-out.
 
 Fillet at the minimum R = 15 m: a 60° corner sets back 8.7 m and cuts 2.3 m; 90° sets back 15 m and cuts 6.2 m; 105° sets back 19.5 m and cuts 9.6 m. At the preferred R = 20 m: 11.5 / 3.1 m, 20 / 8.3 m and 26.1 / 12.9 m. WP0 measured the autopilot within 0.6 m of its lane centre at 20 m and within 0.9 m at 15 m (Appendix E.5), so the builder uses 20 m where the junction has room and falls back to 15 m.
+
+*As built (WP13, P.3):* before filleting, kinks of one hand that are too close for R = 15 m merge into one corner (a chamfered corner, a curve drawn in short pieces), and a jog between opposite kinks is smoothed away if that moves the line at most `JOG_TOL` = 1.5 m, else rejected. Small kinks (≤ 20°) take longer fillets so drawn curves come out even. On a straight piece the march holds the straight's heading while the road is within 2 cm of it, instead of aiming every node (which made the steer chatter ±1 quantum). The road must stay within `TRACK_BOUND` = 1 m of the reference. The run-out is the facade's own: after the steer table the road runs straight; the reference has 300 m of run-out to aim along, and self-proximity is checked 320 nodes past the table.
 
 ### 4.7 OSM import rules (v1)
 
@@ -342,11 +345,12 @@ Sizes are T-shirt sizes. Every WP ends with `npm run build`, the tests, and the 
 - **Acceptance:** fixture suite green (T-junction, 4-way, small and large roundabout, one-way pair, asymmetric lanes both ways, `oneway=-1`, courtyard multipolygon, layer crossing, private access); pack round-trips; a tampered file is rejected.
 - **As built:** pure modules in `src/osm/` (query, parse, tags, network, areas, import), `src/geom/` (polygon helpers, ear-clipping triangulation) and `src/pack/` (hash, write and read). The ten fixtures are synthetic, generated by `test/fixtures/make-fixtures.js`. A 0.56 × 0.59 km box of central Ingolstadt imports in 31 ms into a 192 KB pack (O.4). Fetching and the CLI are WP13's.
 
-### WP13 — Router and corridor — **L**
+### WP13 — Router and corridor — **L** — done (P)
 
 - **Goal:** A* honouring one-ways, route validation, fillet-and-march, stamps, chain export, CLIs (`import-osm`, `build-route`, `check`).
 - **Files (new):** `packages/world-plan/src/{route,corridor,chain}/*`, `packages/world-plan/cli/*`. **Depends on:** WP12.
 - **Acceptance:** deflection × phase test stays within the tracking bound with `|bT| ≤ BT_MAX`; infeasible turns and self-proximity are rejected with clear messages; `npm run world:check` re-derives every committed map byte-identically without network access.
+- **As built:** `route/` (graph, edge-based A*), `corridor/{reference,march,route-corridor}.js`, `chain/chain.js` and three CLIs with `npm run world:import`, `world:route`, `world:check`. The tracking bound is 1 m; 2,320 single corners and 7,920 corner pairs stay within it (worst 0.64 m and 0.86 m), or are rejected with a reason. A synthetic sample (`worlds/fixture-town`, `maps/fixture-town-01`) is committed for `world:check` (P.6). On the real old-town extract, 52 routes build and their worst tracking is 0.84 m (P.7). Nothing runs in the engine yet (WP15).
 
 ### WP14 — Ingolstadt pack — **M**
 
@@ -424,8 +428,14 @@ WP12-WP13 are pure Node work and can run in parallel with WP3-WP10.
 | `RL` | 0.463 rad per unit steer | D:13628 |
 | `STEP` | 10 m (two 5 m legs) | D:13629 |
 | `BT_MAX` | 1.5 (confirmed by WP0, Appendix E.5) | Engine clamp, D:14125 |
-| `R_FILLET` | 20 m preferred, 15 m minimum (WP0, Appendix E.5) | §4.6 |
-| `THETA_MAX` | 105° (not exercised by WP0) | §4.6 |
+| `R_FILLET`, `R_FILLET_MIN` | 20 m preferred, 15 m minimum (WP0, Appendix E.5). A corner whose legs lack room for 20 m is scaled down, never below 15 m | §4.6, WP13 (P.3) |
+| `THETA_MAX` | 105°: no route turn and no merged corner may be sharper | §4.6, WP13 |
+| `TRACK_BOUND` | 1 m: largest distance of the engine road (nodes and spline) from the reference | WP13 (P.3) |
+| Corridor reference | 60 m lead-in (`CORRIDOR_LEAD`), 300 m run-out (`CORRIDOR_RUNOUT`), arcs in chords of ≤ 0.5 m and 2°; jogs smoothed up to `JOG_TOL` = 1.5 m; kinks ≤ 20° (`SMOOTH_KINK_MAX`) may take up to `SMOOTH_T` = 15 m more setback | `corridor/reference.js`, WP13 |
+| `MARCH_STRAIGHT_TOL` | 0.02 m: on a straight piece the march holds the straight's heading while the road is this close | `corridor/march.js`, WP13 |
+| Router | Turn penalty 20 m per 90°, positions snap to a vertex within 100 m (`ROUTE_DEFAULTS`); headings over 15 m of an edge | `route/`, WP13 |
+| Self-proximity, excursion | Turn-aware same-pass rule for map routes: a close pair is a return only if the road between went farther from the earlier node than `d + 1 m + 0.1·d` | `checkSelfProximity({ excursion })`, WP13 (P.3) |
+| Route stamps | Lane runs shorter than `LANE_RAMP` and decoration runs shorter than 8 nodes (`DECO_MIN_RUN`) fold into the run before; ≥ 3 buildings within 50 m make an unzoned street urban | `corridor/route-corridor.js`, WP13 |
 | `mt` | 2000 nodes look-ahead | D:2866-2916 |
 | Self-proximity, hard | < 40 m apart needs ≥ 120 nodes along the route | `Gt + Bt + 30` at LOD 4. WP0 bracketed the LOD 2 threshold between 25 and 64 nodes (`Gt + Bt` = 50) |
 | Self-proximity, cosmetic | < 70 m apart needs ≥ 320 nodes | `Lt + Bt + 30` at LOD 4. Not exercised by WP0 |
@@ -1435,3 +1445,138 @@ At this density, a 3 × 3 km pack of central Ingolstadt (27 times the area) woul
 - **Zones that reach past the box are kept whole.** A large land-use relation can extend far outside the pack's box. Nothing clips it.
 - **Self-intersecting footprints** fail the triangulation check and are dropped, counted as `triangulation_<reason>`. The real extract had none.
 - **The 0.1° box cap was not tried against Overpass's limits.** A 3 × 3 km box is about 0.027° × 0.041°.
+
+---
+
+## Appendix P — WP13 results (router and corridor)
+
+WP13 is pure Node work. No engine file and no bundle changed (`npm run build:world` leaves `static/js/world.js` byte-identical), so the rural pin is untouched. The first two items of O.6 (no CLI, no fetch; restrictions unchecked) are resolved here.
+
+### P.1 What changed
+
+All new modules are in `packages/world-plan/src/`, exported from `index.js`, free of I/O and dependencies. None of them is bundled.
+
+| File | Role |
+| --- | --- |
+| `route/graph.js` | `createRouteGraph(network)`: two directed arcs per two-way edge and one per one-way edge, with headings over the first and last 15 m. Validates restrictions (below) |
+| `route/router.js` | `planRoute(graph, { waypoints, options }, origin)`: edge-based A* per leg, legs chained at the arriving arc |
+| `corridor/reference.js` | `buildReference(polyline)`: lead-in, merged corners, smoothed jogs, fillets, run-out (P.3) |
+| `corridor/march.js` | `marchReference`: the engine road along the reference, one quantised steer per node; `trackRoad`: distance of nodes and spline from the reference |
+| `corridor/route-corridor.js` | `buildRouteCorridor(world, graph, route, { hand })`: reference, march, tracking and self-proximity checks, stamps, edges and junctions per node, report |
+| `corridor/proximity.js` | Gains the turn-aware `excursion` option (P.3) |
+| `chain/chain.js` | `buildMapChain` and `checkMapChain`: `route.json` + `corridor.json` (P.4) |
+| `constants.js` | `R_FILLET`, `R_FILLET_MIN`, `THETA_MAX`, `TRACK_BOUND` |
+| `cli/io.js`, `cli/import-osm.js`, `cli/build-route.js`, `cli/check.js` | The CLIs (P.5); root scripts `world:import`, `world:route`, `world:check` |
+| `test/fixtures/make-fixtures.js` | A `town` fixture (a 600 m grid with a one-way street, a turn restriction, a dead end, a chamfered corner, a curve drawn every 5°, zones and buildings) and `buildWith` for ad-hoc networks in tests |
+| `worlds/fixture-town/2026.12/`, `maps/fixture-town-01/2026.12/` | The committed sample: the `town` fixture as a pack (MIT, with `source.osm.json`) and one route through it |
+
+### P.2 Router as built
+
+- **Graph.** Vertices and edges as imported. Only routable edges get arcs: arc `2i` runs edge `i` forward, arc `2i + 1` backward (two-way edges only).
+- **Search.** Edge-based A* over arcs, so the cost of a turn and the restriction that forbids it are known at the arc pair. No U-turns, and no turn sharper than `THETA_MAX`. Cost = length + `turnPenalty` (20 m per 90°). The heuristic is the straight-line distance. Ties are broken by arc index, so a route is deterministic.
+- **Restrictions.** A restriction is used only if it is simple: one `from` way, one `via` node that is a vertex, one `to` way, a `no_*` or `only_*` type, and ways that really end and start at the via vertex. Anything else is ignored with a warning (`restriction_ignored`, reason `unknown_type`, `via_way`, `not_simple`, `via_not_vertex` or `ways_not_at_via`). Warnings for restrictions on the route go into `route.json`. When the `to` way runs on through the via vertex, the turn type picks the direction: the leftmost exit for `*_left_turn`, the rightmost for `*_right_turn`, the straightest for `*_straight_on`. The first version blocked both directions of 202 at the four-way fixture's node 12.
+- **Waypoints.** `{ vertex }`, `{ lat, lon }` (projected at the world origin) or `{ x, z }`. A position snaps to the nearest vertex its role can use (a start must have a way out, an end a way in, a via point both), within `snapMax` (100 m). Two to 64 waypoints.
+- **Errors.** `bad_request`, `bad_waypoint` (naming the waypoint and its role), `no_route` with a reason: "not connected by routable roads", "can only be reached against a one-way street", or "every way there needs a U-turn, a turn sharper than 105 degrees or a turn a restriction forbids".
+
+### P.3 Corridor as built
+
+1. **Polyline.** The route's arcs joined at their vertices, in metres.
+2. **Reference.**
+   - Start and end headings are measured over 15 m. A 60 m straight lead-in goes before the start (nodes 0-6 must be straight, and the car spawns on node 5) and a 300 m run-out after the end.
+   - Neighbouring kinks of one hand that do not fit two R 15 fillets merge into one corner at their legs' intersection. A merged corner over 105° is `turn_too_sharp`.
+   - Kinks of opposite hands that do not fit are a jog. The kink whose removal moves the line least is dropped if that is at most 1.5 m. Otherwise it is `turn_too_tight`, with the distance the two corners need.
+   - Every corner gets a circular fillet at R 20, scaled down per leg where the legs lack room. Merging guarantees at least R 15.
+   - A kink of at most 20° (mostly a curve drawn as a polyline) also takes up to 15 m of the room its legs have left. Without this, the town's Bogenstraße (R 200 drawn every 5°) marched as short arcs between straights, with steers swinging between 480 and 1,800 quanta. Now they stay between 980 and 1,150.
+3. **March.**
+   - From each control point the march aims at the reference point 10 m ahead: `bT = −wrap(a_des − a) / RL`, clamped to ±1.5, then quantised. It advances with the shared `stepNode`, so it is a closed loop.
+   - Nodes 0-6 are forced straight.
+   - On a straight piece (the control point and the aim point on one segment) it holds the straight's heading while the road is within 2 cm. A straight generally lies between two quantised headings, so aiming every node made the steer chatter ±1 quantum. A dead band on the steer, tried first, left a limit cycle of ±11-21 quanta. Holding the heading gives a pair of ±44-quantum corrections about every 90 nodes, and drift stays ≤ 2 cm.
+   - The table ends after its last non-zero steer; the facade runs straight after it.
+4. **Checks.**
+   - Tracking: the road (nodes and the spline at quarter steps) must stay within `TRACK_BOUND` = 1 m of the reference, with no clamped steer. Otherwise the result is `turn_too_tight`, naming the node, the place and the edge.
+   - Self-proximity runs over the table plus 320 nodes of run-out, with the **excursion** rule. Pairs closer than D count as a return only if the road between them first went farther from the earlier node than `d + 1 m + 0.1·d`. Up to 90° a corner moves steadily away from the nodes before it; at 105° it comes back by at most 3.4 % of the distance. So the two legs of a corner are one pass, and a hairpin, a loop or a block is a return. The plain rule (`ceil(D / STEP)` nodes) flags a 105° corner's legs. A hard violation is the error `self_proximity`; a cosmetic one is a warning.
+5. **Stamps.**
+   - Nodes are projected in order onto the route polyline (monotone, at most 40 m ahead of the last projection), which gives each node an edge.
+   - Lanes come from that edge in the travel direction (a two-way edge run backwards swaps forward and backward). Width is the lane width in metres, clamped to the stamp limits: packs store decimetres, so a 3.75 m clamp reads 3.8 m, which the stamp validator rejected for 25 real routes before the clamp. `vmax` is km/h ÷ 3.6, in m/s to 0.01.
+   - Decoration comes from the class, then the zone, then nearby buildings (`decoProfileFor`): motorway and trunk (and their links) are `motorway`, an industrial zone `industrial`, commercial `urban`, residential `suburban`. Otherwise a street is `urban` with ≥ 3 buildings within 50 m, else `rural`. These are provisional; WP16 refines them.
+   - Lane runs shorter than 9 nodes and decoration runs shorter than 8 fold into the run before. Stamps cover nodes 0 to max(table end, route end).
+6. **Report.**
+   - `length`, `corners` (≥ 10°), `minRadius`, `maxSteer`, `tracking`;
+   - `offset`: the largest distance of a node from the route's centreline, before the route end. This is the corner cut that WP16's clearance must allow for;
+   - `selfProximity` counts, `turns`, `sharpestTurn`.
+
+### P.4 Map chain format (`prompt-drive/route` and `prompt-drive/corridor`, format version 1)
+
+| File | Contents |
+| --- | --- |
+| `route.json` | `format`, `format_version`, `map` (id, version), `world` (id, version, pack sha256), `builder` (`@hcis/world-plan`, `WORLD_ROUTE_VERSION` = 1), `request` (waypoints as given, options normalised, hand), `route` (arcs as `[edge, dir]`, vertices, snapped waypoints, length, turns as `[vertex, degrees]`), `warnings` |
+| `corridor.json` | `format`, `format_version`, `map`, `world`, `route` (sha256 of the canonical `route.json`), `origin`, `hand`, `pose0`, `spawnNode` 5, `startNode` 6, `routeEndNode`, `nodes` (steer table length), `steer` (`quant` 1e4, `runs` `[count, quanta]`), `lanes` and `deco` (validated run tables), `edges` (`list` of `[id, dir, name, ref, class]`, `runs` of list indices per node), `junctions` (`[node, vertex]` for vertices of degree ≥ 3 or roundabouts), `report` |
+
+- Both files are canonical JSON plus a newline. `checkMapChain` re-plans the route from the request in `route.json`, rebuilds both files and compares their bytes. It fails with:
+  - `bad_chain`: an unreadable `route.json`, or one pinned to another world;
+  - `mismatch`: the files differ, or the builder version is older;
+  - `rebuild_failed`: the request no longer builds.
+- The default hand of a map is `right` (Germany).
+
+### P.5 CLIs
+
+| Command | What it does |
+| --- | --- |
+| `npm run world:import -- --id <id> --version <ver> (--bbox s,w,n,e \| --input <file>) [--origin lat,lon] [--source overpass\|fixture] [--keep-raw] [--force]` | Fetches the §4.7 query from Overpass, or reads a saved response, and writes `worlds/<id>/<ver>/`. The fetch tries overpass-api.de, then overpass.kumi.systems (or `--endpoint`), twice each. It backs off on 429 and 5xx (honouring `Retry-After`, at most 60 s) and stops at once on 400. It accepts only a JSON body with an `elements` list and no error remark. The client name is the generic `prompt-drive-world-plan`. `--keep-raw` writes the response as `source.osm.json`. An existing different pack is kept unless `--force` |
+| `npm run world:route -- --world <id>@<ver> --map <id>@<ver> --wp <waypoint>... [--hand] [--turn-penalty] [--snap-max] [--dry-run] [--force]` | Builds the chain and prints the report. A waypoint is `v<vertex>`, `<lat>,<lon>` or `xz:<x>,<z>`; `--request <file>` takes a JSON request instead |
+| `npm run world:check [-- --root <dir>] [--json]` | Every `worlds/*/*` pack must decode and sit in its own directory. A pack with `source.osm.json` is re-imported and must match file for file. Every `maps/*/*` with a `route.json` is rebuilt and must match byte for byte. Content maps without a `route.json` are skipped. No network |
+
+Exit codes: 0 done, 1 rejected or mismatched (with the reason), 2 usage.
+
+### P.6 Acceptance
+
+| Criterion | Result |
+| --- | --- |
+| Deflection × phase within the tracking bound, `\|bT\| ≤ BT_MAX` | **Pass.** One corner of 1-105°, both hands, at 40 phases of the node spacing (2,320 cases): none rejected, none clamped, worst raw `\|bT\|` 1.092, worst distance 0.636 m (the R 20 cut of a 105° corner, plus a little). Two corners of 5-90° each, both hands, 1-60 m apart, 10 phases (7,920 cases): 850 `turn_too_tight` and 610 `turn_too_sharp`; the rest worst raw `\|bT\|` 1.469 and 0.860 m, at a 90° + 90° pair whose fillets shrink to R 15. The test runs all single corners and 3,168 of the pairs |
+| Infeasible turns rejected with clear messages | **Pass.** For example: "the route turns 120 degrees right at (100.0, 0.0); the engine road takes at most 105 degrees in one corner"; "the route turns 45 degrees left and 45 degrees right only 8.0 m apart at (…); the engine road needs 12.4 m between them (radius 15 m), and smoothing the jog would move it 5.7 m"; the router's "no route … every way there needs a U-turn, a turn sharper than 105 degrees or a turn a restriction forbids". Messages from a route name the edge |
+| Self-proximity rejected with a clear message | **Pass.** Round a 150 m block: "the road comes back within 3.3 m of itself after 57 nodes: node 26 near (0.0, 0.0) on edge e2_0 and node 83 near (-0.0, 3.3) on edge e5_0. Within 40 m it may only return 120 nodes (1.2 km) later; otherwise the terrain covers the road". Round a 600 m block (237 nodes): built, with the cosmetic warning |
+| `world:check` byte-identical offline | **Pass.** `fixture-town@2026.12` re-imports from its `source.osm.json` identically; `fixture-town-01@2026.12` rebuilds identically. Tampering with a steer, a lane, a request or a pack file fails the check (exit 1). The CLI round trip is tested in a temp directory |
+| Town route (`fixture-town-01`) | Waypoints 11001 → 11020 → 11031 → 11012 → 11010: 9 arcs, 2,414 m, 8 turns (sharpest 92.6°). Steer table 197 nodes; route ends at node 244. 4 corners, min radius 16.0 m, max `\|bT\|` 1.369, tracking 0.80 m, offset 4.31 m, no close pairs. 5 lane runs (2 + 2 at 50 km/h, then 1 + 1 at 50, 30, 70 and 30 km/h, 2.8-3.3 m lanes). Decoration suburban → urban → rural → industrial → rural, and 7 junctions. `route.json` 959 B, `corridor.json` 2.2 KB. Replaying the steer runs through the recurrence gives the checked road exactly |
+| Router | One-ways, restriction direction, collapsed and mini roundabouts, access, snapping, validation, via-point chaining and determinism are tested on the WP12 fixtures and on small `buildWith` networks |
+| Tests | `test:world` 197 (was 169), all pass: `route.test.js` 10, `corridor.test.js` 13, `chain.test.js` 5. `test:build` 6 and `test:content` 35 pass |
+
+### P.7 A real extract
+
+The O.4 response (old town, 0.56 × 0.59 km, kept in a scratch folder, not committed) was imported with `world:import --input --keep-raw`. `world:check` re-imported it identically. One of its 12 restrictions is ignored (`ways_not_at_via`).
+
+Routes between 534 vertex pairs (every third vertex to every fifth):
+
+| Outcome | Count |
+| --- | --- |
+| No route: not connected | 325. The routable network falls into 4 parts (55, 23, 13 and 11 vertices), split by the pedestrian zone and service roads |
+| No route: only against a one-way | 79 |
+| Under 150 m, skipped | 32 |
+| `turn_too_sharp` | 20 (old-town corners over 105°) |
+| `turn_too_tight` | 26 (offset junctions closer than two R 15 fillets) |
+| Built | 52, worst tracking 0.84 m, worst `\|bT\|` 1.44 |
+
+The whole sweep takes 150-280 ms. The longest route built is 721 m with 15 arcs and 14 turns: 3 corners, min radius 17.1 m, tracking 0.75 m, offset 5.7 m, 13 junctions. It builds in 12 ms; `route.json` is 1.2 KB and `corridor.json` 2.7 KB.
+
+The fetch path ran once against Overpass with a 170 × 150 m box. overpass-api.de answered on the first try in 40 s with 68 KB: 10 vertices, 9 edges, 58 buildings. `world:check` re-imported that pack identically. Nothing from either run is committed.
+
+### P.8 Changes from the plan
+
+1. **Corners are merged and jogs smoothed before filleting.** §4.6 fillets every corner as drawn. Real geometry has chamfered corners and curves drawn in short pieces, which do not fit one R 15 fillet each. Offset junctions are rejected rather than bent into the road.
+2. **The tracking bound is 1 m.** The plan named no value. 1 m holds every feasible single corner and pair, and stays under half a lane.
+3. **The march holds straights** (P.3 step 3) instead of aiming at every node.
+4. **A turn-aware self-proximity window** (`excursion`) for map routes. WP9's `ceil(D / STEP)` window called a corner's two legs a return (L.4 foresaw this).
+5. **The run-out is the facade's straight continuation,** not a synthetic generator. Self-proximity covers 320 nodes of it.
+6. **The steer table is stored as runs,** not as an int16 array. Straights and arcs compress well: 197 nodes take 54 runs on the town route.
+7. **Stamps are run tables, not per-node half-widths.** The facade's `stampAt` and the engine's ramp do the 9-node taper, as for test worlds (WP5).
+8. **A synthetic sample is committed** (`worlds/fixture-town`, `maps/fixture-town-01`, MIT), so `world:check` has a chain to verify before WP14 brings real data.
+9. **Junction-level checks the plan did not list:** restriction validation and direction, snapping by role, and a reason for every `no_route`.
+
+### P.9 Not verified, known limits
+
+- **Nothing has run in the engine.** WP15 loads `corridor.json`. The march uses the shared `stepNode`, which WP3 matched to the live engine within 1e-6 m (F.3), and replaying the stored runs gives the checked road exactly. Whether the facade reads a corridor that way is WP15's acceptance.
+- **The lead-in and run-out run straight off the route,** through whatever is there: buildings, water, other streets. WP16's clearance must handle them, and the route's start and end should be chosen on straights.
+- **Corners cut up to the fillet's sagitta** (5.7 m on the real route, 4.3 m in the town). Buildings in that area are not excluded yet (WP16).
+- **Only the engine road is checked against itself.** Side streets are scenery (§5), so a route passing near another street is never rejected.
+- **Decoration and lane rules are provisional.** Bus lanes are still counted (O.6), and zones beyond the box are not clipped.
+- **The Overpass fetch was tried once,** with a tiny box. Retries and the mirror were not exercised against a live failure.
+- **No user waypoint UI.** Routes are chosen by vertex id or position on the command line; WP14 picks the first real route.

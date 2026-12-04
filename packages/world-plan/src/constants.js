@@ -22,6 +22,24 @@ export const NATIVE_HEADING0 = Math.PI / 2;
 export const STEER_QUANT = 1e4;
 
 /**
+ * Corner radius of a map corridor (m): the builder fillets corners at R_FILLET
+ * where the road has room and at no less than R_FILLET_MIN (Appendix E.5,
+ * E.9: the autopilot stays within 0.6 m of its lane at 20 m, 0.9 m at 15 m).
+ */
+export const R_FILLET = 20;
+export const R_FILLET_MIN = 15;
+
+/** Sharpest single turn a map route may take (§4.6): 105 degrees, in radians. */
+export const THETA_MAX = (105 * Math.PI) / 180;
+
+/**
+ * Tracking bound of a map corridor (m): the engine road may run at most this
+ * far from the filleted reference it was marched along (WP13, Appendix P).
+ * The spline itself sits up to 0.86 m inside an arc of R_FILLET_MIN.
+ */
+export const TRACK_BOUND = 1;
+
+/**
  * Self-proximity rules (worlds-plan.md §5, Appendix A): a road may come within
  * `distance` metres of itself only after `minNodes` nodes. `hard` keeps the
  * terrain off the road (Appendix E.8); `cosmetic` keeps distant terrain from
