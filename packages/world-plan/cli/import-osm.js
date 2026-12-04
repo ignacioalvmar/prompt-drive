@@ -3,16 +3,18 @@
  * Import an OpenStreetMap extract into a world pack (worlds-plan.md §4.7, WP13).
  *
  *   node packages/world-plan/cli/import-osm.js --id <id> --version <ver>
- *        (--bbox s,w,n,e | --input <response.json>) [--origin lat,lon]
- *        [--source overpass|fixture] [--keep-raw] [--out <dir>] [--root <dir>]
- *        [--force] [--endpoint <url>]... [--timeout <s>] [--json]
+ *        (--bbox s,w,n,e | --input <response.json[.gz]>) [--origin lat,lon]
+ *        [--source overpass|fixture] [--keep-raw [--gzip]] [--out <dir>]
+ *        [--root <dir>] [--force] [--endpoint <url>]... [--timeout <s>] [--json]
  *
  * With --bbox and no --input it asks the Overpass API (osm/query.js) and
  * writes the pack to worlds/<id>/<version>/ under --root (default: the
- * current directory). --input reads a saved response instead (no network).
- * --keep-raw also writes the response as source.osm.json, which lets
- * `world:check` re-import the pack offline and compare it byte for byte.
- * An existing pack is left alone unless it is identical or --force is given.
+ * current directory). --input reads a saved response instead (no network;
+ * a name ending in .gz is gunzipped). --keep-raw also writes the response as
+ * source.osm.json (with --gzip: source.osm.json.gz, about a seventh of the
+ * size), which lets `world:check` re-import the pack offline and compare it
+ * byte for byte. An existing pack is left alone unless it is identical
+ * (texts compared, not gzip bytes) or --force is given.
  *
  * OpenStreetMap data is ODbL 1.0: keep the LICENSE and NOTICE.md the pack
  * carries, and never commit a raw response outside its pack directory.
@@ -21,15 +23,19 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { overpassQuery, checkBbox } from '../src/osm/query.js';
 import { importOsm } from '../src/osm/import.js';
 import { encodeWorldPack } from '../src/pack/pack.js';
-import { UsageError, parseArgs, parseNumbers, writeFiles, compareDir, rel, bytes } from './io.js';
+import { UsageError, parseArgs, parseNumbers, writeFiles, compareDir, storedName, rel, bytes } from './io.js';
 
 const USAGE =
   'usage: import-osm.js --id <id> --version <ver> (--bbox s,w,n,e | --input <file>) [--origin lat,lon]\n' +
-  '       [--source overpass|fixture] [--keep-raw] [--out <dir>] [--root <dir>] [--force]\n' +
+  '       [--source overpass|fixture] [--keep-raw [--gzip]] [--out <dir>] [--root <dir>] [--force]\n' +
   '       [--endpoint <url>]... [--timeout <s>] [--json]';
+
+/** The kept response's name in the pack (stored as <name>.gz with --gzip). */
+const RAW_NAME = 'source.osm.json';
 
 /** Public Overpass instances tried in turn when no --endpoint is given. */
 const OVERPASS_ENDPOINTS = Object.freeze([
@@ -93,11 +99,12 @@ async function fetchOverpass(query, endpoints, timeoutS, log) {
 async function main(argv) {
   const { opts, rest } = parseArgs(argv, {
     id: 'string', version: 'string', bbox: 'string', input: 'string', origin: 'string', source: 'string',
-    'keep-raw': 'bool', out: 'string', root: 'string', force: 'bool', endpoint: 'list', timeout: 'string', json: 'bool',
+    'keep-raw': 'bool', gzip: 'bool', out: 'string', root: 'string', force: 'bool', endpoint: 'list', timeout: 'string', json: 'bool',
   });
   if (rest.length) throw new UsageError('unexpected argument ' + rest[0]);
   if (!opts.id || !opts.version) throw new UsageError('--id and --version are required');
   if (!opts.bbox && !opts.input) throw new UsageError('give --bbox (fetch from Overpass) or --input (a saved response)');
+  if (opts.gzip && !opts['keep-raw']) throw new UsageError('--gzip only applies with --keep-raw');
   let bbox = null;
   if (opts.bbox) {
     const [south, west, north, east] = parseNumbers(opts.bbox, 4, '--bbox');
@@ -120,7 +127,7 @@ async function main(argv) {
   const query = bbox ? overpassQuery(bbox, { timeout }) : null;
   let raw;
   if (opts.input) {
-    raw = fs.readFileSync(opts.input, 'utf8');
+    raw = /\.gz$/i.test(opts.input) ? zlib.gunzipSync(fs.readFileSync(opts.input)).toString('utf8') : fs.readFileSync(opts.input, 'utf8');
   } else {
     if (source !== 'overpass') throw new UsageError('--source ' + source + ' needs --input');
     raw = await fetchOverpass(query, opts.endpoint && opts.endpoint.length ? opts.endpoint : OVERPASS_ENDPOINTS, timeout, log);
@@ -131,15 +138,16 @@ async function main(argv) {
   const pack = encodeWorldPack(imp.world);
   if (!pack.ok) return report(opts, { ok: false, code: pack.code, message: pack.message });
   const files = Object.assign({}, pack.files);
-  if (opts['keep-raw']) files['source.osm.json'] = raw;
+  if (opts['keep-raw']) files[RAW_NAME] = raw;
+  const store = { gzip: opts.gzip ? [RAW_NAME] : [] };
 
-  const state = compareDir(out, files);
+  const state = compareDir(out, files, store);
   let wrote = false;
   if (state === 'different' && !opts.force) {
     return report(opts, { ok: false, code: 'exists', message: rel(root, out) + ' already holds a different pack: pass --force to replace it' });
   }
   if (state !== 'same') {
-    writeFiles(out, files);
+    writeFiles(out, files, store);
     wrote = true;
   }
   const w = imp.world;
@@ -158,7 +166,10 @@ async function main(argv) {
       buildings: w.areas.buildings.length,
       zones: w.areas.zones.length,
     },
-    files: Object.fromEntries(Object.keys(files).map((n) => [n, Buffer.byteLength(files[n], 'utf8')])),
+    files: Object.fromEntries(Object.keys(files).map((n) => {
+      const name = storedName(out, n);
+      return [name, fs.statSync(path.join(out, name)).size];
+    })),
     licence: source === 'fixture' ? 'MIT (synthetic fixture)' : 'ODbL-1.0 (OpenStreetMap)',
   });
 }

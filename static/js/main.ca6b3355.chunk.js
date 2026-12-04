@@ -22100,7 +22100,13 @@
           className: "splash-link",
           href: "http://creativecommons.org/licenses/by-nc-nd/4.0/",
           children: "CC BY-NC-ND 4.0 International License"
-        })]
+        }), Object(vc.jsx)("br", {}), "Map data \u00a9 ", Object(vc.jsx)("a", {
+          className: "splash-link",
+          href: "https://www.openstreetmap.org/copyright",
+          target: "_blank",
+          rel: "noopener noreferrer",
+          children: "OpenStreetMap contributors"
+        }), " (ODbL)"]
       }), t ? Object(vc.jsx)(Ic, {
         loadProgress: n,
         gameHasBegun: i,
@@ -22137,6 +22143,12 @@
               className: "about-link",
               href: "https://threejs.org/",
               children: "three.js"
+            }), Object(vc.jsx)("br", {}), "Map data - ", Object(vc.jsx)("a", {
+              className: "about-link",
+              href: "https://www.openstreetmap.org/copyright",
+              target: "_blank",
+              rel: "noopener noreferrer",
+              children: "\u00a9 OpenStreetMap contributors (ODbL)"
             }), Object(vc.jsx)("br", {}), "Off-world textures - ", Object(vc.jsx)("a", {
               className: "about-link",
               href: "https://mars.nasa.gov/mars2020/multimedia/raw-images/",

@@ -53,6 +53,7 @@ npm run build
 | `src/wheel/`                                | Steering-wheel & pedal input (`window.WheelControls`) |
 | `src/console/`                              | In-cabin center console / center stack (`window.CenterConsole`) |
 | `src/api/`                                  | Integration API (`window.PromptDrive`) — see [`API.md`](API.md) |
+| `worlds/`, `maps/`                          | OpenStreetMap world packs and routes through them (see below) |
 | `api-test.html`                             | Local API test console                      |
 | `src-extracted/deobfuscated.js`             | Deobfuscated game bundle; input for patches |
 | `scripts/build-*.js`                        | Build pipeline                              |
@@ -383,6 +384,43 @@ same extension pattern as the subsystems above: an IIFE bundle (`src/api/` →
 
 **Full reference: [`API.md`](API.md).** Design rationale and the phased roadmap
 are in [`prompt-drive-api-plan.md`](prompt-drive-api-plan.md).
+
+## OpenStreetMap world packs
+
+A **world pack** (`worlds/<id>/<version>/`) is a road network with building
+footprints and land use, imported from OpenStreetMap, projected to metres
+around an origin and pinned by a SHA-256 hash. A **map** (`maps/<id>/<version>/`)
+is a route through one pack (`route.json`) and the engine road that follows it
+(`corridor.json`). The engine does not load them yet; that is the next step of
+[`worlds-plan.md`](worlds-plan.md) (WP15). The tools run in Node, with no
+dependencies:
+
+```bash
+npm run world:import -- --id <id> --version <ver> --bbox <s,w,n,e> --keep-raw --gzip   # fetch from Overpass
+npm run world:route  -- --world <id>@<ver> --map <id>@<ver> --wp v<vertex> --wp v<vertex>
+npm run world:check     # re-imports every pack from its kept source and rebuilds every map, offline
+```
+
+Committed so far:
+
+- `worlds/ingolstadt-01/2026.12/`: 3 × 3 km around Ingolstadt's old town
+  (OpenStreetMap data of 4 December 2026, 2.5 MB, plus its Overpass response
+  gzipped to 0.9 MB so `world:check` can re-import it).
+- `maps/ingolstadt-01/2026.12/`: a 3.05 km route from Neuburger Straße round
+  the north of the old-town ring to Goethestraße.
+- `worlds/fixture-town/2026.12/` and `maps/fixture-town-01/2026.12/`: a
+  synthetic sample used by the tests.
+
+## Licences
+
+Code is MIT ([`LICENSE`](LICENSE)); map data is ODbL. The packs imported from
+OpenStreetMap contain map data © OpenStreetMap contributors, available under
+the [Open Database License 1.0](https://opendatacommons.org/licenses/odbl/1-0/)
+(see <https://www.openstreetmap.org/copyright>). Each such pack carries its
+own `LICENSE` and `NOTICE.md`: keep them with the data, and do not commit OSM
+data outside a pack directory. The splash credits the map data under its
+licence line and in **Attributions** (also reachable while driving: pause with
+Esc). The synthetic `fixture-town` sample is MIT.
 
 ## Deploy
 

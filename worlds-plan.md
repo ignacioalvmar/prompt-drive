@@ -1,6 +1,6 @@
 # Worlds plan — highway, suburban, urban and OpenStreetMap map worlds
 
-**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 (router and corridor) done on 2026-12-04, results in Appendix P. WP14 onward not started.
+**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 (router and corridor) done on 2026-12-04, results in Appendix P. WP14 (Ingolstadt pack) done on 2026-12-04, results in Appendix Q. WP15 onward not started.
 **Audience:** AI coding agents implementing and verifying the work packages in §6. Every claim is anchored to a file (and line where load-bearing). `D` = `src-extracted/deobfuscated.js`. Verify anchors before patching — line numbers drift.
 
 Companion docs: [`AGENTS.md`](AGENTS.md) (build pipeline, extension pattern, engine symbol map), [`API.md`](API.md) (integration API), [`docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md`](docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md) (content packs; names `wgs84` / OSM as the future extension point).
@@ -163,6 +163,7 @@ First-party changes that go with S3: the metrics patch reads `vehicleNode.laneEg
 - The loader fails closed (blocking overlay + `worldError`); it never falls back silently.
 - *As built (WP12, O.2):* a text file's hash covers its LF-normalised text; the pack's identity is the SHA-256 of the canonical manifest, which pins every file. Maps pin a world by that id. Packs from a test fixture carry an MIT `LICENSE` instead of ODbL.
 - *As built (WP13, P.4):* `route.json` holds the request (waypoints, router options, hand) and the route found; `corridor.json` pins `route.json` by its hash and holds the start pose, the steer table as runs of `[count, round(bT·1e4)]`, lane and decoration runs, edges and junctions per node, and a report. Both are canonical JSON, so `world:check` rebuilds them byte for byte. A pack may keep its Overpass response as `source.osm.json` (not in the manifest) so it can be re-imported offline. Building exclusions come with WP16, `road-graph.json` and `slots.json` with WP17.
+- *As built (WP14, Q.2):* central Ingolstadt (3 × 3 km) measures 2.52 MB (network 1.43 MB, areas 1.09 MB), 0.36 MB gzipped in transit. A real pack keeps its response gzipped, as `source.osm.json.gz` (6.66 MB → 0.89 MB).
 
 ### 4.6 Corridor builder
 
@@ -352,11 +353,12 @@ Sizes are T-shirt sizes. Every WP ends with `npm run build`, the tests, and the 
 - **Acceptance:** deflection × phase test stays within the tracking bound with `|bT| ≤ BT_MAX`; infeasible turns and self-proximity are rejected with clear messages; `npm run world:check` re-derives every committed map byte-identically without network access.
 - **As built:** `route/` (graph, edge-based A*), `corridor/{reference,march,route-corridor}.js`, `chain/chain.js` and three CLIs with `npm run world:import`, `world:route`, `world:check`. The tracking bound is 1 m; 2,320 single corners and 7,920 corner pairs stay within it (worst 0.64 m and 0.86 m), or are rejected with a reason. A synthetic sample (`worlds/fixture-town`, `maps/fixture-town-01`) is committed for `world:check` (P.6). On the real old-town extract, 52 routes build and their worst tracking is 0.84 m (P.7). Nothing runs in the engine yet (WP15).
 
-### WP14 — Ingolstadt pack — **M**
+### WP14 — Ingolstadt pack — **M** — done (Q)
 
 - **Goal:** `worlds/ingolstadt-01/<ver>/`, first route, licence files, attribution.
 - **Files (new):** `worlds/…`, `maps/…`. **Modified:** `scripts/build-main.js` (Attributions panel, D:21075), `README.md`. **Depends on:** WP13.
 - **Acceptance:** under 3 MB; validator clean; "Map data © OpenStreetMap contributors (ODbL)" visible on the splash and in-game.
+- **As built:** `worlds/ingolstadt-01/2026.12/`, 3 × 3 km round the old town, is 2.52 MB and keeps its Overpass response gzipped (0.89 MB; `--keep-raw --gzip`, Q.1). The first route, `maps/ingolstadt-01/2026.12/`, runs 3.05 km from Neuburger Straße round the north of the old-town ring to Goethestraße, with tracking 0.64 m and no warnings (Q.3). The splash credits the map data under its licence line and in Attributions; Esc brings the splash back while driving (Q.4). `world:check` re-imports the pack and rebuilds the route byte for byte. No engine change beyond the splash: the route is not driven until WP15.
 
 ### WP15 — Map runtime — **M**
 
@@ -474,10 +476,10 @@ Obtained from `PromptDriveBridge.handles.THREE`. Resolve once and assert by beha
 ## Appendix D — Open questions
 
 1. Does WorlDrive still send `INIT` / `PROMPT_ACTIVE` to `src/integration/bridge.js`? If so they are ignored today; it should move to `config.set` / `config.apply`.
-2. The engine splash states CC BY-NC-ND 4.0 (D:21040-21046) while `LICENSE` is MIT. Committed OSM-derived data adds ODbL. The README should state "code MIT, map data ODbL".
+2. The engine splash states CC BY-NC-ND 4.0 (D:21040-21046) while `LICENSE` is MIT. Committed OSM-derived data adds ODbL. The README should state "code MIT, map data ODbL". *WP14:* the README now says so, and the splash credits the map data under the CC line. The CC line itself is unchanged and still open.
 3. The unmerged MapGen branch (extra heightmap presets) is independent of this plan. Decide whether to rebase or drop it; it conflicts with current `main`.
 4. Does WorlDrive tolerate additive keys in `road-graph.json` (`junction`, `edge`, `georef`)?
-5. Each world version adds 2-3 MB to git history. Acceptable, or host packs outside the repo?
+5. Each world version adds 2-3 MB to git history. Acceptable, or host packs outside the repo? *WP14 measured it:* `ingolstadt-01@2026.12` adds 3.41 MB (2.52 MB pack + 0.89 MB gzipped source). Keeping the source gzipped was the user's choice (raw it would be 9.2 MB). Whether later versions move outside the repo is still open.
 
 ## Appendix E — WP0 results
 
@@ -1580,3 +1582,119 @@ The fetch path ran once against Overpass with a 170 × 150 m box. overpass-api.d
 - **Decoration and lane rules are provisional.** Bus lanes are still counted (O.6), and zones beyond the box are not clipped.
 - **The Overpass fetch was tried once,** with a tiny box. Retries and the mirror were not exercised against a live failure.
 - **No user waypoint UI.** Routes are chosen by vertex id or position on the command line; WP14 picks the first real route.
+
+## Appendix Q — WP14 results (Ingolstadt pack)
+
+WP14 commits the first real OpenStreetMap pack and the first real route, and credits the map data on the splash. The splash is the only engine change, so the rural road is untouched: `content.map.check('synth-town-01', '2026.11')` still gives `{ ok: true }`.
+
+### Q.1 What changed
+
+| File | Change |
+| --- | --- |
+| `worlds/ingolstadt-01/2026.12/` (new) | The pack: `manifest.json`, `network.json`, `areas.json`, `LICENSE` (ODbL 1.0, DbCL for contents), `NOTICE.md` (credit, source, box, importer), and `source.osm.json.gz`, the Overpass response |
+| `maps/ingolstadt-01/2026.12/` (new) | The first route: `route.json` (3.0 KB) and `corridor.json` (8.3 KB) |
+| `packages/world-plan/cli/io.js` | Gzip storage. `readDirFiles` reads `<name>.gz` gunzipped as `<name>`; `writeFiles(dir, files, { gzip })` writes the named texts as `.gz` and removes the other form; `compareDir` compares texts and the storage form; `storedName`. A `.gz` that does not gunzip, or a name stored both ways, is an error (`unreadable` in the check) |
+| `packages/world-plan/cli/import-osm.js` | `--gzip` (with `--keep-raw`) keeps the response as `source.osm.json.gz`; `--input` reads a `.gz`; the report lists files as stored |
+| `packages/world-plan/cli/check.js` | Re-imports from `source.osm.json` or `source.osm.json.gz` and says which |
+| `.gitattributes` | `*.gz binary` |
+| `scripts/build-main.js` | Two `OSM attribution` patches (Q.4) |
+| `packages/world-plan/test/chain.test.js` | A gzip test: storage, a gzipped `--input`, switching between plain and gzipped, the check, a changed source, a broken `.gz`, a name stored twice |
+| `README.md`, `AGENTS.md` | World packs, licences ("code MIT, map data ODbL"), the gzip option |
+
+Gzip output differs between zlib builds, so the CLIs compare a gzipped file by its text, never its bytes. A pack imported again on another machine is "unchanged" even if its `.gz` would come out different.
+
+### Q.2 The pack
+
+- **Box:** 48.7516-48.7786 N, 11.4033-11.4441 E (3.00 × 2.99 km), origin 48.7651, 11.4237 at its centre. It covers the old town, the ring and the Glacis park belt, the Danube banks and the inner districts.
+- **Fetch:** overpass-api.de answered the §4.7 query (`--timeout 300`) on the first try: 16,348 elements, 6.66 MB, OSM base 2026-12-04T06:39:06Z, Overpass API 0.7.62.11.
+- **Reproducing:** the same command fetches today's data, which is a different pack (and is refused without `--force`):
+
+  ```
+  npm run world:import -- --id ingolstadt-01 --version 2026.12 --bbox 48.7516,11.4033,48.7786,11.4441 --origin 48.7651,11.4237 --timeout 300 --keep-raw --gzip
+  ```
+
+  This pack rebuilds from its kept response, which is what `world:check` does: the same options with `--input worlds/ingolstadt-01/2026.12/source.osm.json.gz`. The query text, and so `--timeout`, is part of the manifest.
+- **Network:** 2,243 vertices and 2,819 edges, of which 1,686 are routable. By class: residential 749, tertiary 341, secondary 198, primary 160, unclassified 138, living street 44, links 56. There are 677 one-way edges, 192 merged ways, 12 loops, 1 collapsed roundabout and 382 turn restrictions.
+- **Tag provenance:**
+  - lanes: explicit 702, derived 447, heuristic 1,670;
+  - lane width: explicit 134, heuristic 2,685;
+  - speed: explicit 1,580, derived 8, heuristic 1,231;
+  - clamped: 29 lane counts and 37 widths.
+- **Route graph:** it ignores 96 of the 382 restrictions with a warning: 51 have a via way and 45 have ways that do not meet at the via (P.2). None is on the first route.
+- **Areas:** 5,828 buildings (heights: 81 tagged, 607 from levels), with 79 holes and 19,254 triangles, and 418 zones. Dropped: 36 small zones and 1 open ring.
+- **Sizes:**
+
+  | File | Bytes |
+  | --- | --- |
+  | `manifest.json` | 2,550 |
+  | `network.json` | 1,432,958 |
+  | `areas.json` | 1,085,205 |
+  | `LICENSE`, `NOTICE.md` | 456, 541 |
+  | **Pack** | **2,521,710 (2.52 MB); 355,877 gzipped in transit** |
+  | `source.osm.json.gz` | 889,849 (6,657,700 unzipped) |
+  | **Directory, added to git history** | **3.41 MB** |
+
+  O.4 scaled the old-town density up to about 5 MB. That overestimated, as O.4 expected, because the old town is the densest part.
+- **Time (Node, this machine):** import 267 ms, decode and hash check 189 ms.
+
+### Q.3 The first route (`maps/ingolstadt-01/2026.12/`)
+
+- **Waypoints:**
+  - start `v243636066` on Neuburger Straße (48.768594, 11.406844);
+  - via `v267517523` on Nördliche Ringstraße (48.773252, 11.423432);
+  - end `v1315532866` on Goethestraße (48.771979, 11.440553).
+
+  Each is a vertex, so snapping is 0 m.
+- **Streets:** Neuburger Straße → Westliche Ringstraße → Nördliche Ringstraße → Östliche Ringstraße → Heydeckstraße → Goethestraße. The road enters the ring from the west and follows it round the north of the old town to the east.
+- **Route:** 52 arcs, 3,052.5 m, 51 turns, the sharpest 32.7°. Right-hand traffic (the default for maps).
+- **Corridor:**
+  - steer table of 310 nodes in 279 runs (real roads curve, so they compress little); route end at node 311;
+  - 23 corners, minimum radius 20 m, maximum `|bT|` 0.9135;
+  - tracking 0.635 m and centre-line offset 1.38 m (both at node 98);
+  - no close pairs, no warnings, 46 junctions;
+  - spawn pose x −1,298.9, z −383.7, 60 m before the start.
+- **Lanes:** 12 runs, all 50 km/h and 3.3 m (the heuristic width; few ways tag a width). Two-way stretches are 1+1 to 2+2. The ring's one-way carriageways are 2+0 to 4+0.
+- **Decoration:** 13 runs alternating `urban` and `rural`. Along the Glacis park belt fewer than 3 buildings stand within 50 m, so P.3's provisional rule says `rural`. WP16 refines the rule.
+- **Why this route:**
+  - it is the city's main arterial;
+  - it is 3 km long and gentle, with no corner over 33°;
+  - it stays well inside the box.
+- **Other candidates:**
+  - `v8236736737 → v267517523 → v7628024124` (2,787 m) builds too.
+  - A start further south on Westliche Ringstraße failed with `turn_too_tight` (a jog onto Probierlweg).
+  - Extending east along Schloßlände gave `no_route`.
+- **Map id:** the map is named after the world (`ingolstadt-01`), as in WP7's `world.map` example (J).
+
+### Q.4 Attribution
+
+- **Licence line** (bottom right of the splash, `#splash-license`): a second line, "Map data © OpenStreetMap contributors (ODbL)", under the CC line. "OpenStreetMap contributors" links to <https://www.openstreetmap.org/copyright>.
+- **Attributions list:** "Map data - © OpenStreetMap contributors (ODbL)", after three.js, with the same link.
+- **Links:** both open in a new tab, so a running drive is not lost.
+- **Always shown:** the build ships OSM data, and until WP15 no world is known to use it.
+- **In game:** Esc pauses and brings the splash back (button "return") with both credits.
+- **Patches:** two anchored `replaceOnce` patches at D:21044-21047 and D:21081-21083, labelled `OSM attribution splash licence line` and `OSM attribution splash Attributions entry`. The splash text uses `©`, so the bundle stays ASCII there.
+
+### Q.5 Acceptance
+
+| Criterion | Result |
+| --- | --- |
+| Under 3 MB | **Pass.** The pack is 2.52 MB (0.36 MB gzipped in transit). The kept source adds 0.89 MB to the repo; the sim never loads it |
+| Validator clean | **Pass.** The pack decodes (hashes, format, content). `world:check` re-imports it from `source.osm.json.gz` file for file and rebuilds the map byte for byte: "2 worlds, 2 maps checked, all identical". The route has no warnings, its stamps validate, and it has no close pairs |
+| Credit on the splash and in game | **Pass** (Browser pane). The licence line reads "This work is licensed under a CC BY-NC-ND 4.0 International License" / "Map data © OpenStreetMap contributors (ODbL)". The third Attributions line is "Map data - © OpenStreetMap contributors (ODbL)". After *begin* and Esc, the "return" splash shows both. The only console error is a 404 for `/null`, which the committed bundle gives too |
+| Rural pin | **Pass.** After `content.map.apply('synth-town-01', '2026.11')`, `content.map.check('synth-town-01', '2026.11')` gives `{ ok: true }`. No console errors. `localStorage` was restored afterwards |
+| Tests | `test:world` 198, all pass (was 197; the gzip test is new). `test:build` 6 and `test:content` 35 pass. A full `npm run build` changes only the main bundle |
+
+### Q.6 Changes from the plan
+
+1. **The pack keeps its Overpass response, gzipped** (`--keep-raw --gzip`). The user chose this so `world:check` can re-import the pack offline (D Q5). It needed gzip support in the CLIs and `*.gz binary`.
+2. **The credit is shown for every world.** It is visible in game through the pause splash, not through a corner overlay while driving.
+3. **README "Licences"** states code MIT and map data ODbL. The CC BY-NC-ND line on the splash is unchanged (D Q2).
+
+### Q.7 Not verified, known limits
+
+- **The route has not been driven.** WP15 loads `corridor.json`. Its 46 junctions and its lane changes (1+1 up to 4+0) are untested in the engine.
+- **Not compared with osm.org here.** The projection axes were tested in WP2 (F). WP16's five spot checks compare blocks with the map.
+- **Lane widths are heuristic** (3.3 m) almost everywhere; speeds come from tags where they exist.
+- **Driving-time credit.** The credit appears on rural and synthetic worlds too, and no credit is visible while driving. A corner credit for map worlds fits WP15, when the facade knows a map world is running.
+- **The data is a snapshot** of 2026-12-04. Newer data means a new `<ver>` directory and rebuilt routes.
+- **Repo size:** each version adds about 3.4 MB to git history (D Q5).

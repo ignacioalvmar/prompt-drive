@@ -2532,5 +2532,45 @@ src = replaceOnce(
   'WorldRoads hand lane geometry',
 );
 
+// --- Patch (WP14): OpenStreetMap attribution. The repo ships OSM-derived
+// world packs (worlds/<id>/<ver>/, ODbL 1.0), so the splash credits the map
+// data under its licence line and in the Attributions list. The splash comes
+// back when the game is paused ("return"), so the credit is reachable
+// in-game too. Links open a new tab so a running drive is not lost. ---
+src = replaceOnce(
+  src,
+  `          href: "http://creativecommons.org/licenses/by-nc-nd/4.0/",
+          children: "CC BY-NC-ND 4.0 International License"
+        })]
+      }), t ? Object(vc.jsx)(Ic, {`,
+  `          href: "http://creativecommons.org/licenses/by-nc-nd/4.0/",
+          children: "CC BY-NC-ND 4.0 International License"
+        }), Object(vc.jsx)("br", {}), "Map data \\u00a9 ", Object(vc.jsx)("a", {
+          className: "splash-link",
+          href: "https://www.openstreetmap.org/copyright",
+          target: "_blank",
+          rel: "noopener noreferrer",
+          children: "OpenStreetMap contributors"
+        }), " (ODbL)"]
+      }), t ? Object(vc.jsx)(Ic, {`,
+  'OSM attribution splash licence line',
+);
+src = replaceOnce(
+  src,
+  `              href: "https://threejs.org/",
+              children: "three.js"
+            }), Object(vc.jsx)("br", {}), "Off-world textures - ", Object(vc.jsx)("a", {`,
+  `              href: "https://threejs.org/",
+              children: "three.js"
+            }), Object(vc.jsx)("br", {}), "Map data - ", Object(vc.jsx)("a", {
+              className: "about-link",
+              href: "https://www.openstreetmap.org/copyright",
+              target: "_blank",
+              rel: "noopener noreferrer",
+              children: "\\u00a9 OpenStreetMap contributors (ODbL)"
+            }), Object(vc.jsx)("br", {}), "Off-world textures - ", Object(vc.jsx)("a", {`,
+  'OSM attribution splash Attributions entry',
+);
+
 fs.writeFileSync(outPath, src);
 console.log('Wrote patched main bundle to', outPath);

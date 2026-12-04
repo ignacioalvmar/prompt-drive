@@ -178,13 +178,24 @@ decoration stamps per node), and `chain/chain.js` (`route.json` +
 changes; `world:check` then reports every committed map as built by an old
 router until it is rebuilt. The CLIs in `packages/world-plan/cli/` do the I/O:
 `npm run world:import -- …` (Overpass fetch with retries and a generic client
-name, or `--input`; `--keep-raw` keeps `source.osm.json`), `npm run
-world:route -- …` and `npm run world:check`, which re-imports every
-`worlds/*/*` pack that keeps its source and rebuilds every `maps/*/*` chain,
-byte for byte and offline. The committed sample is synthetic (MIT):
-`worlds/fixture-town/2026.12/` (the `town` fixture) and
-`maps/fixture-town-01/2026.12/`. Map directories without a `route.json`
-(content maps such as `synth-town-01`) are not chains and are skipped.
+name, or `--input`; `--keep-raw` keeps `source.osm.json`, `--keep-raw --gzip`
+keeps it as `source.osm.json.gz`), `npm run world:route -- …` and `npm run
+world:check`, which re-imports every `worlds/*/*` pack that keeps its source
+(plain or gzipped) and rebuilds every `maps/*/*` chain, byte for byte and
+offline. The CLIs compare a gzipped file by its text, never its bytes (gzip
+output differs between zlib builds), and `.gitattributes` marks `*.gz`
+binary. Committed: `worlds/ingolstadt-01/2026.12/` (WP14, worlds-plan
+Appendix Q: 3 × 3 km round Ingolstadt's old town, real OSM data under ODbL
+with its `LICENSE`, `NOTICE.md` and gzipped source) with the route
+`maps/ingolstadt-01/2026.12/`, and the synthetic sample (MIT)
+`worlds/fixture-town/2026.12/` (the `town` fixture) with
+`maps/fixture-town-01/2026.12/`. Re-importing a real pack by hand needs the
+exact options recorded in worlds-plan Appendix Q (the query text, including
+`--timeout`, is pinned in the manifest). Map directories without a `route.json` (content
+maps such as `synth-town-01`) are not chains and are skipped. The splash
+credits the map data ("Map data © OpenStreetMap contributors (ODbL)", the
+`OSM attribution` patches in `build-main.js`): keep it while any OSM pack
+is shipped.
 
 **Script load order matters** (see `index.html`): `cluster → metrics → lanes →
 traffic → world → … → api → content → feedback → main`. The API bundle must

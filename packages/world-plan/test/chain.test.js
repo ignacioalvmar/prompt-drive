@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -159,6 +160,50 @@ test('the CLIs round-trip offline: import-osm, build-route, check', () => {
     assert.equal(ck.status, 1);
     assert.match(ck.stdout, /^world fixture-town@2026\.12 +FAIL hash_mismatch: network\.json/m);
     assert.match(ck.stdout, /^map {3}fixture-town-01@2026\.12 +FAIL bad_world/m);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a kept source can be stored gzipped (--keep-raw --gzip)', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'world-plan-gz-'));
+  try {
+    const input = path.join(FIXTURE_DIR, 'town.osm.json');
+    const text = fs.readFileSync(input, 'utf8');
+    const args = (extra) => ['--root', root, '--id', 'fixture-town', '--version', '2026.12', '--source', 'fixture',
+      '--origin', FIXTURE_ORIGIN.lat + ',' + FIXTURE_ORIGIN.lon].concat(extra);
+    assert.equal(run('import-osm', args(['--input', input, '--gzip'])).status, 2, '--gzip needs --keep-raw');
+    const imp = run('import-osm', args(['--input', input, '--keep-raw', '--gzip']));
+    assert.equal(imp.status, 0, imp.stdout + imp.stderr);
+    assert.match(imp.stdout, /source\.osm\.json\.gz /);
+    const packDir = path.join(root, 'worlds', 'fixture-town', '2026.12');
+    assert.deepEqual(fs.readdirSync(packDir).sort(), ['LICENSE', 'NOTICE.md', 'areas.json', 'manifest.json', 'network.json', 'source.osm.json.gz']);
+    const gzPath = path.join(packDir, 'source.osm.json.gz');
+    assert.equal(zlib.gunzipSync(fs.readFileSync(gzPath)).toString('utf8'), text);
+    // The same pack again, also from a gzipped --input: unchanged (texts compared, not gzip bytes).
+    const gzInput = path.join(root, 'town.osm.json.gz');
+    fs.writeFileSync(gzInput, zlib.gzipSync(text, { level: 1 }));
+    assert.match(run('import-osm', args(['--input', gzInput, '--keep-raw', '--gzip'])).stdout, /^unchanged /m);
+    // The plain form is a different storage: refused without --force, replaced with it.
+    assert.match(run('import-osm', args(['--input', input, '--keep-raw'])).stdout, /error exists/);
+    assert.equal(run('import-osm', args(['--input', input, '--keep-raw', '--force'])).status, 0);
+    assert.ok(fs.existsSync(path.join(packDir, 'source.osm.json')) && !fs.existsSync(gzPath), 'stored once, plain');
+    assert.equal(run('import-osm', args(['--input', input, '--keep-raw', '--gzip', '--force'])).status, 0);
+    assert.ok(fs.existsSync(gzPath) && !fs.existsSync(path.join(packDir, 'source.osm.json')), 'stored once, gzipped');
+
+    let ck = run('check', ['--root', root]);
+    assert.equal(ck.status, 0, ck.stdout + ck.stderr);
+    assert.match(ck.stdout, /^world fixture-town@2026\.12 +ok {2}re-imported from source\.osm\.json\.gz, identical$/m);
+    // A changed source fails the re-import; a broken .gz or a name stored twice is unreadable.
+    fs.writeFileSync(gzPath, zlib.gzipSync(text.replace('"Nordweg"', '"Nordpfad"')));
+    ck = run('check', ['--root', root]);
+    assert.equal(ck.status, 1);
+    assert.match(ck.stdout, /FAIL mismatch: .* differ from a re-import/);
+    fs.writeFileSync(gzPath, 'not gzip');
+    assert.match(run('check', ['--root', root]).stdout, /FAIL unreadable: source\.osm\.json\.gz does not gunzip/);
+    fs.writeFileSync(gzPath, zlib.gzipSync(text));
+    fs.writeFileSync(path.join(packDir, 'source.osm.json'), text);
+    assert.match(run('check', ['--root', root]).stdout, /FAIL unreadable: .* holds both source\.osm\.json and source\.osm\.json\.gz/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

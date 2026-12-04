@@ -8,9 +8,9 @@
  * Under --root (default: the current directory):
  *   worlds/<id>/<ver>/  must decode (pack/pack.js: hashes, format, content)
  *                       and sit in the directory its manifest names; when it
- *                       keeps its source.osm.json, the pack is imported again
- *                       from it and every file must come out byte for byte
- *                       the same;
+ *                       keeps its source.osm.json (or source.osm.json.gz),
+ *                       the pack is imported again from it and every file
+ *                       must come out byte for byte the same;
  *   maps/<id>/<ver>/    with a route.json: its pinned world must decode with
  *                       the pinned SHA-256, and the chain rebuilt from the
  *                       route.json request must match route.json and
@@ -24,11 +24,12 @@ import path from 'node:path';
 import { importOsm } from '../src/osm/import.js';
 import { encodeWorldPack, WORLD_PACK_FILES } from '../src/pack/pack.js';
 import { checkMapChain, MAP_CHAIN_FILES } from '../src/chain/chain.js';
-import { UsageError, parseArgs, readDirFiles, loadWorldDir, subdirs, rel } from './io.js';
+import { UsageError, parseArgs, readDirFiles, loadWorldDir, storedName, subdirs, rel } from './io.js';
 
 const USAGE = 'usage: check.js [--root <dir>] [--json]';
 
-// Import a pack again from its source.osm.json; null when it matches, else a message.
+// Import a pack again from its source.osm.json (read gunzipped when stored as
+// .gz); null when it matches, else a message.
 function reimport(pack) {
   const m = JSON.parse(pack.files['manifest.json']);
   const s = m.source || {};
@@ -74,6 +75,7 @@ function main(argv) {
       }
       r.reimported = 'source.osm.json' in pack.files;
       if (r.reimported) {
+        r.source = storedName(dir, 'source.osm.json');
         const bad = reimport(pack);
         if (bad) {
           r.code = 'mismatch';
@@ -88,7 +90,13 @@ function main(argv) {
   for (const id of subdirs(path.join(root, 'maps'))) {
     for (const version of subdirs(path.join(root, 'maps', id))) {
       const dir = path.join(root, 'maps', id, version);
-      const files = readDirFiles(dir);
+      let files;
+      try {
+        files = readDirFiles(dir);
+      } catch (e) {
+        results.maps.push({ id, version, dir: rel(root, dir), ok: false, code: 'unreadable', message: e.message });
+        continue;
+      }
       if (!('route.json' in files)) continue;
       const r = { id, version, dir: rel(root, dir), ok: false };
       results.maps.push(r);
@@ -133,7 +141,7 @@ function main(argv) {
     console.log(JSON.stringify(results, null, 2));
   } else {
     for (const w of results.worlds) {
-      console.log('world ' + (w.id + '@' + w.version).padEnd(28) + (w.ok ? 'ok  ' + (w.reimported ? 're-imported from source.osm.json, identical' : 'decoded (no source.osm.json to re-import)') : 'FAIL ' + w.code + ': ' + w.message));
+      console.log('world ' + (w.id + '@' + w.version).padEnd(28) + (w.ok ? 'ok  ' + (w.reimported ? 're-imported from ' + w.source + ', identical' :'decoded (no source.osm.json to re-import)') : 'FAIL ' + w.code + ': ' + w.message));
     }
     for (const m of results.maps) {
       console.log('map   ' + (m.id + '@' + m.version).padEnd(28) + (m.ok ? 'ok  rebuilt on ' + m.world + ', ' + MAP_CHAIN_FILES.join(' and ') + ' identical' : 'FAIL ' + m.code + ': ' + m.message));
