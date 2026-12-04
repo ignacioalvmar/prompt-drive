@@ -165,9 +165,11 @@ integration map are in
   always gives the same highway. The highway and the test worlds can also run
   **right-hand traffic** (`?world=highway;hand:right`, or **Traffic** in the world section):
   the ego, the autopilot, traffic, the lane markings, warning signs and the highway kit are
-  mirrored, on the same road. The rural road stays left-hand traffic. The **world** section of the settings
-  sidebar shows the world running now and loads another one (the highway, a test table or
-  a custom spec) or goes back to the rural road; agents use `PromptDrive.world.*` and the
+  mirrored, on the same road. The rural road stays left-hand traffic. A **map world**
+  (`?map=ingolstadt-01@2026.12`) follows a real route through an OpenStreetMap extract
+  (see [OpenStreetMap world packs](#openstreetmap-world-packs)). The **world** section of the settings
+  sidebar shows the world running now and loads another one (the highway, a test table,
+  a map or a custom spec) or goes back to the rural road; agents use `PromptDrive.world.*` and the
   `world.*` config keys ([`API.md`](API.md#worlds--world)).
 - **Width range** — very wide carriageways (≳18 m) forced onto hilly terrain bank steeply
   and look uneven, so lane width is capped to a well-behaved range; 1+1, 2+2 and one-way
@@ -391,9 +393,23 @@ A **world pack** (`worlds/<id>/<version>/`) is a road network with building
 footprints and land use, imported from OpenStreetMap, projected to metres
 around an origin and pinned by a SHA-256 hash. A **map** (`maps/<id>/<version>/`)
 is a route through one pack (`route.json`) and the engine road that follows it
-(`corridor.json`). The engine does not load them yet; that is the next step of
-[`worlds-plan.md`](worlds-plan.md) (WP15). The tools run in Node, with no
-dependencies:
+(`corridor.json`).
+
+**Driving a map.** Open the sim with `?map=ingolstadt-01@2026.12` (or pick the
+map in the **world** section of the settings sidebar) to drive the route in
+right-hand traffic: the road follows the real streets, with their lanes and
+speed limits, kerbs and pavements where buildings stand, and the map data is
+credited in the top-left corner. Before the engine builds any road, the page
+fetches the route and the pack's manifest and licence files and checks each
+against a SHA-256 hash pinned in the build. If anything is missing or
+different, a dialog says which file failed and offers the rural road instead.
+A map is never swapped for another road without telling you. Agents read the
+street, OpenStreetMap edge and position under the car through
+`PromptDrive.world.*` and telemetry ([`API.md`](API.md#worlds--world)).
+Buildings and side streets come next ([`worlds-plan.md`](worlds-plan.md)
+WP16).
+
+The tools run in Node, with no dependencies:
 
 ```bash
 npm run world:import -- --id <id> --version <ver> --bbox <s,w,n,e> --keep-raw --gzip   # fetch from Overpass
@@ -420,7 +436,8 @@ the [Open Database License 1.0](https://opendatacommons.org/licenses/odbl/1-0/)
 own `LICENSE` and `NOTICE.md`: keep them with the data, and do not commit OSM
 data outside a pack directory. The splash credits the map data under its
 licence line and in **Attributions** (also reachable while driving: pause with
-Esc). The synthetic `fixture-town` sample is MIT.
+Esc), and a map world credits it in the top-left corner while you drive. The
+synthetic `fixture-town` sample is MIT.
 
 ## Deploy
 

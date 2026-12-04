@@ -1978,6 +1978,216 @@ function createSteerCorridor(profile, opts) {
 }
 
 
+/* --- hash.js --- */
+// Canonical JSON and SHA-256 for world packs (worlds-plan.md §4.5, WP12).
+//
+// The same algorithms as packages/vehicle-content/src/{canonical,sha256}.js
+// (sorted keys, no whitespace; synchronous plain-JS SHA-256 over UTF-8), so a
+// pack hashes identically in Node and the browser. Copied rather than
+// imported to keep this package free of dependencies and the file bundleable
+// on its own (WP15); test/pack.test.js checks both against each other and
+// against node:crypto. Top-level names are prefixed `pk` / `PK_`.
+
+const PK_SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function pkUtf8Bytes(str) {
+  if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(str);
+  const out = [];
+  for (let i = 0; i < str.length; i++) {
+    let c = str.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < str.length) {
+      c = 0x10000 + ((c - 0xd800) << 10) + (str.charCodeAt(++i) - 0xdc00);
+    }
+    if (c < 0x80) out.push(c);
+    else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 63));
+    else if (c < 0x10000) out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+    else out.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+  }
+  return Uint8Array.from(out);
+}
+
+/** UTF-8 byte length of a string. */
+function pkByteLength(str) {
+  return pkUtf8Bytes(String(str)).length;
+}
+
+/** SHA-256 of a string's UTF-8 bytes, lowercase hex. */
+function pkSha256Hex(str) {
+  const msg = pkUtf8Bytes(String(str));
+  const bitLen = msg.length * 8;
+  const total = ((msg.length + 9 + 63) >> 6) << 6;
+  const buf = new Uint8Array(total);
+  buf.set(msg);
+  buf[msg.length] = 0x80;
+  const hi = Math.floor(bitLen / 0x100000000);
+  const lo = bitLen >>> 0;
+  buf[total - 8] = (hi >>> 24) & 255; buf[total - 7] = (hi >>> 16) & 255;
+  buf[total - 6] = (hi >>> 8) & 255; buf[total - 5] = hi & 255;
+  buf[total - 4] = (lo >>> 24) & 255; buf[total - 3] = (lo >>> 16) & 255;
+  buf[total - 2] = (lo >>> 8) & 255; buf[total - 1] = lo & 255;
+
+  const H = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+  const W = new Uint32Array(64);
+  for (let off = 0; off < total; off += 64) {
+    for (let i = 0; i < 16; i++) {
+      const j = off + i * 4;
+      W[i] = (buf[j] << 24) | (buf[j + 1] << 16) | (buf[j + 2] << 8) | buf[j + 3];
+    }
+    for (let i = 16; i < 64; i++) {
+      const a = W[i - 15], b = W[i - 2];
+      const s0 = ((a >>> 7) | (a << 25)) ^ ((a >>> 18) | (a << 14)) ^ (a >>> 3);
+      const s1 = ((b >>> 17) | (b << 15)) ^ ((b >>> 19) | (b << 13)) ^ (b >>> 10);
+      W[i] = (W[i - 16] + s0 + W[i - 7] + s1) | 0;
+    }
+    let a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + PK_SHA256_K[i] + W[i]) | 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) | 0;
+      h = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;
+    }
+    H[0] = (H[0] + a) | 0; H[1] = (H[1] + b) | 0; H[2] = (H[2] + c) | 0; H[3] = (H[3] + d) | 0;
+    H[4] = (H[4] + e) | 0; H[5] = (H[5] + f) | 0; H[6] = (H[6] + g) | 0; H[7] = (H[7] + h) | 0;
+  }
+  let hex = '';
+  for (let i = 0; i < 8; i++) hex += (H[i] >>> 0).toString(16).padStart(8, '0');
+  return hex;
+}
+
+/** Canonical JSON: sorted keys, no whitespace, undefined keys dropped; throws on non-finite numbers. */
+function pkCanonicalJson(value) {
+  if (value === null || typeof value !== 'object') {
+    if (typeof value === 'number' && !isFinite(value)) throw new Error('canonicalJson: non-finite number');
+    return JSON.stringify(value === undefined ? null : value);
+  }
+  if (Array.isArray(value)) return '[' + value.map(pkCanonicalJson).join(',') + ']';
+  const keys = Object.keys(value).filter((k) => value[k] !== undefined).sort();
+  return '{' + keys.map((k) => JSON.stringify(k) + ':' + pkCanonicalJson(value[k])).join(',') + '}';
+}
+
+
+/* --- projection.js --- */
+// Local metric projection between WGS84 and the engine's world frame.
+//
+// WGS84 (lat, lon, h) -> ECEF -> ENU (east, north, up) at a pinned origin.
+// The engine frame is x = east, z = south, y = up: north is -z. Mapping north
+// to +z would mirror the map, because the engine's +normal (the driver's
+// right) is (-sin a, cos a) for heading a with direction (cos a, sin a).
+//
+// Heading `a` (radians, the engine's node.a) and compass bearing (degrees
+// clockwise from north) are related by bearing = a + 90 deg.
+
+const WGS84_A = 6378137;
+const WGS84_F = 1 / 298.257223563;
+const WGS84_E2 = WGS84_F * (2 - WGS84_F);
+const DEG = Math.PI / 180;
+
+function toEcef(latDeg, lonDeg, h) {
+  const phi = latDeg * DEG;
+  const lam = lonDeg * DEG;
+  const sp = Math.sin(phi);
+  const cp = Math.cos(phi);
+  const n = WGS84_A / Math.sqrt(1 - WGS84_E2 * sp * sp);
+  return {
+    x: (n + h) * cp * Math.cos(lam),
+    y: (n + h) * cp * Math.sin(lam),
+    z: (n * (1 - WGS84_E2) + h) * sp,
+  };
+}
+
+function fromEcef(x, y, z) {
+  const lon = Math.atan2(y, x);
+  const p = Math.hypot(x, y);
+  let phi = Math.atan2(z, p * (1 - WGS84_E2));
+  let h = 0;
+  for (let k = 0; k < 6; k++) {
+    const sp = Math.sin(phi);
+    const n = WGS84_A / Math.sqrt(1 - WGS84_E2 * sp * sp);
+    h = p / Math.cos(phi) - n;
+    phi = Math.atan2(z, p * (1 - (WGS84_E2 * n) / (n + h)));
+  }
+  return { lat: phi / DEG, lon: lon / DEG, h };
+}
+
+/**
+ * Create a projection pinned at `origin` ({ lat, lon } in degrees, optional
+ * `h` in metres). The origin maps to world (0, 0, 0).
+ */
+function createProjection(origin) {
+  const lat0 = origin ? origin.lat : undefined;
+  const lon0 = origin ? origin.lon : undefined;
+  const h0 = origin && origin.h != null ? origin.h : 0;
+  if (
+    !Number.isFinite(lat0) || !Number.isFinite(lon0) || !Number.isFinite(h0) ||
+    Math.abs(lat0) > 89 || Math.abs(lon0) > 180
+  ) {
+    throw new Error('createProjection: origin needs finite lat (|lat| <= 89) and lon');
+  }
+  const o = toEcef(lat0, lon0, h0);
+  const sphi = Math.sin(lat0 * DEG);
+  const cphi = Math.cos(lat0 * DEG);
+  const slam = Math.sin(lon0 * DEG);
+  const clam = Math.cos(lon0 * DEG);
+
+  return {
+    origin: { lat: lat0, lon: lon0, h: h0 },
+    /**
+     * WGS84 -> world. `y` is height above the tangent plane at the origin; a
+     * flat world ignores it (the ground drops about d^2 / 2R, 0.7 m at 3 km).
+     */
+    toLocal(lat, lon, h = 0) {
+      const p = toEcef(lat, lon, h);
+      const dx = p.x - o.x;
+      const dy = p.y - o.y;
+      const dz = p.z - o.z;
+      const east = -slam * dx + clam * dy;
+      const north = -sphi * clam * dx - sphi * slam * dy + cphi * dz;
+      const up = cphi * clam * dx + cphi * slam * dy + sphi * dz;
+      return { x: east, y: up, z: -north };
+    },
+    /**
+     * World -> WGS84. Pass the `y` that toLocal returned for an exact round
+     * trip; with y = 0 a point 3 km from the origin moves by about 0.3 mm.
+     */
+    toWgs84(x, z, y = 0) {
+      const east = x;
+      const north = -z;
+      const up = y;
+      const dx = -slam * east - sphi * clam * north + cphi * clam * up;
+      const dy = clam * east - sphi * slam * north + cphi * slam * up;
+      const dz = cphi * north + sphi * up;
+      return fromEcef(o.x + dx, o.y + dy, o.z + dz);
+    },
+  };
+}
+
+/** Engine heading (radians) -> compass bearing in [0, 360) degrees. */
+function headingToBearing(a) {
+  const b = (a / DEG + 90) % 360;
+  return b < 0 ? b + 360 : b;
+}
+
+/** Compass bearing (degrees) -> engine heading in (-PI, PI]. */
+function bearingToHeading(bearingDeg) {
+  let a = (bearingDeg - 90) * DEG;
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a <= -Math.PI) a += Math.PI * 2;
+  return a;
+}
+
+
 /* --- registry.js --- */
 /**
  * World registry: the kinds of world, which of them this build can load, and
@@ -2037,9 +2247,12 @@ function createSteerCorridor(profile, opts) {
  *
  * A map world names a pinned route through an OpenStreetMap pack,
  * '<mapId>@<version>' like the content maps under maps/<mapId>/<version>/:
- * { kind: 'map', map: 'ingolstadt-01@2027.01' }, string form
- * 'map:ingolstadt-01@2027.01' (`?map=ingolstadt-01@2027.01`). No map world
- * ships yet (WORLD_MAPS is empty), so a well-formed name answers unknown_map.
+ * { kind: 'map', map: 'ingolstadt-01@2026.12' }, string form
+ * 'map:ingolstadt-01@2026.12' (`?map=ingolstadt-01@2026.12`). Only maps in
+ * WORLD_MAPS load; another well-formed name answers unknown_map. A map world
+ * takes no table, lanes, deco, pose or hand: its corridor.json brings them,
+ * and the loader (loader.js) fetches it and checks it against the pins below
+ * before the engine builds any road (worlds-plan.md WP15).
  */
 
 
@@ -2053,8 +2266,8 @@ const WORLD_KINDS = ['rural', 'highway', 'suburban', 'urban', 'map', 'test'];
 /** Traffic hands: the side of the road traffic keeps to (see header). */
 const WORLD_HANDS = ['left', 'right'];
 
-/** Kinds this build can load. The rest arrive with WP15-WP19. */
-const WORLD_AVAILABLE = { rural: true, highway: true, test: true };
+/** Kinds this build can load. The rest arrive with WP18-WP19. */
+const WORLD_AVAILABLE = { rural: true, highway: true, map: true, test: true };
 
 /**
  * Synthetic kinds: laid out from the scene seed by a generator, endless, with
@@ -2073,8 +2286,26 @@ const WORLD_SYNTHETIC = {
  * Map worlds this build can load, by '<mapId>@<version>' (worlds-plan.md
  * WP12-WP15). Content maps pinned on the native road (synth-town-01) are not
  * map worlds: PromptDrive.content.map.apply loads them.
+ *
+ * Each entry pins one chain (worlds-plan.md §4.5): `corridorSha256` is the
+ * SHA-256 of maps/<mapId>/<version>/corridor.json (its LF text), which pins
+ * route.json (`routeSha256`, the SHA-256 of its canonical JSON) and the world
+ * pack (`worldSha256`, the pack id: the SHA-256 of its canonical manifest).
+ * `hand` is the corridor's traffic hand, needed before the corridor arrives
+ * (the engine reads it while it builds its materials). A rebuilt map gets a
+ * new version and new pins; test/world/map.test.js checks them against the
+ * committed files.
  */
-const WORLD_MAPS = {};
+const WORLD_MAPS = {
+  'ingolstadt-01@2026.12': {
+    label: 'Ingolstadt: 3.05 km from Neuburger Straße round the north of the old town to Goethestraße (OpenStreetMap, right-hand traffic)',
+    hand: 'right',
+    world: 'ingolstadt-01@2026.12',
+    worldSha256: 'c01be2d55429cd3b525376edc12075ba5ba7293f75ed782f2094617c42ae07f2',
+    routeSha256: 'd7bd35e70ddf9e0651e18269161f73c5fbc92cc4ceeb1bfa5acf5ada9975d6e0',
+    corridorSha256: '99072e1afd3fbd192082263432b1af6c2e57a13a1dbf035b263299750101b5d2',
+  },
+};
 
 /** '<mapId>@<version>': lower-case id, version of letters, digits and . _ - */
 const WORLD_MAP_NAME = /^[a-z0-9][a-z0-9-]{0,63}@[0-9A-Za-z][0-9A-Za-z._-]{0,31}$/;
@@ -2413,6 +2644,16 @@ function normaliseWorld(input) {
   if (!WORLD_AVAILABLE[kind]) {
     return worldError('kind_unavailable', 'world kind "' + kind + '" is not available in this build yet');
   }
+  if (kind === 'map') {
+    if (cfg.map == null) {
+      const known = Object.keys(WORLD_MAPS);
+      return worldError('bad_config', 'a map world needs map "<mapId>@<version>"' + (known.length ? ' (known: ' + known.join(', ') + ')' : ''));
+    }
+    if (cfg.test != null || cfg.segments != null || cfg.lanes != null || cfg.deco != null || cfg.pose != null) {
+      return worldError('bad_config', 'a map world brings its own road, lanes, roadside and start pose; it takes no test, segments, lanes, deco or pose');
+    }
+    return { ok: true, value: { kind: 'map', map: cfg.map } };
+  }
   if (kind === 'rural') {
     if (cfg.test != null || cfg.segments != null || cfg.lanes != null || cfg.deco != null || cfg.pose != null) {
       return worldError('bad_config', 'the rural world takes no test, segments, lanes, deco or pose');
@@ -2463,13 +2704,15 @@ function normaliseWorld(input) {
   return { ok: true, value: out };
 }
 
-/** Traffic hand of a config: 'right' or 'left'. */
+/** Traffic hand of a config: 'right' or 'left'. A map world's is pinned. */
 function worldHand(cfg) {
+  if (cfg && cfg.kind === 'map') return hasOwn(WORLD_MAPS, cfg.map) && WORLD_MAPS[cfg.map].hand === 'right' ? 'right' : 'left';
   return cfg && cfg.hand === 'right' ? 'right' : 'left';
 }
 
 /** Canonical config -> spec string (pose not included; see `worldPose`). */
 function worldSpec(cfg) {
+  if (cfg && cfg.kind === 'map') return 'map:' + cfg.map;
   const hand = worldHand(cfg) === 'right' ? ';hand:right' : '';
   if (!cfg || cfg.kind === 'rural') return 'rural';
   if (cfg.test) return 'test:' + cfg.test + hand;
@@ -2485,6 +2728,8 @@ function worldSpec(cfg) {
  */
 function worldId(cfg) {
   if (!cfg || cfg.kind === 'rural') return 'rural';
+  // A map's name pins its geometry and its hand.
+  if (cfg.kind === 'map') return 'map:' + cfg.map;
   const hand = worldHand(cfg) === 'right' ? '/rh' : '';
   // A synthetic world is a function of the seed, which the progress key
   // already holds.
@@ -2562,6 +2807,32 @@ function resolveWorld(cfg) {
   const terrain = worldTerrainName(cfg.kind);
   const hand = worldHand(cfg);
   const handLabel = hand === 'right' ? ' (right-hand traffic)' : '';
+  if (cfg.kind === 'map') {
+    // The road, lanes, roadside and start pose arrive with the corridor: the
+    // facade fills them in from the loader's result (WorldRoads.js adoptMap)
+    // before the engine builds any road. Until then the descriptor holds the
+    // pins.
+    const pin = WORLD_MAPS[cfg.map];
+    return {
+      id: id,
+      kind: 'map',
+      spec: worldSpec(cfg),
+      label: pin.label,
+      guided: true,
+      hand: hand,
+      generator: null,
+      segments: null,
+      table: null,
+      lanes: null,
+      stamps: null,
+      deco: null,
+      decoCompiled: null,
+      pose0: null,
+      suffix: worldSuffix(cfg),
+      terrain: terrain,
+      map: { name: cfg.map, pin: Object.assign({}, pin) },
+    };
+  }
   if (hasOwn(WORLD_SYNTHETIC, cfg.kind)) {
     const syn = WORLD_SYNTHETIC[cfg.kind];
     const lanes = checkLaneSegments(syn.lanes).value;
@@ -2625,7 +2896,7 @@ function listWorlds() {
     hands: WORLD_HANDS.slice(),
     terrains: Object.keys(TERRAIN_PROFILES).map((name) => ({ name: name, label: TERRAIN_PROFILES[name].label })),
     decoProfiles: Object.keys(DECO_PROFILES).map((name) => Object.assign({ name: name }, DECO_PROFILES[name])),
-    maps: Object.keys(WORLD_MAPS).map((name) => ({ spec: 'map:' + name, map: name, label: WORLD_MAPS[name].label })),
+    maps: Object.keys(WORLD_MAPS).map((name) => ({ spec: 'map:' + name, map: name, label: WORLD_MAPS[name].label, hand: WORLD_MAPS[name].hand, world: WORLD_MAPS[name].world })),
     tests: Object.keys(WORLD_TEST_TABLES).map((name) => ({
       spec: 'test:' + name,
       label: WORLD_TEST_TABLES[name].label,
@@ -2736,6 +3007,425 @@ class WorldStore {
 }
 
 
+/* --- loader.js --- */
+/**
+ * Map world loader (worlds-plan.md WP15, §4.5).
+ *
+ * A map world runs on one pinned chain:
+ *
+ *   registry pin ─► maps/<mapId>/<ver>/corridor.json   SHA-256 of its LF text
+ *                     ├─ route  ─► route.json           SHA-256 of its canonical JSON
+ *                     └─ world  ─► worlds/<id>/<ver>/manifest.json
+ *                                    (the pack id: SHA-256 of the canonical
+ *                                    manifest, which pins every pack file)
+ *
+ * corridor.json holds what the engine road follows: the start pose, the steer
+ * table, the lane and roadside runs, the edge under every node and the
+ * junctions the road crosses. The loader fetches it with route.json, the
+ * manifest and the pack's licence files, checks every link of the chain and
+ * decodes the corridor into the tables the facade serves (WorldRoads.js).
+ *
+ * It fails closed: a missing file, a wrong hash, files that disagree or a
+ * table the engine cannot run is an error { ok: false, code, file, message }.
+ * The facade then keeps the engine from building any road and shows a
+ * blocking overlay (ldShowOverlay); nothing falls back to another road.
+ * Codes: fetch_failed, hash_mismatch, bad_json, bad_format,
+ * unsupported_version, bad_chain, bad_content.
+ *
+ * network.json and areas.json are not fetched: nothing reads them yet. The
+ * map scenery (WP16) checks them against the manifest verified here.
+ *
+ * Bundled into world.js in one scope with registry.js (checkSegments,
+ * checkPose, WORLD_LIMITS, worldLaneWidth, expandWorldSegments) and the
+ * world-plan modules; top-level names are prefixed LD_ / ld.
+ */
+
+
+
+
+
+
+const LD_CORRIDOR_FORMAT = 'prompt-drive/corridor';
+const LD_ROUTE_FORMAT = 'prompt-drive/route';
+const LD_PACK_FORMAT = 'prompt-drive/world';
+const LD_FORMAT_VERSION = 1;
+
+/** Pack files the loader checks besides the manifest (the licence travels with the data). */
+const LD_PACK_FILES = ['LICENSE', 'NOTICE.md'];
+
+/** Highest steer quantisation step a corridor may use (corridor/steer.js uses 1e4). */
+const LD_MAX_QUANT = 1e6;
+
+function ldFail(code, file, message) {
+  return { ok: false, code: code, file: file, message: message };
+}
+
+/** SHA-256 of a text file: its LF-normalised text (worlds-plan.md O.2). */
+function ldTextSha(text) {
+  return pkSha256Hex(String(text).replace(/\r\n/g, '\n'));
+}
+
+/** SHA-256 of a JSON value's canonical form. */
+function ldJsonSha(value) {
+  return pkSha256Hex(pkCanonicalJson(value));
+}
+
+/** 'ingolstadt-01@2026.12' -> { id, version } */
+function ldSplitName(name) {
+  const at = String(name).indexOf('@');
+  return { id: String(name).slice(0, at), version: String(name).slice(at + 1) };
+}
+
+/** Where the chain of map `name` lives, relative to the page. */
+function ldUrls(name, pin, base) {
+  const m = ldSplitName(name);
+  const w = ldSplitName(pin.world);
+  const mapDir = base + 'maps/' + m.id + '/' + m.version + '/';
+  const worldDir = base + 'worlds/' + w.id + '/' + w.version + '/';
+  const urls = {
+    'corridor.json': mapDir + 'corridor.json',
+    'route.json': mapDir + 'route.json',
+    'manifest.json': worldDir + 'manifest.json',
+  };
+  for (const f of LD_PACK_FILES) urls[f] = worldDir + f;
+  return urls;
+}
+
+function ldParse(text, file) {
+  try {
+    return { ok: true, value: JSON.parse(text) };
+  } catch (e) {
+    return ldFail('bad_json', file, file + ': ' + (e && e.message ? e.message : e));
+  }
+}
+
+function ldIsInt(v) {
+  return Number.isSafeInteger(v);
+}
+
+function ldStrOrNull(v) {
+  return v === null || typeof v === 'string';
+}
+
+/**
+ * Decode a verified corridor into the tables the facade serves. Returns
+ * { ok: true, value } or a bad_content failure. Every table is checked the
+ * way a test world's is, so a corridor can never feed the engine what a
+ * hand-written table could not.
+ */
+function ldDecodeCorridor(c) {
+  const bad = (message) => ldFail('bad_content', 'corridor.json', message);
+  const st = c.steer;
+  if (!st || typeof st.quant !== 'number' || !(st.quant > 0) || st.quant > LD_MAX_QUANT || !Array.isArray(st.runs)) {
+    return bad('steer must be { quant, runs: [[count, quanta], ...] }');
+  }
+  const segments = [];
+  for (let s = 0; s < st.runs.length; s++) {
+    const run = st.runs[s];
+    if (!Array.isArray(run) || run.length !== 2 || !ldIsInt(run[1])) return bad('steer run ' + s + ' must be [count, integer quanta]');
+    // The same division as the corridor builder's march (q / STEER_QUANT).
+    segments.push([run[0], run[1] / st.quant]);
+  }
+  const seg = checkSegments(segments);
+  if (!seg.ok) return bad('steer: ' + seg.message);
+  const table = expandWorldSegments(seg.value);
+  if (c.nodes !== table.length) return bad('nodes is ' + c.nodes + ' but the steer table has ' + table.length);
+
+  const lanes = checkLaneSegments(c.lanes);
+  if (!lanes.ok) return bad('lanes: ' + lanes.message);
+  const deco = checkDecoSegments(c.deco);
+  if (!deco.ok) return bad('deco: ' + deco.message);
+  const pose = checkPose(c.pose0);
+  if (!pose.ok) return bad('pose0: ' + pose.message);
+
+  for (const key of ['spawnNode', 'startNode', 'routeEndNode']) {
+    if (!ldIsInt(c[key]) || c[key] < 0 || c[key] > WORLD_LIMITS.nodes) return bad(key + ' must be a node index');
+  }
+  if (c.startNode !== WORLD_LIMITS.straightStart || c.spawnNode >= c.startNode) {
+    return bad('the road must start straight: startNode ' + WORLD_LIMITS.straightStart + ', spawnNode before it');
+  }
+  if (c.routeEndNode < c.startNode) return bad('routeEndNode is before startNode');
+
+  let projection;
+  try {
+    projection = createProjection(c.origin);
+  } catch (e) {
+    return bad('origin: ' + (e && e.message ? e.message : e));
+  }
+
+  // Edges: the list in route order and, per node, the index of its edge.
+  const ed = c.edges;
+  if (!ed || !Array.isArray(ed.list) || !Array.isArray(ed.runs) || ed.list.length === 0) return bad('edges must be { list, runs }');
+  const edges = [];
+  for (let i = 0; i < ed.list.length; i++) {
+    const e = ed.list[i];
+    if (!Array.isArray(e) || e.length !== 5 || typeof e[0] !== 'string' || (e[1] !== 1 && e[1] !== -1) || !ldStrOrNull(e[2]) || !ldStrOrNull(e[3]) || !ldStrOrNull(e[4])) {
+      return bad('edge ' + i + ' must be [id, dir ±1, name, ref, class]');
+    }
+    edges.push({ id: e[0], dir: e[1], name: e[2], ref: e[3], cls: e[4] });
+  }
+  let edgeNodes = 0;
+  for (const run of ed.runs) {
+    if (!Array.isArray(run) || run.length !== 2 || !ldIsInt(run[0]) || run[0] < 1 || !ldIsInt(run[1]) || run[1] < 0 || run[1] >= edges.length) {
+      return bad('edge runs must be [count, index into edges.list]');
+    }
+    edgeNodes += run[0];
+    if (edgeNodes > WORLD_LIMITS.nodes) return bad('edge runs cover too many nodes');
+  }
+  if (edgeNodes < c.routeEndNode) return bad('edge runs end at node ' + edgeNodes + ', before routeEndNode ' + c.routeEndNode);
+  const edgeOf = new Int32Array(edgeNodes);
+  let k = 0;
+  for (const run of ed.runs) {
+    for (let n = 0; n < run[0]; n++) edgeOf[k++] = run[1];
+  }
+
+  // Junctions the road crosses: [node, OSM node id], several per node possible.
+  if (!Array.isArray(c.junctions)) return bad('junctions must be [[node, vertex], ...]');
+  const junctionsAt = new Map();
+  for (const j of c.junctions) {
+    if (!Array.isArray(j) || j.length !== 2 || !ldIsInt(j[0]) || j[0] < 0 || j[0] >= edgeNodes || !ldIsInt(j[1])) {
+      return bad('junctions must be [[node, vertex], ...] on the route');
+    }
+    if (!junctionsAt.has(j[0])) junctionsAt.set(j[0], []);
+    junctionsAt.get(j[0]).push(j[1]);
+  }
+
+  const width = worldLaneWidth(WORLD_KIND_TERRAIN.map);
+  return {
+    ok: true,
+    value: {
+      segments: seg.value,
+      table: table,
+      lanes: lanes.value,
+      stamps: compileStamps(lanes.value, width),
+      deco: deco.value,
+      decoCompiled: compileDeco(deco.value),
+      pose0: pose.value,
+      spawnNode: c.spawnNode,
+      startNode: c.startNode,
+      routeEndNode: c.routeEndNode,
+      nodes: table.length,
+      origin: { lat: c.origin.lat, lon: c.origin.lon },
+      projection: projection,
+      edges: edges,
+      edgeOf: edgeOf,
+      junctions: c.junctions.length,
+      junctionsAt: junctionsAt,
+      report: c.report && typeof c.report === 'object' ? JSON.parse(JSON.stringify(c.report)) : null,
+    },
+  };
+}
+
+/**
+ * Check the fetched files of map `name` against its pin. `texts` maps file
+ * names to their text. Returns { ok: true, map } or a failure.
+ */
+function ldVerifyChain(name, pin, texts) {
+  const m = ldSplitName(name);
+  const w = ldSplitName(pin.world);
+
+  // 1. The corridor is the file this build pins.
+  const corridorSha = ldTextSha(texts['corridor.json']);
+  if (corridorSha !== pin.corridorSha256) {
+    return ldFail('hash_mismatch', 'corridor.json', 'corridor.json is ' + corridorSha + '; this build pins ' + pin.corridorSha256);
+  }
+  const cp = ldParse(texts['corridor.json'], 'corridor.json');
+  if (!cp.ok) return cp;
+  const c = cp.value;
+  if (!c || c.format !== LD_CORRIDOR_FORMAT) return ldFail('bad_format', 'corridor.json', 'corridor.json is not a ' + LD_CORRIDOR_FORMAT + ' file');
+  if (c.format_version !== LD_FORMAT_VERSION) return ldFail('unsupported_version', 'corridor.json', 'corridor.json format_version ' + c.format_version + ' (this build reads ' + LD_FORMAT_VERSION + ')');
+  if (!c.map || c.map.id !== m.id || c.map.version !== m.version) return ldFail('bad_chain', 'corridor.json', 'corridor.json is map ' + (c.map ? c.map.id + '@' + c.map.version : '?') + ', not ' + name);
+  if (!c.world || c.world.id !== w.id || c.world.version !== w.version || c.world.sha256 !== pin.worldSha256) {
+    return ldFail('bad_chain', 'corridor.json', 'corridor.json pins world ' + (c.world ? c.world.id + '@' + c.world.version + ' ' + c.world.sha256 : '?') + '; this build pins ' + pin.world + ' ' + pin.worldSha256);
+  }
+  if (c.route !== pin.routeSha256) return ldFail('bad_chain', 'corridor.json', 'corridor.json pins route ' + c.route + '; this build pins ' + pin.routeSha256);
+  if (c.hand !== pin.hand) return ldFail('bad_chain', 'corridor.json', 'corridor.json drives on the ' + c.hand + '; this build pins ' + pin.hand + '-hand traffic');
+
+  // 2. The route is the one the corridor was built from.
+  const rp = ldParse(texts['route.json'], 'route.json');
+  if (!rp.ok) return rp;
+  const r = rp.value;
+  const routeSha = ldJsonSha(r);
+  if (routeSha !== c.route) return ldFail('hash_mismatch', 'route.json', 'route.json is ' + routeSha + '; corridor.json pins ' + c.route);
+  if (!r || r.format !== LD_ROUTE_FORMAT || r.format_version !== LD_FORMAT_VERSION) return ldFail('bad_format', 'route.json', 'route.json is not a ' + LD_ROUTE_FORMAT + ' v' + LD_FORMAT_VERSION + ' file');
+  if (!r.world || r.world.sha256 !== c.world.sha256) return ldFail('bad_chain', 'route.json', 'route.json was built on another world pack than corridor.json');
+
+  // 3. The pack is the one both were built on; its licence files are its own.
+  const mp = ldParse(texts['manifest.json'], 'manifest.json');
+  if (!mp.ok) return mp;
+  const man = mp.value;
+  const packSha = ldJsonSha(man);
+  if (packSha !== pin.worldSha256) return ldFail('hash_mismatch', 'manifest.json', 'the world pack is ' + packSha + '; this build pins ' + pin.worldSha256);
+  if (!man || man.format !== LD_PACK_FORMAT || man.format_version !== LD_FORMAT_VERSION) return ldFail('bad_format', 'manifest.json', 'manifest.json is not a ' + LD_PACK_FORMAT + ' v' + LD_FORMAT_VERSION + ' manifest');
+  if (man.id !== w.id || man.version !== w.version) return ldFail('bad_chain', 'manifest.json', 'manifest.json is world ' + man.id + '@' + man.version + ', not ' + pin.world);
+  const files = man.files && typeof man.files === 'object' ? man.files : {};
+  for (const f of LD_PACK_FILES) {
+    if (!files[f] || typeof files[f].sha256 !== 'string') return ldFail('bad_format', 'manifest.json', 'manifest.json does not list ' + f);
+    const sha = ldTextSha(texts[f]);
+    if (sha !== files[f].sha256) return ldFail('hash_mismatch', f, f + ' is ' + sha + '; manifest.json pins ' + files[f].sha256);
+  }
+  const o = man.projection && man.projection.origin;
+  if (!o || !c.origin || o.lat !== c.origin.lat || o.lon !== c.origin.lon) {
+    return ldFail('bad_chain', 'corridor.json', 'corridor.json and manifest.json name different projection origins');
+  }
+
+  // 4. Tables the engine can run.
+  const dec = ldDecodeCorridor(c);
+  if (!dec.ok) return dec;
+  const lic = man.licence && typeof man.licence === 'object' ? man.licence : {};
+  return {
+    ok: true,
+    map: Object.assign(dec.value, {
+      name: name,
+      hand: c.hand,
+      world: { id: w.id, version: w.version, sha256: packSha },
+      route: routeSha,
+      corridor: corridorSha,
+      licence: { id: typeof lic.id === 'string' ? lic.id : null, attribution: typeof lic.attribution === 'string' ? lic.attribution : null },
+      osmBase: man.source && typeof man.source.osmBase === 'string' ? man.source.osmBase : null,
+    }),
+  };
+}
+
+/**
+ * Fetch and check the chain of map `name` (pinned by `pin`). Resolves to
+ * { ok: true, map } or { ok: false, code, file, message }; never rejects.
+ * opts.fetch replaces window.fetch (tests), opts.base the URL prefix.
+ */
+function loadMapWorld(name, pin, opts) {
+  const o = opts || {};
+  const fetchFn = o.fetch || (typeof fetch === 'function' ? fetch : null);
+  const t0 = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+  const elapsed = () => Math.round(((typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) - t0) * 10) / 10;
+  if (!fetchFn) return Promise.resolve(ldFail('fetch_failed', 'corridor.json', 'this page cannot fetch files'));
+  const urls = ldUrls(name, pin, o.base == null ? './' : String(o.base));
+  const names = Object.keys(urls);
+  const one = (f) =>
+    Promise.resolve()
+      .then(() => fetchFn(urls[f]))
+      .then((res) => {
+        if (!res || !res.ok) return ldFail('fetch_failed', f, urls[f] + ': HTTP ' + (res ? res.status : '?'));
+        return res.text().then((text) => ({ ok: true, text: text }));
+      })
+      .catch((e) => ldFail('fetch_failed', f, urls[f] + ': ' + (e && e.message ? e.message : e)));
+  return Promise.all(names.map(one)).then((got) => {
+    const texts = {};
+    for (let i = 0; i < names.length; i++) {
+      // Report the first missing file in chain order.
+      if (!got[i].ok) return Object.assign(got[i], { ms: elapsed() });
+      texts[names[i]] = got[i].text;
+    }
+    let res;
+    try {
+      res = ldVerifyChain(name, pin, texts);
+    } catch (e) {
+      res = ldFail('bad_content', 'corridor.json', 'unreadable chain: ' + (e && e.message ? e.message : e));
+    }
+    if (res.ok) res.map.ms = elapsed();
+    else res.ms = elapsed();
+    return res;
+  });
+}
+
+// --- Page furniture: the fail-closed overlay and the map-data credit --------
+
+const LD_OVERLAY_ID = 'pd-world-load-error';
+const LD_CREDIT_ID = 'pd-world-credit';
+
+function ldEl(tag, style, text) {
+  const n = document.createElement(tag);
+  if (style) n.style.cssText = style;
+  if (text != null) n.textContent = text;
+  return n;
+}
+
+/**
+ * Cover the page with a blocking notice: the map world did not load and the
+ * engine will not build a road. `info` = { spec, code, file, message };
+ * `actions` = { retry(), rural() }. Returns the element, or null without a
+ * document.
+ */
+function ldShowOverlay(info, actions) {
+  if (typeof document === 'undefined' || !document.body) return null;
+  const old = document.getElementById(LD_OVERLAY_ID);
+  if (old) old.remove();
+  const root = ldEl('div', 'position:fixed;inset:0;z-index:2147483000;display:flex;align-items:center;justify-content:center;' +
+    'background:rgba(16,18,22,0.94);color:#f2f2f2;font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:16px;box-sizing:border-box');
+  root.id = LD_OVERLAY_ID;
+  root.setAttribute('role', 'alertdialog');
+  root.setAttribute('aria-modal', 'true');
+  root.setAttribute('aria-labelledby', LD_OVERLAY_ID + '-title');
+  const box = ldEl('div', 'max-width:560px;width:100%;background:#22262d;border:1px solid #3a404a;border-radius:10px;padding:22px 24px;box-shadow:0 10px 40px rgba(0,0,0,0.5)');
+  const title = ldEl('div', 'font-size:19px;font-weight:600;margin-bottom:8px', 'This map world could not be loaded');
+  title.id = LD_OVERLAY_ID + '-title';
+  const what = ldEl('div', 'margin-bottom:12px;color:#c9ced6', 'Prompt Drive drives a map world only on the exact files this build pins, so it stopped before building any road.');
+  const spec = ldEl('div', 'font:13px/1.4 ui-monospace,SFMono-Regular,Consolas,monospace;background:#16191e;border-radius:6px;padding:10px 12px;margin-bottom:16px;white-space:pre-wrap;word-break:break-word');
+  spec.textContent = info.spec + '\n' + info.code + (info.file ? ' (' + info.file + ')' : '') + ': ' + info.message;
+  const btns = ldEl('div', 'display:flex;gap:10px;flex-wrap:wrap');
+  const btn = (text, primary, fn) => {
+    const b = ldEl('button', 'font:inherit;padding:8px 14px;border-radius:6px;cursor:pointer;border:1px solid ' + (primary ? '#5b8def' : '#4a505b') + ';background:' + (primary ? '#3d6fd6' : '#2c313a') + ';color:#fff', text);
+    b.type = 'button';
+    b.addEventListener('click', (e) => {
+      e.stopPropagation();
+      b.disabled = true;
+      fn();
+    });
+    return b;
+  };
+  btns.append(btn('Drive the rural road instead', true, actions.rural), btn('Try again', false, actions.retry));
+  box.append(title, what, spec, btns);
+  root.appendChild(box);
+  // Keys and clicks stay here: the game must not start behind the notice.
+  for (const type of ['keydown', 'keyup', 'keypress', 'mousedown', 'pointerdown', 'wheel']) {
+    root.addEventListener(type, (e) => e.stopPropagation());
+  }
+  document.body.appendChild(root);
+  return root;
+}
+
+/**
+ * Map-data credit in a corner while a map world runs (worlds-plan.md Q.7):
+ * the splash credits the data, but it is hidden while driving. Top left: the
+ * bottom corners hold the menu bars and the odometer and speedometer. It
+ * lives in the engine's render panel (`#game-main`, a stacking context at
+ * z-index 8) above the canvas and below the HUD bars (z-index 100) and the
+ * pause and update screens; until that panel exists it waits in the body
+ * just above it, and ldPlaceCredit() moves it in.
+ */
+function ldPlaceCredit() {
+  if (typeof document === 'undefined') return;
+  const el = document.getElementById(LD_CREDIT_ID);
+  if (!el) return;
+  const panel = document.getElementById('game-main');
+  const parent = panel || document.body;
+  if (!parent) return;
+  el.style.zIndex = panel ? '50' : '9';
+  if (el.parentElement !== parent) parent.appendChild(el);
+}
+
+function ldShowCredit(licence) {
+  if (typeof document === 'undefined' || !document.body || document.getElementById(LD_CREDIT_ID)) return null;
+  const lic = licence || {};
+  const osm = lic.id === 'ODbL-1.0' && /OpenStreetMap/.test(String(lic.attribution || ''));
+  const root = ldEl('div', 'position:absolute;left:6px;top:4px;font:11px/1.3 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;' +
+    'color:rgba(255,255,255,0.82);text-shadow:0 0 3px rgba(0,0,0,0.9);pointer-events:none;user-select:none');
+  root.id = LD_CREDIT_ID;
+  if (osm) {
+    root.append('Map data © ');
+    const a = ldEl('a', 'color:inherit;pointer-events:auto', 'OpenStreetMap contributors');
+    a.href = 'https://www.openstreetmap.org/copyright';
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    root.append(a, ' (ODbL)');
+  } else {
+    root.textContent = 'Map data: ' + (lic.attribution || 'see the world pack licence') + (lic.id ? ' (' + lic.id + ')' : '');
+  }
+  document.body.appendChild(root);
+  ldPlaceCredit();
+  return root;
+}
+
+
 /* --- WorldPanel.js --- */
 /**
  * World selection UI, injected into the game's settings sidebar as a
@@ -2808,6 +3498,8 @@ class WorldPanel {
       this._loadForm();
       this._render();
     });
+    // A map world's corridor arrives (or fails its check) after the panel is built.
+    this._unsubMap = [wr.on('load', () => this._render()), wr.on('loadError', () => this._render())];
   }
 
   _injectStyle() {
@@ -2882,6 +3574,18 @@ class WorldPanel {
     this.testSel.appendChild(custom);
     this.testRow.appendChild(this.testSel);
 
+    // Map worlds this build pins (WP15).
+    this.mapRow = wpEl('label', 'pd-wrow');
+    this.mapRow.appendChild(wpEl('span', null, 'Map'));
+    this.mapSel = wpEl('select');
+    for (const m of list.maps) {
+      const o = wpEl('option', null, m.map);
+      o.value = m.spec;
+      o.title = m.label;
+      this.mapSel.appendChild(o);
+    }
+    this.mapRow.appendChild(this.mapSel);
+
     this.specRow = wpEl('label', 'pd-wrow');
     this.specIn = wpEl('input');
     this.specIn.type = 'text';
@@ -2902,17 +3606,18 @@ class WorldPanel {
     this.handRow.appendChild(this.handSel);
 
     this.err = wpEl('div', 'pd-werr');
-    this.content.append(this.kindRow, this.testRow, this.specRow, this.handRow, this.err);
+    this.content.append(this.kindRow, this.testRow, this.mapRow, this.specRow, this.handRow, this.err);
 
     const stop = (fn) => (e) => {
       e.stopPropagation();
       fn();
     };
-    for (const ctl of [this.kindSel, this.testSel, this.specIn, this.handSel]) {
+    for (const ctl of [this.kindSel, this.testSel, this.mapSel, this.specIn, this.handSel]) {
       ctl.addEventListener('click', (e) => e.stopPropagation());
     }
     this.kindSel.addEventListener('change', () => this._render());
     this.testSel.addEventListener('change', () => this._render());
+    this.mapSel.addEventListener('change', () => this._render());
     this.specIn.addEventListener('input', () => this._render());
     this.handSel.addEventListener('change', () => this._render());
 
@@ -2940,12 +3645,14 @@ class WorldPanel {
       this.testSel.value = builtin || WP_CUSTOM;
       if (!builtin) this.specIn.value = spec;
     }
+    if (cfg.kind === 'map') this.mapSel.value = spec;
   }
 
   /** The world the form describes: a spec string, or null with no input yet. */
   _formSpec() {
     const kind = this.kindSel.value;
     const hand = this._handShown() && this.handSel.value === 'right' ? ';hand:right' : '';
+    if (kind === 'map') return this.mapSel.value || null;
     if (kind !== 'test') return kind + hand;
     if (this.testSel.value !== WP_CUSTOM) return this.testSel.value + hand;
     const text = this.specIn.value.trim();
@@ -3002,7 +3709,10 @@ class WorldPanel {
     const a = this.wr.active();
     const bootErr = this.wr.error();
     const synth = this.wr.synth ? this.wr.synth() : null;
+    const map = this.wr.map ? this.wr.map() : null;
     const extras = [
+      map && map.state === 'loading' ? 'loading its corridor' : null,
+      map && map.state === 'failed' ? 'NOT LOADED: ' + map.error.code + (map.error.file ? ' (' + map.error.file + ')' : '') : null,
       synth ? 'laid out from seed ' + synth.seed : null,
       a.terrain ? a.terrain + ' terrain' : null,
       a.lanes ? 'own lanes' : null,
@@ -3017,6 +3727,7 @@ class WorldPanel {
     const isTest = kind === 'test';
     const isCustom = isTest && this.testSel.value === WP_CUSTOM;
     this.testRow.classList.toggle('hidden', !isTest);
+    this.mapRow.classList.toggle('hidden', kind !== 'map');
     this.specRow.classList.toggle('hidden', !isCustom);
     this.handRow.classList.toggle('hidden', !this._handShown());
 
@@ -3031,6 +3742,10 @@ class WorldPanel {
     if (bootErr) notes.push('The address bar asked for <b>' + wpEsc(bootErr.spec) + '</b>, which was refused (' + wpEsc(bootErr.code) + ').');
     if (stored !== a.spec) notes.push('Stored for the next load: <b>' + wpEsc(stored) + '</b>.');
     if (kind === 'highway' || synth) notes.push('The highway is endless and lays its road out from the seed: the same seed always gives the same highway, another seed (scene menu) another one.');
+    if (kind === 'map' || map) {
+      notes.push('A map world follows a pinned route through OpenStreetMap data (map data © OpenStreetMap contributors, ODbL). ' +
+        'It loads only when its files match this build exactly; the seed shapes the ground, not the route. Traffic keeps to the side the map drives on.');
+    }
     notes.push(
       'A world is read when the page loads: <b>Load world</b> stores it and reloads. ' +
         'Seed, season and weather stay in the scene menu; a guided world takes its terrain from the seed ' +
@@ -3042,6 +3757,7 @@ class WorldPanel {
   dispose() {
     if (this._observer) this._observer.disconnect();
     if (this._unsub) this._unsub();
+    if (this._unsubMap) this._unsubMap.forEach((fn) => fn());
     if (this.header) this.header.remove();
     if (this.content) this.content.remove();
   }
@@ -3952,7 +4668,19 @@ function scBoxArrays(size) {
  * left-hand traffic. A highway or test world may set `hand: 'right'` (spec
  * suffix `;hand:right`): lane positions stay measured toward the ego's side of
  * the road, and the engine, traffic, metrics and the highway kit turn them to
- * the driver's right instead of the left (_hand()).
+ * the driver's right instead of the left (_hand()). A map world's hand is
+ * pinned in the registry.
+ *
+ * Map worlds (WP15). A map world's road comes from a pinned corridor.json
+ * (maps/<mapId>/<ver>/), which the loader (loader.js) fetches with the route
+ * and the world pack's manifest and checks link by link against the pins.
+ * Meanwhile the engine waits (_defer holds its generate()). When the chain
+ * checks out, the corridor's steer table, lanes, roadside and start pose
+ * become the active world's and the engine builds the road; the facade then
+ * knows the OpenStreetMap edge under every node and the projection between
+ * world coordinates and WGS84. When it does not, the engine never builds a
+ * road: a blocking overlay says why, `map()` and the 'loadError' event carry
+ * the error, and nothing falls back to another road.
  *
  * API:
  *   WorldRoads.get()              -> stored world config (applies on next load)
@@ -3996,13 +4724,33 @@ function scBoxArrays(size) {
  *                                    cleared at world (x, z), from the raster
  *                                    the engine fills as the road is generated
  *   WorldRoads.live()             -> { attached, vehicleIndex, routeEndNode,
- *                                      routeEnded, steerErrors, clearCells }
+ *                                      routeEnded, steerErrors, edge,
+ *                                      clearCells }
+ *   WorldRoads.map()              -> a map world's chain and load state:
+ *                                    { state: 'loading' | 'ready' | 'failed',
+ *                                    name, spec, hand, world { id, version,
+ *                                    sha256 }, route, corridor (SHA-256s),
+ *                                    origin { lat, lon }, nodes, routeEndNode,
+ *                                    edges, junctions, licence, osmBase, ms,
+ *                                    error { code, file, message } }, or null
+ *   WorldRoads.roadAt(k)          -> the OpenStreetMap edge under node k of a
+ *                                    loaded map world { node, edge, dir, name,
+ *                                    ref, cls, junctions (OSM node ids crossed
+ *                                    at k, or null) }, or null (other worlds,
+ *                                    the lead-in before node 0, the run-out)
+ *   WorldRoads.toLocal(lat, lon)  -> { x, z } world metres of a loaded map
+ *                                    world, or null without a geographic
+ *                                    reference
+ *   WorldRoads.toWgs84(x, z)      -> { lat, lon } degrees, or null likewise
  *   WorldRoads.error()            -> why ?world= was rejected, or null
  *   WorldRoads.progressSuffix(c?) -> saved-progress key suffix of the stored
  *                                    world (or of config c)
  *   WorldRoads.on(type, fn)       -> 'attach' | 'routeEnd' | 'reset' |
- *                                    'steerError' (first one per load); returns
- *                                    an unsubscribe function
+ *                                    'steerError' (first one per load) |
+ *                                    'load' (a map world's chain checked out) |
+ *                                    'loadError' (it did not) | 'edge' (the
+ *                                    car moved onto another map edge);
+ *                                    returns an unsubscribe function
  *   WorldRoads.scenery            -> the scenery layer (WP8: kerbs and
  *                                    sidewalks of kerbed zones; WP10: the
  *                                    highway kit of motorway zones; streamed
@@ -4055,6 +4803,11 @@ function scBoxArrays(size) {
  *   _terrain()        fresh { heightmap, roadWidth, smoothWindow } replacing
  *                     the topography's, or null to keep it (Hills scene only)
  *   _suffix()         saved-progress suffix of the active world
+ *   _defer(run)       called when the engine is about to build the road (its
+ *                     generate()): false to go ahead now; true while a map
+ *                     world's corridor is loading (run() is called once it
+ *                     checks out; only the latest run is kept) or after it
+ *                     failed to load (run() is never called)
  *   _engineBegin({ seed })  the engine starts a road from this seed (each
  *                     load and live regeneration, before the first _steer);
  *                     a synthetic world lays its road out from it
@@ -4145,7 +4898,9 @@ function bootWorld(store) {
     console.warn('WorldRoads: worldPose needs ?world=test:...; ignored');
   }
   const world = resolveWorld(store.get());
-  if (world.guided && world.generator) {
+  if (world.map) {
+    console.log('WorldRoads: map world ' + world.map.name + ' (loading its corridor; the road waits for it)');
+  } else if (world.guided && world.generator) {
     console.log('WorldRoads: guided world ' + world.id + ' (endless, laid out from the scene seed by ' + world.generator.kind + ' v' + world.generator.version + ')');
   } else if (world.guided) {
     console.log('WorldRoads: guided world ' + world.id + ' (' + world.table.length + ' table nodes, then straight' + (world.lanes ? '; lane stamps for ' + world.stamps.nodes + ' nodes' : '') + (world.deco ? '; decoration for ' + world.decoCompiled.nodes + ' nodes' : '') + ')');
@@ -4184,8 +4939,17 @@ const worldStore = new WorldStore();
 const worldBoot = bootWorld(worldStore);
 const worldActive = worldBoot.world;
 
-// Nodes of the active steer table, or null (rural, or an endless synthetic world).
-const worldTableNodes = worldActive.guided && worldActive.table ? worldActive.table.length : null;
+// Nodes of the active steer table, or null (rural, an endless synthetic world,
+// or a map world whose corridor has not arrived yet).
+let worldTableNodes = worldActive.guided && worldActive.table ? worldActive.table.length : null;
+
+/** Whether a world stamps its own lanes / decorates its roadside. A map world always does (its corridor carries both). */
+function worldOwnLanes(world) {
+  return !!(world && world.guided && (world.lanes || world.map));
+}
+function worldOwnDeco(world) {
+  return !!(world && world.guided && (world.deco || world.map));
+}
 
 // Steer source of a synthetic world: built for the seed the engine names when
 // it starts a road (_engineBegin), or for the seed read at load until then.
@@ -4223,8 +4987,12 @@ const worldLive = {
   routeEnded: false,
   steerErrors: 0,
   firstSteerError: null,
+  // Map worlds: id of the edge under the car (null off the route).
+  edge: null,
 };
 let worldHandles = null;
+// Index into the map's edge list under the car; -1 before the first report.
+let worldEdgeIndex = -1;
 
 // Cells where trees and field walls are cleared (seam S5). Filled from the
 // live road as nodes are created, pruned behind the car. Its content is a
@@ -4235,7 +5003,15 @@ const worldClear = createClearRaster();
 const CLEAR_KEEP_BEHIND = 300;
 let worldClearPrunedAt = -Infinity;
 
-const worldListeners = { attach: new Set(), routeEnd: new Set(), reset: new Set(), steerError: new Set() };
+const worldListeners = {
+  attach: new Set(),
+  routeEnd: new Set(),
+  reset: new Set(),
+  steerError: new Set(),
+  load: new Set(),
+  loadError: new Set(),
+  edge: new Set(),
+};
 
 /** Validate a spec or config without storing it (see header). */
 function checkWorld(input) {
@@ -4250,8 +5026,8 @@ function checkWorld(input) {
     suffix: world.suffix,
     guided: world.guided,
     hand: world.hand,
-    lanes: !!world.lanes,
-    deco: !!world.deco,
+    lanes: worldOwnLanes(world),
+    deco: worldOwnDeco(world),
   };
 }
 
@@ -4277,8 +5053,8 @@ function describeActive() {
     pose0: worldActive.pose0 ? Object.assign({}, worldActive.pose0) : null,
     suffix: worldActive.suffix,
     terrain: worldActive.terrain,
-    lanes: !!worldActive.lanes,
-    deco: !!worldActive.deco,
+    lanes: worldOwnLanes(worldActive),
+    deco: worldOwnDeco(worldActive),
   };
 }
 
@@ -4289,7 +5065,8 @@ function activeTerrain() {
 function steerOf(k) {
   if (!worldActive.guided || !(k >= 0)) return 0;
   if (worldActive.generator) return synthActive().corridor.steerAt(k);
-  return k < worldActive.table.length ? worldActive.table[k] : 0;
+  const table = worldActive.table;
+  return table && k < table.length ? table[k] : 0;
 }
 
 function stampOf(k) {
@@ -4391,7 +5168,8 @@ function wallsOf(k, w) {
 
 // Scenery layer: kerbs and sidewalks (WP8) and the highway kit (WP10) along
 // the road of a world with a decoration table. Built only when one of its
-// zones has a kerbed or a highway kit.
+// zones has a kerbed or a highway kit: at load, or for a map world once its
+// corridor (and with it the decoration table) has arrived.
 function worldHasKit(test) {
   if (!worldActive.guided || !worldActive.deco) return false;
   return worldActive.deco.some((s) => {
@@ -4399,7 +5177,7 @@ function worldHasKit(test) {
     return !!(kit && test(kit));
   });
 }
-const worldHasHighway = worldHasKit((kit) => kit.highway);
+let worldHasHighway = false;
 
 // The scene seed the engine named (_engineBegin), or the one read at load.
 // The highway kit lays its overpasses, gantries and noise walls out from it.
@@ -4414,15 +5192,141 @@ function featuresActive() {
   return worldFeatures.layout;
 }
 
-const worldScenery = worldHasKit((kit) => kit.kerb || kit.highway)
-  ? new WorldScenery({
+let worldScenery = null;
+
+/** Build the scenery layer for the active decoration table (once). */
+function initScenery() {
+  if (worldScenery) return;
+  worldHasHighway = worldHasKit((kit) => kit.highway);
+  if (!worldHasKit((kit) => kit.kerb || kit.highway)) return;
+  worldScenery = new WorldScenery({
     kitAt: kitOf,
     layout: worldHasHighway ? SC_HIGHWAY_LAYOUT : null,
     features: featuresActive,
     featuresKey: () => (worldHasHighway ? 'hk' + HIGHWAY_KIT_VERSION + ':' + worldSeed.seed : ''),
     hand: handSign(),
-  })
+  });
+}
+initScenery();
+
+// --- Map worlds (WP15) ------------------------------------------------------
+// The corridor is fetched and checked (loader.js) while the page loads; the
+// engine's generate() waits for it (_defer). `runtime` is the decoded chain.
+const worldMap = worldActive.map
+  ? { state: 'loading', name: worldActive.map.name, pin: worldActive.map.pin, runtime: null, error: null, ms: null, run: null }
   : null;
+
+/** Make the checked corridor the active world's road, then let the engine build it. */
+function adoptMap(rt) {
+  worldActive.segments = rt.segments;
+  worldActive.table = rt.table;
+  worldActive.lanes = rt.lanes;
+  worldActive.stamps = rt.stamps;
+  worldActive.deco = rt.deco;
+  worldActive.decoCompiled = rt.decoCompiled;
+  worldActive.pose0 = rt.pose0;
+  worldTableNodes = rt.table.length;
+  worldLive.routeEndNode = rt.routeEndNode;
+  worldMap.runtime = rt;
+  worldMap.ms = rt.ms;
+  worldMap.state = 'ready';
+  initScenery();
+  console.log('WorldRoads: map world ' + worldMap.name + ' checked in ' + rt.ms + ' ms (' + rt.nodes + ' table nodes, route ends at node ' + rt.routeEndNode + ', ' + rt.edges.length + ' edges)');
+  ldShowCredit(rt.licence);
+  emitWorld('load', describeMap());
+  const run = worldMap.run;
+  worldMap.run = null;
+  if (run) {
+    try {
+      run();
+    } catch (e) {
+      console.error('WorldRoads: the engine failed to start the map road', e);
+    }
+  }
+}
+
+/** The chain did not check out: the engine never builds a road. */
+function failMap(res) {
+  worldMap.state = 'failed';
+  worldMap.run = null;
+  worldMap.ms = res.ms == null ? null : res.ms;
+  worldMap.error = { code: res.code, file: res.file || null, message: res.message };
+  console.error('WorldRoads: map world ' + worldMap.name + ' not loaded (' + res.code + (res.file ? ', ' + res.file : '') + ': ' + res.message + '); the road will not be built');
+  ldShowOverlay(
+    { spec: worldActive.spec, code: res.code, file: res.file, message: res.message },
+    {
+      retry: () => {
+        if (typeof location !== 'undefined') location.reload();
+      },
+      rural: () => {
+        setWorld({ kind: 'rural' });
+        if (typeof location !== 'undefined') location.reload();
+      },
+    },
+  );
+  emitWorld('loadError', Object.assign({ world: worldActive.id, map: worldMap.name }, worldMap.error));
+}
+
+if (worldMap) {
+  loadMapWorld(worldMap.name, worldMap.pin).then((res) => {
+    if (res.ok) adoptMap(res.map);
+    else failMap(res);
+  });
+}
+
+function describeMap() {
+  if (!worldMap) return null;
+  const rt = worldMap.runtime;
+  const pin = worldMap.pin;
+  return {
+    state: worldMap.state,
+    name: worldMap.name,
+    spec: worldActive.spec,
+    hand: worldActive.hand,
+    world: rt ? Object.assign({}, rt.world) : { id: ldSplitName(pin.world).id, version: ldSplitName(pin.world).version, sha256: pin.worldSha256 },
+    route: rt ? rt.route : pin.routeSha256,
+    corridor: rt ? rt.corridor : pin.corridorSha256,
+    origin: rt ? Object.assign({}, rt.origin) : null,
+    nodes: rt ? rt.nodes : null,
+    routeEndNode: rt ? rt.routeEndNode : null,
+    edges: rt ? rt.edges.length : null,
+    junctions: rt ? rt.junctions : null,
+    licence: rt ? Object.assign({}, rt.licence) : null,
+    osmBase: rt ? rt.osmBase : null,
+    ms: worldMap.ms,
+    error: worldMap.error ? Object.assign({}, worldMap.error) : null,
+  };
+}
+
+/** Index of the map edge under node k, or -1 (no loaded map, lead-in, run-out). */
+function mapEdgeIndex(k) {
+  const rt = worldMap && worldMap.runtime;
+  if (!rt || !(k >= 0) || k >= rt.routeEndNode || k >= rt.edgeOf.length) return -1;
+  return rt.edgeOf[Math.floor(k)];
+}
+
+/** The OpenStreetMap edge under node k (see header), or null. */
+function roadAtNode(k) {
+  const e = mapEdgeIndex(k);
+  if (e < 0) return null;
+  const rt = worldMap.runtime;
+  const edge = rt.edges[e];
+  const node = Math.floor(k);
+  const j = rt.junctionsAt.get(node);
+  return { node: node, edge: edge.id, dir: edge.dir, name: edge.name, ref: edge.ref, cls: edge.cls, junctions: j ? j.slice() : null };
+}
+
+function mapProjection() {
+  const rt = worldMap && worldMap.runtime;
+  return rt ? rt.projection : null;
+}
+
+function finiteArgs() {
+  for (let i = 0; i < arguments.length; i++) {
+    if (typeof arguments[i] !== 'number' || !isFinite(arguments[i])) return false;
+  }
+  return true;
+}
 
 function sceneryState() {
   if (worldScenery) {
@@ -4515,9 +5419,9 @@ const WorldRoads = {
    * to refuse a staged lane layout that the next load would ignore.
    */
   stampsLanes(input) {
-    if (input === undefined) return !!resolveWorld(worldStore.get()).lanes;
+    if (input === undefined) return worldOwnLanes(resolveWorld(worldStore.get()));
     const res = normaliseWorld(input);
-    return res.ok ? !!resolveWorld(res.value).lanes : false;
+    return res.ok ? worldOwnLanes(resolveWorld(res.value)) : false;
   },
   deco: () => (worldActive.guided && worldActive.deco ? worldActive.deco.map((s) => [s[0], s[1]]) : null),
   decoAt: (k) => copyDeco(decoOf(k)),
@@ -4527,6 +5431,24 @@ const WorldRoads = {
     out.firstSteerError = worldLive.firstSteerError ? Object.assign({}, worldLive.firstSteerError) : null;
     out.clearCells = worldClear.size();
     return out;
+  },
+  /** A map world's chain and load state (see header), or null. */
+  map: () => describeMap(),
+  /** The OpenStreetMap edge under node k of a loaded map world, or null. */
+  roadAt: (k) => roadAtNode(Number(k)),
+  /** WGS84 degrees -> world { x, z } metres, or null without a geographic reference. */
+  toLocal(lat, lon) {
+    const pr = mapProjection();
+    if (!pr || !finiteArgs(lat, lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
+    const p = pr.toLocal(lat, lon);
+    return { x: p.x, z: p.z };
+  },
+  /** World { x, z } metres -> WGS84 { lat, lon } degrees, or null likewise. */
+  toWgs84(x, z) {
+    const pr = mapProjection();
+    if (!pr || !finiteArgs(x, z)) return null;
+    const g = pr.toWgs84(x, z);
+    return { lat: g.lat, lon: g.lon };
   },
   error: () => (worldBoot.error ? Object.assign({}, worldBoot.error) : null),
   /**
@@ -4552,11 +5474,16 @@ const WorldRoads = {
   // --- engine seam (see header) ---
   _on: () => worldActive.guided,
   _hand: () => handSign(),
+  _defer(run) {
+    if (!worldMap || worldMap.state === 'ready') return false;
+    if (worldMap.state === 'loading' && typeof run === 'function') worldMap.run = run;
+    return true;
+  },
   _steer: (k) => steerOf(k),
   _pose0: () => (worldActive.pose0 ? Object.assign({}, worldActive.pose0) : null),
-  _lanes: () => !!(worldActive.guided && worldActive.lanes),
+  _lanes: () => worldOwnLanes(worldActive),
   _stamp: (k) => stampOf(k),
-  _deco: () => !!(worldActive.guided && worldActive.deco),
+  _deco: () => worldOwnDeco(worldActive),
   _decoAt: (k) => engineDecoOf(k),
   _decoNode(node) {
     if (!node) return null;
@@ -4586,6 +5513,8 @@ const WorldRoads = {
     worldHandles = handles || null;
     worldLive.attached = !!worldHandles;
     if (worldScenery) worldScenery.attach(worldHandles);
+    // The render panel exists by now: move the map credit into it.
+    if (worldMap && worldMap.runtime) ldPlaceCredit();
     emitWorld('attach', describeActive());
   },
   _engineUpdate(dt) {
@@ -4599,6 +5528,17 @@ const WorldRoads = {
       worldClearPrunedAt = k;
       worldClear.prune(k - CLEAR_KEEP_BEHIND);
     }
+    // A map world reports the OpenStreetMap edge the car moves onto.
+    if (worldMap && worldMap.runtime) {
+      const e = mapEdgeIndex(k);
+      if (e !== worldEdgeIndex) {
+        const before = worldLive.edge;
+        worldEdgeIndex = e;
+        const road = e >= 0 ? roadAtNode(k) : null;
+        worldLive.edge = road ? road.edge : null;
+        if (road) emitWorld('edge', Object.assign({ world: worldActive.id, previous: before }, road));
+      }
+    }
     if (!worldLive.routeEnded && worldLive.routeEndNode !== null && k >= worldLive.routeEndNode) {
       worldLive.routeEnded = true;
       emitWorld('routeEnd', { world: worldActive.id, node: k, routeEndNode: worldLive.routeEndNode });
@@ -4610,6 +5550,8 @@ const WorldRoads = {
     if (worldScenery) worldScenery.reset();
     worldLive.vehicleIndex = null;
     worldLive.routeEnded = false;
+    worldLive.edge = null;
+    worldEdgeIndex = -1;
     emitWorld('reset', describeActive());
   },
   _engineSteerError(k, detail) {

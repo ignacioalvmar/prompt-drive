@@ -1,6 +1,6 @@
 # Worlds plan — highway, suburban, urban and OpenStreetMap map worlds
 
-**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 (router and corridor) done on 2026-12-04, results in Appendix P. WP14 (Ingolstadt pack) done on 2026-12-04, results in Appendix Q. WP15 onward not started.
+**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 (router and corridor) done on 2026-12-04, results in Appendix P. WP14 (Ingolstadt pack) done on 2026-12-04, results in Appendix Q. WP15 (map runtime) done on 2026-12-04, results in Appendix R. WP16 onward not started.
 **Audience:** AI coding agents implementing and verifying the work packages in §6. Every claim is anchored to a file (and line where load-bearing). `D` = `src-extracted/deobfuscated.js`. Verify anchors before patching — line numbers drift.
 
 Companion docs: [`AGENTS.md`](AGENTS.md) (build pipeline, extension pattern, engine symbol map), [`API.md`](API.md) (integration API), [`docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md`](docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md) (content packs; names `wgs84` / OSM as the future extension point).
@@ -145,6 +145,7 @@ First-party changes that go with S3: the metrics patch reads `vehicleNode.laneEg
 - Registration: `FIELDS` in `src/api/config.js:73`; `snapshot` (`PromptDriveApi.js:82-130`); `commitStagedField` (`:410-483`) delegates to `WorldRoads.set` (key `pd-world-config`); `progressNodeKey` (`:487-500`).
 - `PromptDrive.world = { get, set, apply, list, info, position, toLocal, toWgs84 }`. It must not duplicate `PromptDrive.content.map.*` (`src/content/VehicleContent.js:115-158`). Events: `worldReady`, `worldError`, `worldEdge`, `worldRouteEnd`.
 - Telemetry gains `road = { node, edge, name, maxspeedKmh, junction, lat, lon }`.
+  *As built (WP15, R.4):* map worlds fill `edge`, `name`, `junction`, `lat` and `lon`. `world.position()` gains `edge`, `lat` and `lon`. `world.toLocal` and `toWgs84` answer on a loaded map world. A third call, `world.road(k)`, gives the OSM edge under any node. `worldEdge` fires when the car moves onto another edge, and `worldError` gains `kind:'load'`.
 - Query params `?world=` and `?map=`, persisted like `?seed` / `?topo`.
 - Panel: `src/world/WorldPanel.js`, injected like `src/lanes/LanePanel.js`. It replaces the engine's scene menu (scene, road complexity, seed) as the place to pick a world.
 - **Hills is the only scene.** The engine's Off-world scene (`Planet`) was removed on 2026-12-03: its meshes and textures (`marsrock.obj`, `marsmarker.obj`, `marsbarrier.obj`, `earthrise.webp`, the `mars_*` / `venus_*` / `moon_*` textures, `road_offworld.webp`, …) are not in `static/media/`, so its loader waited forever and the engine showed "Critical Error" (`LOAD ERROR: Stuck at progress scene, 0.32`). The choice was saved and the error screen's reload only changes the seed, so every later load failed too. `scripts/build-main.js` now offers Hills only in the scene menu, loads a stored `Planet` as Hills and refuses a live switch to it; `scene.sceneName` accepts `Hills` only.
@@ -164,6 +165,7 @@ First-party changes that go with S3: the metrics patch reads `vehicleNode.laneEg
 - *As built (WP12, O.2):* a text file's hash covers its LF-normalised text; the pack's identity is the SHA-256 of the canonical manifest, which pins every file. Maps pin a world by that id. Packs from a test fixture carry an MIT `LICENSE` instead of ODbL.
 - *As built (WP13, P.4):* `route.json` holds the request (waypoints, router options, hand) and the route found; `corridor.json` pins `route.json` by its hash and holds the start pose, the steer table as runs of `[count, round(bT·1e4)]`, lane and decoration runs, edges and junctions per node, and a report. Both are canonical JSON, so `world:check` rebuilds them byte for byte. A pack may keep its Overpass response as `source.osm.json` (not in the manifest) so it can be re-imported offline. Building exclusions come with WP16, `road-graph.json` and `slots.json` with WP17.
 - *As built (WP14, Q.2):* central Ingolstadt (3 × 3 km) measures 2.52 MB (network 1.43 MB, areas 1.09 MB), 0.36 MB gzipped in transit. A real pack keeps its response gzipped, as `source.osm.json.gz` (6.66 MB → 0.89 MB).
+- *As built (WP15, R.2):* the build pins a map by `corridor.json`'s text hash, `route.json`'s canonical hash and the pack id (`WORLD_MAPS` in `src/world/registry.js`). The runtime fetches `corridor.json`, `route.json`, `manifest.json`, `LICENSE` and `NOTICE.md` (about 15 KB) and checks them as a chain. Any failure blocks the load with a dialog and `worldError` (`kind:'load'`). `network.json` and `areas.json` (2.5 MB) wait for the scenery that needs them (WP16).
 
 ### 4.6 Corridor builder
 
@@ -360,11 +362,12 @@ Sizes are T-shirt sizes. Every WP ends with `npm run build`, the tests, and the 
 - **Acceptance:** under 3 MB; validator clean; "Map data © OpenStreetMap contributors (ODbL)" visible on the splash and in-game.
 - **As built:** `worlds/ingolstadt-01/2026.12/`, 3 × 3 km round the old town, is 2.52 MB and keeps its Overpass response gzipped (0.89 MB; `--keep-raw --gzip`, Q.1). The first route, `maps/ingolstadt-01/2026.12/`, runs 3.05 km from Neuburger Straße round the north of the old-town ring to Goethestraße, with tracking 0.64 m and no warnings (Q.3). The splash credits the map data under its licence line and in Attributions; Esc brings the splash back while driving (Q.4). `world:check` re-imports the pack and rebuilds the route byte for byte. No engine change beyond the splash: the route is not driven until WP15.
 
-### WP15 — Map runtime — **M**
+### WP15 — Map runtime — **M** — done (R)
 
 - **Goal:** pack loader, hash verification, fail-closed overlay, `?map=`.
 - **Files (new):** `src/world/loader.js`. **Depends on:** WP3, WP13.
 - **Acceptance:** live nodes match `corridor.json`; a wrong hash blocks the load with `worldError`.
+- **As built:** `map:ingolstadt-01@2026.12` (`?map=`) loads. The registry pins the chain by three SHA-256 hashes (corridor, route, pack). `loader.js` fetches five files and checks every hash and link, then decodes the corridor. One new seam, `WR_defer`, holds the engine's `generate()` until the check passes (about 20-250 ms). In the Browser pane, 2,001 live nodes match the corridor replay exactly. A tampered `corridor.json` stops the load: a blocking dialog, `worldError` `kind:'load'`, `health()` `engine:'error'`, and the engine never attaches (R.3). The API gains `world.toLocal`, `toWgs84` and `road`, the `worldEdge` event and the telemetry fields `edge`, `name`, `junction`, `lat` and `lon`. A corner credit shows while a map world runs. `network.json` and `areas.json` are not fetched until WP16.
 
 ### WP16 — Map scenery — **L** — *Milestone B*
 
@@ -1698,3 +1701,115 @@ Gzip output differs between zlib builds, so the CLIs compare a gzipped file by i
 - **Driving-time credit.** The credit appears on rural and synthetic worlds too, and no credit is visible while driving. A corner credit for map worlds fits WP15, when the facade knows a map world is running.
 - **The data is a snapshot** of 2026-12-04. Newer data means a new `<ver>` directory and rebuilt routes.
 - **Repo size:** each version adds about 3.4 MB to git history (D Q5).
+
+## Appendix R — WP15 results (map runtime)
+
+WP15 drives the first map world in the engine. `?map=ingolstadt-01@2026.12` (or `world.map`, or the panel's map picker) fetches the route's chain, checks it against hashes pinned in the build, and only then lets the engine build the road. With no map world the new seam returns at once, so the rural road is untouched: `content.map.check('synth-town-01', '2026.11')` still gives `{ ok: true }`.
+
+### R.1 What changed
+
+| File | Change |
+| --- | --- |
+| `src/world/loader.js` (new, `LD_` / `ld` names) | `loadMapWorld(name, pin)`: fetches the chain, checks it (`ldVerifyChain`), decodes the corridor (`ldDecodeCorridor`), and resolves to `{ ok:true, map }` or `{ ok:false, code, file, message }`. It never rejects. Also the blocking dialog (`ldShowOverlay`) and the map credit (`ldShowCredit`, `ldPlaceCredit`) |
+| `src/world/registry.js` | `map` is an available kind. `WORLD_MAPS` pins `ingolstadt-01@2026.12` (label, hand, world, and three hashes). A map takes no table, lanes, decoration, pose or hand (`bad_config`). Its id is `map:<name>`, its hand the pin's. `resolveWorld` gives a descriptor with no tables, which the facade fills in. `list().maps` lists the pins |
+| `src/world/WorldRoads.js` | Map runtime. It starts the load at boot; `adoptMap` makes the decoded corridor the active world's tables and runs the held `generate()`; `failMap` shows the dialog and emits `loadError`. `_defer(run)` is the engine contract (R.2). New: `map()`, `roadAt(k)`, `toLocal(lat, lon)`, `toWgs84(x, z)`, `live().edge`, and the events `load`, `loadError` and `edge` |
+| `src/world/WorldPanel.js` | A map picker (from `list().maps`). The status says "loading its corridor" or "NOT LOADED: code (file)". A note on the data, its licence and the pinned files |
+| `scripts/build-world.js` | Bundles `packages/world-plan/src/pack/hash.js`, `projection.js` and `src/world/loader.js` into `world.js` |
+| `scripts/build-main.js` | The `WR_defer` helper and the patch `WorldRoads map corridor wait` at the top of the road generator's `generate()` (D:20663-20665) |
+| `src/api/PromptDriveApi.js` | `world.toLocal`, `toWgs84` and `road`; `world.info().map`; telemetry `road.edge` / `name` / `junction` / `lat` / `lon`; `world.position()` `edge` / `lat` / `lon`; the `worldEdge` event and `worldError` `kind:'load'`; `health()` reports a failed map |
+| `index.html` | Cache-busting versions of `world.js` and `api.js` |
+| `test/world/map.test.js` (new) | 11 tests (R.3) |
+| `test/world/api.test.js`, `facade.test.js` | `map` is available; `list().maps` has Ingolstadt; map config errors |
+| `API.md`, `README.md`, `AGENTS.md` | Map worlds, the API additions, the pins and the seam |
+
+`world.js` grew from 184 KB to 231 KB. The main bundle gained 15 lines.
+
+### R.2 Loading a map world
+
+- **Pins.** `WORLD_MAPS['ingolstadt-01@2026.12']` holds `corridorSha256` (the LF text of `corridor.json`), `routeSha256` (canonical JSON of `route.json`, which the corridor pins too) and `worldSha256` (the pack id: canonical JSON of `manifest.json`). A rebuilt map or pack needs new pins in the same commit. `map.test.js` compares the pins with the committed files.
+- **Fetch.** At boot, before the engine module runs, the loader fetches `maps/ingolstadt-01/2026.12/{corridor,route}.json` and `worlds/ingolstadt-01/2026.12/{manifest.json,LICENSE,NOTICE.md}` in parallel (14.9 KB). The 2.5 MB of `network.json` and `areas.json` are not fetched (R.6).
+- **Check.** It checks, in order:
+  1. the corridor hash against the pin;
+  2. format and version;
+  3. map id, world, route hash and hand against the pin;
+  4. the route's canonical hash against the corridor;
+  5. the route's format and world;
+  6. the manifest's canonical hash against the pin, its format, id and version;
+  7. `LICENSE` and `NOTICE.md` against the manifest;
+  8. the corridor's origin against the manifest's.
+
+  The first failure stops the load.
+- **Decode.** The decoder rebuilds, and validates with the facade's own checks:
+  - the steer runs into a steer table;
+  - the lane and decoration runs into stamps;
+  - the start pose;
+  - spawn, start and route-end nodes (start must be node 6, spawn before it);
+  - the projection from the origin;
+  - an edge index per node;
+  - junctions per node.
+
+  Anything out of range is `bad_content`.
+- **Codes:** `fetch_failed`, `hash_mismatch`, `bad_json`, `bad_format`, `unsupported_version`, `bad_chain`, `bad_content`, each with the `file` it concerns.
+- **Engine wait.** The engine starts its road in `generate()` (topography, heightmap, pose, steers). The patch puts `if (WR_defer(() => this.generate())) return;` first. While the map loads, `_defer` keeps the latest run and returns true. Once adopted, the facade fills in the world's tables and calls the run. After a failure it drops the run and keeps returning true, so no road is ever built. The calls the engine makes earlier come from the pin and the descriptor, synchronously: `_hand`, `_lanes`, `_deco`, `_on` and the progress suffix (`_world-map-ingolstadt-01-2026-12`). Terrain is `gentle`, as for every guided world.
+- **Failure.** `console.error` names the file and the reason. A blocking dialog (`#pd-world-load-error`) shows the spec, code, file and message, and offers **Drive the rural road instead** (stores rural, drops `?map=`, reloads) and **Try again** (reloads). The dialog swallows key, mouse and wheel events. `loadError` becomes the API's `worldError` (`kind:'load'`), also when the check failed before the API script ran. `health()` reports `engine:'error'`, title "Map world not loaded". `world.toLocal`, `toWgs84` and `road` answer `no_geo`.
+- **Credit.** "Map data © OpenStreetMap contributors (ODbL)", with a link to osm.org/copyright, at the top left of `#game-main`. z-index 50 puts it above the canvas and below the HUD bars (100), the pause screen and the update alert. Until that panel exists it waits in the body, just above the panel's stacking context, and `_engineAttach` moves it in. The bottom corners hold the menu bars and the odometer and speedometer.
+
+### R.3 Acceptance
+
+| Criterion | Result |
+| --- | --- |
+| Live nodes match `corridor.json` | **Pass** (Browser pane). Nodes 5 to 2,005 (2,001) as the engine built them match an offline replay of the corridor's steer table from its pose exactly: largest position difference 0 m, heading 0 rad, with 0 lane-count and 0 speed-limit mismatches against the corridor's stamps. In Node, `map.test.js` replays the steers and stamps bit for bit through the built bundle |
+| A wrong hash blocks the load with `worldError` | **Pass** (Browser pane). With `corridor.json` changed in transit (`"forward":2` → `"forward":3`), `worldError` came 139 ms after page start: `{ kind:'load', code:'hash_mismatch', file:'corridor.json', message:'corridor.json is 3ea25819…; this build pins 99072e1a…' }`. The dialog showed and `health()` gave `engine:'error'`. The engine never attached and never generated terrain. In Node, every file of the chain is tampered in turn (all `hash_mismatch`), and a reformatted `route.json` or manifest still loads, because those are pinned by canonical JSON |
+| Rural pin | **Pass.** After *Drive the rural road instead*, the page loaded rural: no pack fetches, no credit, no stored world. After `content.map.apply('synth-town-01', '2026.11')`, `content.map.check` gave `{ ok: true }` |
+| Tests | `test:world` 209, all pass (was 198; `map.test.js` adds 11). `test:build` 6 and `test:content` 35 pass. `world:check`: "2 worlds, 2 maps checked, all identical". A full `npm run build` changes only `world.js`, `api.js` and the main bundle |
+
+`map.test.js` covers:
+- the pins against the committed files;
+- the engine held until the check, then served (steers, lanes, decoration, scenery, apron);
+- the edge, name and junctions per node, and the geography;
+- `edge` and `routeEnd` events;
+- a wrong hash in each file;
+- missing files, failed fetches and bad JSON;
+- a bundle that pins broken corridors (`bad_content`, `bad_chain`, `bad_format`, `unsupported_version`);
+- map configs;
+- a failed load's rural choice;
+- the API (geography, edges, telemetry, events, the failure report).
+
+### R.4 The API on a map world
+
+- **`world.position()`** at the spawn: `{ node: 5, edge: 'e1581559284_0', lat: 48.76859, lon: 11.40671, hand: 'right', … }`. The spawn is 10 m before the route's start vertex (48.768594, 11.406844), and the two are 9.8 m apart.
+- **Telemetry** at node 29: `road = { node: 29, hand: 'right', edge: 'e233675413_4', name: 'Neuburger Straße', maxspeedKmh: 50, junction: null, lat, lon }`. `junction` is the first junction the node crosses; node 55 crosses two, and `world.road(55).junctions` lists both.
+- **`world.road(k)`** gives `{ node, edge, dir, name, ref, cls, junctions }`. At node 132 that is `{ edge: 'e726514442_0', name: 'Nördliche Ringstraße', ref: 'B 13', cls: 'secondary', junctions: [371775459] }`. The lead-in lies along the first street, so it reports that edge. The run-out (node ≥ 311) gives `null`.
+- **`worldEdge`** fires for the edge the car starts on (`previous: null`) and for each change. On the drive to node 29 the changes came at nodes 5, 16, 20, 21, 22 and 26, as the corridor's edge runs give.
+- **`world.toLocal(lat, lon)`** returns `{ x, z }`, and **`world.toWgs84(x, z)`** returns `{ lat, lon }`. Both also take an object. They give `not_ready` while loading, `no_geo` on other worlds or after a failure, and `bad_value` for bad arguments.
+
+### R.5 Browser results (Browser pane, rAF pump, `?autostart=1`)
+
+- **Timing:**
+  - all five fetches started 27 ms after page start;
+  - the check took 252 ms on a cold load and 22 ms from cache;
+  - "Loading complete" came at 3,309 ms and `worldReady` at 3,344 ms.
+
+  A rural load was not timed for comparison.
+- **Autopilot from the spawn to node 29:** 0 frames off the road, 0 NaN, 0 wrong-way. The car keeps right of the yellow centre line. Kerbs and pavements line the urban stretches, and no trees stand near the road.
+- **Resuming:** a reload resumed at node 130 on Nördliche Ringstraße from saved progress (`3b2f86cd_Hills_normal_world-map-ingolstadt-01-2026-12_node`). The credit showed at the top left.
+- **Console:** the only error is a 404 for `/null`. The rural road gives it too.
+- **Clean-up:** `localStorage` was restored to its 36 baseline keys and the seed `3b2f86cd`.
+
+### R.6 Changes from the plan
+
+1. **`network.json` and `areas.json` are not fetched.** The road needs only the corridor, which carries its own edges and junctions. The pack id pins both files through the manifest, so WP16 can check them when its buildings and side streets need them.
+2. **The engine waits in `generate()`**, not in its loading screen. The first steer the engine reads is already the map's, so nothing has to be rebuilt after the check.
+3. **`world.road(k)` and `WorldRoads.roadAt(k)` are new.** They answer "which street is node k on" without driving there. WP16 and WP17 need it.
+4. **Edges cover the lead-in.** The corridor's edge runs start at node 0, so the spawn already reports Neuburger Straße.
+5. **The corner credit** (Q.7) is in WP15: top left, inside the render panel.
+6. **A map world takes no hand** (`bad_config`). The hand belongs to the route (`route.json`) and is checked against the pin.
+
+### R.7 Not verified, known limits
+
+- **The whole route has not been driven in the browser.** The autopilot drove to node 29. The geometry and stamps of 2,001 nodes were compared, and a reload resumed at node 130. The ring's corners at speed, `worldRouteEnd` at node 311 and the run-out were checked in Node only.
+- **Lane-count steps have no taper.** At node 130 the ring drops from 4+0 to 2+0 lanes in one node, and the markings jump sideways there. The corridor stamps lanes per OSM edge (WP13). A taper changes the corridor output, so it needs a new `WORLD_ROUTE_VERSION`. Decide with WP16.
+- **Traffic on a map world was not checked.**
+- **Saved progress keys include the scene seed**, which a map world ignores. Changing the seed starts the map from its spawn again.
+- **Not checked on a deployment.** Vercel serves `maps/` and `worlds/` as static files (`outputDirectory: "."`), but no deployed load was tried.
+- **Buildings, side streets and junction patches** come with WP16. Until then the urban stretches have kerbs and pavements but no buildings.

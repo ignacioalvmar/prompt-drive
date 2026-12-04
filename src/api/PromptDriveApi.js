@@ -745,23 +745,26 @@ function telemetryState() {
     }
   } catch (_e) {}
   // Road under the car: node index, traffic hand ('left' | 'right') and the
-  // node's speed limit when a guided world stamps one. edge / name / junction
-  // / lat / lon stay null until map worlds carry a road network
-  // (worlds-plan.md WP15).
+  // node's speed limit when a guided world stamps one. On a map world also
+  // the OpenStreetMap edge under the node (its id and street name), the OSM
+  // node id of a junction the node crosses, and the car's WGS84 position
+  // (worlds-plan.md WP15); null elsewhere.
   try {
     const vn = h.roadState && h.roadState.vehicleNode;
     if (vn) {
       const vmax = typeof vn.vmax === 'number' && isFinite(vn.vmax) && vn.vmax > 0 ? vn.vmax : null;
       const wr = worldRoads();
+      const ra = wr && wr.roadAt ? wr.roadAt(vn.i) : null;
+      const geo = wr && wr.toWgs84 && ego.position ? wr.toWgs84(ego.position.x, ego.position.z) : null;
       out.road = {
         node: vn.i,
         hand: wr && wr.hand ? wr.hand() : 'left',
-        edge: null,
-        name: null,
+        edge: ra ? ra.edge : null,
+        name: ra ? ra.name : null,
         maxspeedKmh: vmax == null ? null : Math.round(vmax * 36) / 10,
-        junction: null,
-        lat: null,
-        lon: null,
+        junction: ra && ra.junctions ? ra.junctions[0] : null,
+        lat: geo ? geo.lat : null,
+        lon: geo ? geo.lon : null,
       };
     }
   } catch (_e) {}
@@ -855,6 +858,16 @@ function worldPosition() {
     out.lateral = (x - p.x) * nrm.x + (z - p.z) * nrm.z;
   }
   if (out.routeEndNode != null) out.onRunout = out.s >= out.routeEndNode;
+  // Map worlds: the OpenStreetMap edge under the car and its WGS84 position.
+  if (wr && wr.roadAt) {
+    const ra = wr.roadAt(out.node);
+    out.edge = ra ? ra.edge : null;
+    const geo = wr.toWgs84 ? wr.toWgs84(x, z) : null;
+    if (geo) {
+      out.lat = geo.lat;
+      out.lon = geo.lon;
+    }
+  }
   return ok(out);
 }
 
@@ -1337,7 +1350,17 @@ const PromptDrive = {
       try { return fn(wr, ...args); } catch (e) { return err('exception', { message: String((e && e.message) || e) }); }
     };
     const fail = (r) => err(r.code || 'bad_value', { message: r.message });
-    const noGeo = () => err('no_geo', { message: 'this world has no geographic reference; map worlds bring one (worlds-plan.md WP15)' });
+    // World <-> WGS84 needs a loaded map world (its projection origin).
+    const geo = (wr) => {
+      const m = wr.map ? wr.map() : null;
+      if (m && m.state === 'loading') return err('not_ready', { message: 'the map world is still loading its corridor' });
+      if (m && m.state === 'failed') return err('no_geo', { message: 'the map world did not load (' + m.error.code + ')' });
+      if (!m) return err('no_geo', { message: 'this world has no geographic reference; only map worlds have one' });
+      return null;
+    };
+    const num = (v) => (typeof v === 'string' && v.trim() !== '' ? Number(v) : v);
+    // Accepts (a, b) or an object { lat, lon } / { x, z }.
+    const pair = (a, b, ka, kb) => (a && typeof a === 'object' ? [num(a[ka]), num(a[kb])] : [num(a), num(b)]);
     return {
       get: need((wr) => ok({
         active: wr.active(),
@@ -1364,12 +1387,42 @@ const PromptDrive = {
         decoTable: wr.deco(),
         terrainProfile: wr.terrain(),
         synth: wr.synth ? wr.synth() : null,
+        map: wr.map ? wr.map() : null,
         live: wr.live(),
         error: wr.error(),
       }))),
       position: () => worldPosition(),
-      toLocal: () => noGeo(),
-      toWgs84: () => noGeo(),
+      // WGS84 degrees -> world metres { x, z } (y is the engine's terrain).
+      toLocal: need((wr, a, b) => {
+        const g = geo(wr);
+        if (g) return g;
+        const [lat, lon] = pair(a, b, 'lat', 'lon');
+        const p = wr.toLocal(lat, lon);
+        return p ? ok(p) : err('bad_value', { message: 'toLocal(lat, lon) takes degrees: finite lat within ±90, lon within ±180' });
+      }),
+      // World metres -> WGS84 degrees { lat, lon }.
+      toWgs84: need((wr, a, b) => {
+        const g = geo(wr);
+        if (g) return g;
+        const [x, z] = pair(a, b, 'x', 'z');
+        const p = wr.toWgs84(x, z);
+        return p ? ok(p) : err('bad_value', { message: 'toWgs84(x, z) takes finite world metres' });
+      }),
+      // The OpenStreetMap edge under road node k (default: the car's node).
+      road: need((wr, k) => {
+        const g = geo(wr);
+        if (g) return g;
+        let node = k;
+        if (node == null) {
+          const h = typeof window !== 'undefined' && window.PromptDriveBridge ? window.PromptDriveBridge.handles : null;
+          const vn = h && h.roadState && h.roadState.vehicleNode;
+          if (!vn) return err('not_ready', { message: 'the car is not on the road yet; pass a node index' });
+          node = vn.i;
+        }
+        node = num(node);
+        if (!Number.isInteger(node) || node < 0) return err('bad_value', { message: 'road(k) takes a node index' });
+        return ok(wr.roadAt(node));
+      }),
     };
   })(),
 
@@ -1493,10 +1546,20 @@ let _loadError = null;
 function engineHealth() {
   const b = typeof window !== 'undefined' ? window.PromptDriveBridge : null;
   const attached = !!(b && b.attached);
+  // A map world whose chain failed its check never builds a road (WP15).
+  let mapError = null;
+  try {
+    const wr = worldRoads();
+    const m = wr && wr.map ? wr.map() : null;
+    if (m && m.state === 'failed') {
+      mapError = { title: 'Map world not loaded', message: m.spec + ': ' + m.error.code + (m.error.file ? ' (' + m.error.file + ')' : '') + ': ' + m.error.message, world: Object.assign({ kind: 'load' }, m.error) };
+    }
+  } catch (_e) {}
+  const error = _simError || mapError;
   return {
-    engine: _simError ? 'error' : attached ? 'running' : 'loading',
+    engine: error ? 'error' : attached ? 'running' : 'loading',
     attached,
-    error: _simError ? Object.assign({}, _simError) : null,
+    error: error ? Object.assign({}, error) : null,
     loadError: !attached && _loadError ? Object.assign({}, _loadError) : null,
   };
 }
@@ -1527,7 +1590,10 @@ if (typeof window !== 'undefined' && window.document && typeof setInterval === '
 // generates road before it attaches. A guided world is ready once the car
 // sits on its road (WorldRoads 'attach', again after a regeneration); the
 // first unusable steer arrives as worldError; the car passing the last table
-// node as worldRouteEnd.
+// node as worldRouteEnd. A map world reports each OpenStreetMap edge the car
+// moves onto as worldEdge, and a corridor that fails its check as
+// worldError (kind 'load'): the engine then never attaches, so health()
+// reports it too.
 if (typeof window !== 'undefined' && window.PromptDriveBridge && worldRoads() && worldRoads().on) {
   const wr = worldRoads();
   const b = window.PromptDriveBridge;
@@ -1538,6 +1604,12 @@ if (typeof window !== 'undefined' && window.PromptDriveBridge && worldRoads() &&
     message: 'unusable steer for node ' + e.node + ' (' + e.detail + '); the road continues straight',
   }, e)));
   wr.on('routeEnd', (e) => b.emit('worldRouteEnd', e));
+  wr.on('edge', (e) => b.emit('worldEdge', e));
+  const loadError = (e) => b.emit('worldError', Object.assign({ kind: 'load' }, e));
+  wr.on('loadError', loadError);
+  // The check may have failed before this script ran.
+  const m = wr.map ? wr.map() : null;
+  if (m && m.state === 'failed') loadError(Object.assign({ world: wr.active().id, map: m.name }, m.error));
 }
 
 // Resolve `ready` and start a throttled telemetry tick once handles attach.

@@ -25,7 +25,19 @@
  * left-hand traffic. A highway or test world may set `hand: 'right'` (spec
  * suffix `;hand:right`): lane positions stay measured toward the ego's side of
  * the road, and the engine, traffic, metrics and the highway kit turn them to
- * the driver's right instead of the left (_hand()).
+ * the driver's right instead of the left (_hand()). A map world's hand is
+ * pinned in the registry.
+ *
+ * Map worlds (WP15). A map world's road comes from a pinned corridor.json
+ * (maps/<mapId>/<ver>/), which the loader (loader.js) fetches with the route
+ * and the world pack's manifest and checks link by link against the pins.
+ * Meanwhile the engine waits (_defer holds its generate()). When the chain
+ * checks out, the corridor's steer table, lanes, roadside and start pose
+ * become the active world's and the engine builds the road; the facade then
+ * knows the OpenStreetMap edge under every node and the projection between
+ * world coordinates and WGS84. When it does not, the engine never builds a
+ * road: a blocking overlay says why, `map()` and the 'loadError' event carry
+ * the error, and nothing falls back to another road.
  *
  * API:
  *   WorldRoads.get()              -> stored world config (applies on next load)
@@ -69,13 +81,33 @@
  *                                    cleared at world (x, z), from the raster
  *                                    the engine fills as the road is generated
  *   WorldRoads.live()             -> { attached, vehicleIndex, routeEndNode,
- *                                      routeEnded, steerErrors, clearCells }
+ *                                      routeEnded, steerErrors, edge,
+ *                                      clearCells }
+ *   WorldRoads.map()              -> a map world's chain and load state:
+ *                                    { state: 'loading' | 'ready' | 'failed',
+ *                                    name, spec, hand, world { id, version,
+ *                                    sha256 }, route, corridor (SHA-256s),
+ *                                    origin { lat, lon }, nodes, routeEndNode,
+ *                                    edges, junctions, licence, osmBase, ms,
+ *                                    error { code, file, message } }, or null
+ *   WorldRoads.roadAt(k)          -> the OpenStreetMap edge under node k of a
+ *                                    loaded map world { node, edge, dir, name,
+ *                                    ref, cls, junctions (OSM node ids crossed
+ *                                    at k, or null) }, or null (other worlds,
+ *                                    the lead-in before node 0, the run-out)
+ *   WorldRoads.toLocal(lat, lon)  -> { x, z } world metres of a loaded map
+ *                                    world, or null without a geographic
+ *                                    reference
+ *   WorldRoads.toWgs84(x, z)      -> { lat, lon } degrees, or null likewise
  *   WorldRoads.error()            -> why ?world= was rejected, or null
  *   WorldRoads.progressSuffix(c?) -> saved-progress key suffix of the stored
  *                                    world (or of config c)
  *   WorldRoads.on(type, fn)       -> 'attach' | 'routeEnd' | 'reset' |
- *                                    'steerError' (first one per load); returns
- *                                    an unsubscribe function
+ *                                    'steerError' (first one per load) |
+ *                                    'load' (a map world's chain checked out) |
+ *                                    'loadError' (it did not) | 'edge' (the
+ *                                    car moved onto another map edge);
+ *                                    returns an unsubscribe function
  *   WorldRoads.scenery            -> the scenery layer (WP8: kerbs and
  *                                    sidewalks of kerbed zones; WP10: the
  *                                    highway kit of motorway zones; streamed
@@ -128,6 +160,11 @@
  *   _terrain()        fresh { heightmap, roadWidth, smoothWindow } replacing
  *                     the topography's, or null to keep it (Hills scene only)
  *   _suffix()         saved-progress suffix of the active world
+ *   _defer(run)       called when the engine is about to build the road (its
+ *                     generate()): false to go ahead now; true while a map
+ *                     world's corridor is loading (run() is called once it
+ *                     checks out; only the latest run is kept) or after it
+ *                     failed to load (run() is never called)
  *   _engineBegin({ seed })  the engine starts a road from this seed (each
  *                     load and live regeneration, before the first _steer);
  *                     a synthetic world lays its road out from it
@@ -218,7 +255,9 @@ function bootWorld(store) {
     console.warn('WorldRoads: worldPose needs ?world=test:...; ignored');
   }
   const world = resolveWorld(store.get());
-  if (world.guided && world.generator) {
+  if (world.map) {
+    console.log('WorldRoads: map world ' + world.map.name + ' (loading its corridor; the road waits for it)');
+  } else if (world.guided && world.generator) {
     console.log('WorldRoads: guided world ' + world.id + ' (endless, laid out from the scene seed by ' + world.generator.kind + ' v' + world.generator.version + ')');
   } else if (world.guided) {
     console.log('WorldRoads: guided world ' + world.id + ' (' + world.table.length + ' table nodes, then straight' + (world.lanes ? '; lane stamps for ' + world.stamps.nodes + ' nodes' : '') + (world.deco ? '; decoration for ' + world.decoCompiled.nodes + ' nodes' : '') + ')');
@@ -257,8 +296,17 @@ const worldStore = new WorldStore();
 const worldBoot = bootWorld(worldStore);
 const worldActive = worldBoot.world;
 
-// Nodes of the active steer table, or null (rural, or an endless synthetic world).
-const worldTableNodes = worldActive.guided && worldActive.table ? worldActive.table.length : null;
+// Nodes of the active steer table, or null (rural, an endless synthetic world,
+// or a map world whose corridor has not arrived yet).
+let worldTableNodes = worldActive.guided && worldActive.table ? worldActive.table.length : null;
+
+/** Whether a world stamps its own lanes / decorates its roadside. A map world always does (its corridor carries both). */
+function worldOwnLanes(world) {
+  return !!(world && world.guided && (world.lanes || world.map));
+}
+function worldOwnDeco(world) {
+  return !!(world && world.guided && (world.deco || world.map));
+}
 
 // Steer source of a synthetic world: built for the seed the engine names when
 // it starts a road (_engineBegin), or for the seed read at load until then.
@@ -296,8 +344,12 @@ const worldLive = {
   routeEnded: false,
   steerErrors: 0,
   firstSteerError: null,
+  // Map worlds: id of the edge under the car (null off the route).
+  edge: null,
 };
 let worldHandles = null;
+// Index into the map's edge list under the car; -1 before the first report.
+let worldEdgeIndex = -1;
 
 // Cells where trees and field walls are cleared (seam S5). Filled from the
 // live road as nodes are created, pruned behind the car. Its content is a
@@ -308,7 +360,15 @@ const worldClear = createClearRaster();
 const CLEAR_KEEP_BEHIND = 300;
 let worldClearPrunedAt = -Infinity;
 
-const worldListeners = { attach: new Set(), routeEnd: new Set(), reset: new Set(), steerError: new Set() };
+const worldListeners = {
+  attach: new Set(),
+  routeEnd: new Set(),
+  reset: new Set(),
+  steerError: new Set(),
+  load: new Set(),
+  loadError: new Set(),
+  edge: new Set(),
+};
 
 /** Validate a spec or config without storing it (see header). */
 function checkWorld(input) {
@@ -323,8 +383,8 @@ function checkWorld(input) {
     suffix: world.suffix,
     guided: world.guided,
     hand: world.hand,
-    lanes: !!world.lanes,
-    deco: !!world.deco,
+    lanes: worldOwnLanes(world),
+    deco: worldOwnDeco(world),
   };
 }
 
@@ -350,8 +410,8 @@ function describeActive() {
     pose0: worldActive.pose0 ? Object.assign({}, worldActive.pose0) : null,
     suffix: worldActive.suffix,
     terrain: worldActive.terrain,
-    lanes: !!worldActive.lanes,
-    deco: !!worldActive.deco,
+    lanes: worldOwnLanes(worldActive),
+    deco: worldOwnDeco(worldActive),
   };
 }
 
@@ -362,7 +422,8 @@ function activeTerrain() {
 function steerOf(k) {
   if (!worldActive.guided || !(k >= 0)) return 0;
   if (worldActive.generator) return synthActive().corridor.steerAt(k);
-  return k < worldActive.table.length ? worldActive.table[k] : 0;
+  const table = worldActive.table;
+  return table && k < table.length ? table[k] : 0;
 }
 
 function stampOf(k) {
@@ -464,7 +525,8 @@ function wallsOf(k, w) {
 
 // Scenery layer: kerbs and sidewalks (WP8) and the highway kit (WP10) along
 // the road of a world with a decoration table. Built only when one of its
-// zones has a kerbed or a highway kit.
+// zones has a kerbed or a highway kit: at load, or for a map world once its
+// corridor (and with it the decoration table) has arrived.
 function worldHasKit(test) {
   if (!worldActive.guided || !worldActive.deco) return false;
   return worldActive.deco.some((s) => {
@@ -472,7 +534,7 @@ function worldHasKit(test) {
     return !!(kit && test(kit));
   });
 }
-const worldHasHighway = worldHasKit((kit) => kit.highway);
+let worldHasHighway = false;
 
 // The scene seed the engine named (_engineBegin), or the one read at load.
 // The highway kit lays its overpasses, gantries and noise walls out from it.
@@ -487,15 +549,141 @@ function featuresActive() {
   return worldFeatures.layout;
 }
 
-const worldScenery = worldHasKit((kit) => kit.kerb || kit.highway)
-  ? new WorldScenery({
+let worldScenery = null;
+
+/** Build the scenery layer for the active decoration table (once). */
+function initScenery() {
+  if (worldScenery) return;
+  worldHasHighway = worldHasKit((kit) => kit.highway);
+  if (!worldHasKit((kit) => kit.kerb || kit.highway)) return;
+  worldScenery = new WorldScenery({
     kitAt: kitOf,
     layout: worldHasHighway ? SC_HIGHWAY_LAYOUT : null,
     features: featuresActive,
     featuresKey: () => (worldHasHighway ? 'hk' + HIGHWAY_KIT_VERSION + ':' + worldSeed.seed : ''),
     hand: handSign(),
-  })
+  });
+}
+initScenery();
+
+// --- Map worlds (WP15) ------------------------------------------------------
+// The corridor is fetched and checked (loader.js) while the page loads; the
+// engine's generate() waits for it (_defer). `runtime` is the decoded chain.
+const worldMap = worldActive.map
+  ? { state: 'loading', name: worldActive.map.name, pin: worldActive.map.pin, runtime: null, error: null, ms: null, run: null }
   : null;
+
+/** Make the checked corridor the active world's road, then let the engine build it. */
+function adoptMap(rt) {
+  worldActive.segments = rt.segments;
+  worldActive.table = rt.table;
+  worldActive.lanes = rt.lanes;
+  worldActive.stamps = rt.stamps;
+  worldActive.deco = rt.deco;
+  worldActive.decoCompiled = rt.decoCompiled;
+  worldActive.pose0 = rt.pose0;
+  worldTableNodes = rt.table.length;
+  worldLive.routeEndNode = rt.routeEndNode;
+  worldMap.runtime = rt;
+  worldMap.ms = rt.ms;
+  worldMap.state = 'ready';
+  initScenery();
+  console.log('WorldRoads: map world ' + worldMap.name + ' checked in ' + rt.ms + ' ms (' + rt.nodes + ' table nodes, route ends at node ' + rt.routeEndNode + ', ' + rt.edges.length + ' edges)');
+  ldShowCredit(rt.licence);
+  emitWorld('load', describeMap());
+  const run = worldMap.run;
+  worldMap.run = null;
+  if (run) {
+    try {
+      run();
+    } catch (e) {
+      console.error('WorldRoads: the engine failed to start the map road', e);
+    }
+  }
+}
+
+/** The chain did not check out: the engine never builds a road. */
+function failMap(res) {
+  worldMap.state = 'failed';
+  worldMap.run = null;
+  worldMap.ms = res.ms == null ? null : res.ms;
+  worldMap.error = { code: res.code, file: res.file || null, message: res.message };
+  console.error('WorldRoads: map world ' + worldMap.name + ' not loaded (' + res.code + (res.file ? ', ' + res.file : '') + ': ' + res.message + '); the road will not be built');
+  ldShowOverlay(
+    { spec: worldActive.spec, code: res.code, file: res.file, message: res.message },
+    {
+      retry: () => {
+        if (typeof location !== 'undefined') location.reload();
+      },
+      rural: () => {
+        setWorld({ kind: 'rural' });
+        if (typeof location !== 'undefined') location.reload();
+      },
+    },
+  );
+  emitWorld('loadError', Object.assign({ world: worldActive.id, map: worldMap.name }, worldMap.error));
+}
+
+if (worldMap) {
+  loadMapWorld(worldMap.name, worldMap.pin).then((res) => {
+    if (res.ok) adoptMap(res.map);
+    else failMap(res);
+  });
+}
+
+function describeMap() {
+  if (!worldMap) return null;
+  const rt = worldMap.runtime;
+  const pin = worldMap.pin;
+  return {
+    state: worldMap.state,
+    name: worldMap.name,
+    spec: worldActive.spec,
+    hand: worldActive.hand,
+    world: rt ? Object.assign({}, rt.world) : { id: ldSplitName(pin.world).id, version: ldSplitName(pin.world).version, sha256: pin.worldSha256 },
+    route: rt ? rt.route : pin.routeSha256,
+    corridor: rt ? rt.corridor : pin.corridorSha256,
+    origin: rt ? Object.assign({}, rt.origin) : null,
+    nodes: rt ? rt.nodes : null,
+    routeEndNode: rt ? rt.routeEndNode : null,
+    edges: rt ? rt.edges.length : null,
+    junctions: rt ? rt.junctions : null,
+    licence: rt ? Object.assign({}, rt.licence) : null,
+    osmBase: rt ? rt.osmBase : null,
+    ms: worldMap.ms,
+    error: worldMap.error ? Object.assign({}, worldMap.error) : null,
+  };
+}
+
+/** Index of the map edge under node k, or -1 (no loaded map, lead-in, run-out). */
+function mapEdgeIndex(k) {
+  const rt = worldMap && worldMap.runtime;
+  if (!rt || !(k >= 0) || k >= rt.routeEndNode || k >= rt.edgeOf.length) return -1;
+  return rt.edgeOf[Math.floor(k)];
+}
+
+/** The OpenStreetMap edge under node k (see header), or null. */
+function roadAtNode(k) {
+  const e = mapEdgeIndex(k);
+  if (e < 0) return null;
+  const rt = worldMap.runtime;
+  const edge = rt.edges[e];
+  const node = Math.floor(k);
+  const j = rt.junctionsAt.get(node);
+  return { node: node, edge: edge.id, dir: edge.dir, name: edge.name, ref: edge.ref, cls: edge.cls, junctions: j ? j.slice() : null };
+}
+
+function mapProjection() {
+  const rt = worldMap && worldMap.runtime;
+  return rt ? rt.projection : null;
+}
+
+function finiteArgs() {
+  for (let i = 0; i < arguments.length; i++) {
+    if (typeof arguments[i] !== 'number' || !isFinite(arguments[i])) return false;
+  }
+  return true;
+}
 
 function sceneryState() {
   if (worldScenery) {
@@ -588,9 +776,9 @@ const WorldRoads = {
    * to refuse a staged lane layout that the next load would ignore.
    */
   stampsLanes(input) {
-    if (input === undefined) return !!resolveWorld(worldStore.get()).lanes;
+    if (input === undefined) return worldOwnLanes(resolveWorld(worldStore.get()));
     const res = normaliseWorld(input);
-    return res.ok ? !!resolveWorld(res.value).lanes : false;
+    return res.ok ? worldOwnLanes(resolveWorld(res.value)) : false;
   },
   deco: () => (worldActive.guided && worldActive.deco ? worldActive.deco.map((s) => [s[0], s[1]]) : null),
   decoAt: (k) => copyDeco(decoOf(k)),
@@ -600,6 +788,24 @@ const WorldRoads = {
     out.firstSteerError = worldLive.firstSteerError ? Object.assign({}, worldLive.firstSteerError) : null;
     out.clearCells = worldClear.size();
     return out;
+  },
+  /** A map world's chain and load state (see header), or null. */
+  map: () => describeMap(),
+  /** The OpenStreetMap edge under node k of a loaded map world, or null. */
+  roadAt: (k) => roadAtNode(Number(k)),
+  /** WGS84 degrees -> world { x, z } metres, or null without a geographic reference. */
+  toLocal(lat, lon) {
+    const pr = mapProjection();
+    if (!pr || !finiteArgs(lat, lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
+    const p = pr.toLocal(lat, lon);
+    return { x: p.x, z: p.z };
+  },
+  /** World { x, z } metres -> WGS84 { lat, lon } degrees, or null likewise. */
+  toWgs84(x, z) {
+    const pr = mapProjection();
+    if (!pr || !finiteArgs(x, z)) return null;
+    const g = pr.toWgs84(x, z);
+    return { lat: g.lat, lon: g.lon };
   },
   error: () => (worldBoot.error ? Object.assign({}, worldBoot.error) : null),
   /**
@@ -625,11 +831,16 @@ const WorldRoads = {
   // --- engine seam (see header) ---
   _on: () => worldActive.guided,
   _hand: () => handSign(),
+  _defer(run) {
+    if (!worldMap || worldMap.state === 'ready') return false;
+    if (worldMap.state === 'loading' && typeof run === 'function') worldMap.run = run;
+    return true;
+  },
   _steer: (k) => steerOf(k),
   _pose0: () => (worldActive.pose0 ? Object.assign({}, worldActive.pose0) : null),
-  _lanes: () => !!(worldActive.guided && worldActive.lanes),
+  _lanes: () => worldOwnLanes(worldActive),
   _stamp: (k) => stampOf(k),
-  _deco: () => !!(worldActive.guided && worldActive.deco),
+  _deco: () => worldOwnDeco(worldActive),
   _decoAt: (k) => engineDecoOf(k),
   _decoNode(node) {
     if (!node) return null;
@@ -659,6 +870,8 @@ const WorldRoads = {
     worldHandles = handles || null;
     worldLive.attached = !!worldHandles;
     if (worldScenery) worldScenery.attach(worldHandles);
+    // The render panel exists by now: move the map credit into it.
+    if (worldMap && worldMap.runtime) ldPlaceCredit();
     emitWorld('attach', describeActive());
   },
   _engineUpdate(dt) {
@@ -672,6 +885,17 @@ const WorldRoads = {
       worldClearPrunedAt = k;
       worldClear.prune(k - CLEAR_KEEP_BEHIND);
     }
+    // A map world reports the OpenStreetMap edge the car moves onto.
+    if (worldMap && worldMap.runtime) {
+      const e = mapEdgeIndex(k);
+      if (e !== worldEdgeIndex) {
+        const before = worldLive.edge;
+        worldEdgeIndex = e;
+        const road = e >= 0 ? roadAtNode(k) : null;
+        worldLive.edge = road ? road.edge : null;
+        if (road) emitWorld('edge', Object.assign({ world: worldActive.id, previous: before }, road));
+      }
+    }
     if (!worldLive.routeEnded && worldLive.routeEndNode !== null && k >= worldLive.routeEndNode) {
       worldLive.routeEnded = true;
       emitWorld('routeEnd', { world: worldActive.id, node: k, routeEndNode: worldLive.routeEndNode });
@@ -683,6 +907,8 @@ const WorldRoads = {
     if (worldScenery) worldScenery.reset();
     worldLive.vehicleIndex = null;
     worldLive.routeEnded = false;
+    worldLive.edge = null;
+    worldEdgeIndex = -1;
     emitWorld('reset', describeActive());
   },
   _engineSteerError(k, detail) {

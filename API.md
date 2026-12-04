@@ -369,8 +369,9 @@ PromptDrive.config.set({ 'world.spec': 'test:seg:60x0,40x0.5,200x0' }); // whole
 PromptDrive.config.set({ 'world.kind': 'highway', 'world.hand': 'right' }); // right-hand traffic
 PromptDrive.config.set({ 'world.hand': 'right' }); // alone: the staged (else stored) world, mirrored
 PromptDrive.config.set({ 'world.kind': 'rural' }); // back to the native road
+PromptDrive.config.set({ 'world.map': 'ingolstadt-01@2026.12' }); // the OpenStreetMap route round Ingolstadt
 PromptDrive.config.set({ 'world.map': 'ingolstadt-01@2027.01' });
-// → { 'world.map': { ok:false, error:'unknown_map', message:'no map world … in this build (none ships yet) …' } }
+// → { 'world.map': { ok:false, error:'unknown_map', message:'no map world … in this build (known: ingolstadt-01@2026.12) …' } }
 ```
 
 `world.test` implies `world.kind: 'test'` and `world.map` implies `'map'`.
@@ -398,14 +399,28 @@ sim starts, except `position()`.
 | Call | Returns |
 | --- | --- |
 | `world.get()` | `{ active, stored, storedSpec, pending, error, live }`: the world this page runs (`id`, `kind`, `label`, `guided`, `hand`, `nodes`, `terrain`, `lanes`, `deco`, …), the one stored for the next load and its spec, the one staged with `config.set` (spec or `null`), why a `?world=` / `?map=` was refused (or `null`), and the live drive state (`vehicleIndex`, `routeEndNode`, `routeEnded`, …). |
-| `world.list()` | What this build can load: `kinds` (with `available`), `tests` (built-in tables), `maps` (empty until map worlds ship), `hands` (`['left', 'right']`), terrain and decoration profiles. |
+| `world.list()` | What this build can load: `kinds` (with `available`), `tests` (built-in tables), `maps` (`{ spec, map, label, hand, world }` for each map world this build pins), `hands` (`['left', 'right']`), terrain and decoration profiles. |
 | `world.check(spec)` | Validates a spec string or config object without storing it → `{ ok, value, spec, id, guided, hand, lanes, deco }` or the error `set` would return. |
 | `world.set(spec)` | Stores the world for the next load → `{ ok, value, spec, appliesOn:'reload' }`. |
 | `world.reset()` | Stores the rural road for the next load. |
 | `world.apply()` | Same as `config.apply({ mode:'reload' })`: commits anything staged and reloads. |
-| `world.info()` | `active()` plus the active tables: `segments` (steer; `null` for the highway, which is generated), `laneTable`, `decoTable`, `terrainProfile`, `synth` (the highway's generator, seed and progress, below; `null` otherwise), `live`, `error`. |
+| `world.info()` | `active()` plus the active tables: `segments` (steer; `null` for the highway, which is generated), `laneTable`, `decoTable`, `terrainProfile`, `synth` (the highway's generator, seed and progress, below; `null` otherwise), `map` (a map world's load state, below; `null` otherwise), `live`, `error`. |
 | `world.position()` | Where the car is along the road (below). `not_ready` until the car is on the road. |
-| `world.toLocal()` / `world.toWgs84()` | `no_geo`: no world in this build has a geographic reference. Map worlds bring one (worlds-plan.md WP15). |
+| `world.toLocal(lat, lon)` | Map worlds: WGS84 degrees → world metres `{ x, z }` (x east, z south; the height is the engine's terrain). Also takes `{ lat, lon }`. |
+| `world.toWgs84(x, z)` | Map worlds: world metres → `{ lat, lon }`. Also takes `{ x, z }`. |
+| `world.road(k?)` | Map worlds: the OpenStreetMap edge under road node `k` (default: the car's node) → `{ node, edge, dir, name, ref, cls, junctions }`, or `null` on the run-out after the route end. The lead-in before the start lies along the first street and reports its edge. `junctions` lists the OSM node ids of junctions the node crosses (or `null`). |
+
+The three geographic calls answer `not_ready` while a map world is still
+loading its corridor and `no_geo` on any other world, or when the map failed
+to load. A bad argument gives `bad_value`.
+
+**`world.info().map`** reports a map world's load:
+`{ state: 'loading' | 'ready' | 'failed', name, spec, hand, world: { id,
+version, sha256 }, route, corridor, origin: { lat, lon }, nodes,
+routeEndNode, edges, junctions, licence: { id, attribution }, osmBase, ms,
+error }`. `route` and `corridor` are the SHA-256 hashes the build pins, `ms`
+the time the check took, and `error` (`{ code, file, message }`) why a
+failed load stopped.
 
 **`world.position()`** finds the nearest of the road's 1 m sub-samples around
 the car's node and refines it along the local tangent:
@@ -420,7 +435,8 @@ the car's node and refines it along the local tangent:
   onRoad: true,
   routeEndNode: 162,            // last table node (null on rural and the endless highway)
   onRunout: false,              // s ≥ routeEndNode: the endless straight run-out
-  edge: null, lat: null, lon: null  // map worlds only (later)
+  edge: null, lat: null, lon: null  // map worlds: the OSM edge id under the node and the
+                                    // car's WGS84 position (edge null on the run-out)
 }
 ```
 
@@ -435,12 +451,27 @@ two-way road in left-hand traffic the autopilot's usual `lateral` is about
 `?seed=`. A spec the build cannot load is refused, logged, reported by
 `world.get().error` and the `worldError` event, and the stored world is kept.
 
+**Map worlds** follow a route through an OpenStreetMap extract, in
+right-hand traffic: `?map=ingolstadt-01@2026.12` drives 3.05 km from
+Neuburger Straße round the north of Ingolstadt's old town to Goethestraße.
+The page fetches the route's `corridor.json` and `route.json` and the
+world pack's `manifest.json`, `LICENSE` and `NOTICE.md`, and checks every
+file against SHA-256 hashes pinned in the build before the engine builds
+any road. A map world **fails closed**: a missing file, a changed hash, a
+broken chain or bad content stops the load. Then a blocking dialog names the
+file and offers *Drive the rural road instead* or *Try again*,
+`worldError` fires with `kind:'load'`, and `health()` reports
+`engine:'error'`. It never falls back silently. While a map world runs, the
+top-left corner credits the map data ("Map data © OpenStreetMap
+contributors (ODbL)").
+
 **Panel.** The in-game settings sidebar has a **world** section: the world
-running now, a kind / test table / custom spec picker for the next load
-(kinds this build cannot load are greyed out), a **Traffic** choice
+running now, a kind / test table / map / custom spec picker for the next
+load (kinds this build cannot load are greyed out), a **Traffic** choice
 (left-hand / right-hand, shown for the highway and built-in test tables;
-a custom spec takes `;hand:right` in its text), **Load world** and **Back to
-rural**.
+a custom spec takes `;hand:right` in its text; a map brings its own),
+**Load world** and **Back to rural**. While a map world loads, the panel says
+so; if it failed, it shows the code and file.
 
 ### Engine health — `health()`
 
@@ -458,6 +489,9 @@ PromptDrive.health();
 
 `engine` is `'loading'` until the handles attach, `'running'` after, and
 `'error'` once the error screen shows (the `simError` event fires once).
+A map world whose files fail their check is an `'error'` too, and the engine
+never attaches:
+`error:{ title:'Map world not loaded', message:'map:ingolstadt-01@2026.12: hash_mismatch (corridor.json): …', world:{ kind:'load', code, file, message } }`.
 `loadError` keeps the first uncaught page error before the engine attached,
 for a load that died without the error screen. To recover, stage a fresh
 static config and apply it: the API still works on a failed sim, e.g.
@@ -492,8 +526,9 @@ they are applied live before the reload so they also persist.
   lane,         // { forward, backward } under the car, when multi-lane roads are active
   road,         // { node, hand, maxspeedKmh, edge, name, junction, lat, lon } — the road node
                 // under the car, the traffic hand ('left' | 'right') and its speed limit (km/h)
-                // when a guided world's lane table sets one, else null; edge / name / junction /
-                // lat / lon stay null until map worlds
+                // when a guided world's lane table sets one, else null. Map worlds also give
+                // the OpenStreetMap edge id and street name under the node, the OSM node id
+                // of a junction the node crosses, and the car's WGS84 lat / lon; null elsewhere
   traffic       // { count, lead: { gap, speed, lane, id } | null } when traffic is active —
                 // the ego's lead vehicle (bumper gap in m, speed m/s), for THW/TTC measures
 }
@@ -1009,7 +1044,8 @@ PromptDrive.subscribe((event, payload) => { … }); // every event
 | `tick` | ego `state()` | API — ~10 Hz while there is a listener (the “live feed”). |
 | `simError` | `{ title, message, at }` | API — the engine showed its "Critical Error" screen and stopped (see [`health()`](#engine-health--health)). Fired once. |
 | `worldReady` | `world.get().active` | World — the world's road is loaded and the car is on it (rural: when the engine attaches; guided: when the engine attaches to the world, again after a regeneration). |
-| `worldError` | `{ kind, code, message, … }` | World — `kind:'rejected'`: a `?world=` / `?map=` was refused at load (`code` as for `world.set`); `kind:'steer'`, `code:'bad_steer'`: the first unusable steer of this load (`world`, `node`, `detail`), the road continues straight. |
+| `worldError` | `{ kind, code, message, … }` | World — `kind:'rejected'`: a `?world=` / `?map=` was refused at load (`code` as for `world.set`); `kind:'steer'`, `code:'bad_steer'`: the first unusable steer of this load (`world`, `node`, `detail`), the road continues straight; `kind:'load'`: a map world's files failed their check (`world`, `map`, `code`, `file`), and no road is built (see [Map worlds](#worlds--world)). |
+| `worldEdge` | `{ world, previous, node, edge, dir, name, ref, cls, junctions }` | World — map worlds: the car moved onto another OpenStreetMap edge (`previous` is the last edge id, `null` at the start). Fired first for the edge the car starts on; not fired on the run-out. |
 | `worldRouteEnd` | `{ world, node, routeEndNode }` | World — the car passed the last table node; the endless run-out follows. Fired once per load. |
 | `vehicleState` | `{ changed, snapshot }` | Vehicle — fired for each `vehicle.set`. |
 | `vehicleReset` | `{ snapshot }` | Vehicle — fired by `vehicle.reset`. |
@@ -1066,7 +1102,7 @@ Every field addressable via `get`/`set`, with its class. **S** = static (needs
 | `scene.antialias` | boolean | **S** | renderer init flag |
 | `world.kind` | enum | **S** | `rural`, `highway`, `test`, `map`; `suburban`, `urban` answer `kind_unavailable` until they ship. `highway` is laid out from `scene.seed` and takes no other `world.*` key. See [Worlds](#worlds--world). |
 | `world.test` | string | **S** | built-in test table (`basic`, `turns`, `loop`, `long`, `lanes`, `deco`); implies `world.kind: 'test'` |
-| `world.map` | string | **S** | `<mapId>@<version>`; implies `world.kind: 'map'`. No map world ships yet: every name answers `unknown_map`. |
+| `world.map` | string | **S** | `<mapId>@<version>`; implies `world.kind: 'map'`. This build has `ingolstadt-01@2026.12`; another name answers `unknown_map`. A map world takes no other `world.*` key (`bad_config`): its corridor brings the road, lanes, decoration, start pose and hand. |
 | `world.hand` | enum | **S** | `left` (default), `right`: the traffic hand. `right` needs a highway or test world (`bad_config` on rural). Alone, it re-stages the staged or stored world. See *Traffic hand* under [Guided worlds](#guided-worlds-preview). |
 | `world.spec` | string | **S** | the whole world as a spec string (`rural`, `highway`, `test:<name>`, `test:seg:…[;lanes:…][;deco:…]`, `map:<mapId>@<version>`; a highway or test spec may end in `;hand:right`); give it alone |
 | `lanes` | object | **S+D** | `{ forward 1–5, backward 0–5, width 2.4–3.75|null }`; live ±1/direction; `world_controlled` on a guided world with a lane table |
@@ -1295,9 +1331,10 @@ Default is **off**, so the normal app still shows the splash.
 
 The road can follow a precomputed layout instead of the native rural generator
 (design: [`worlds-plan.md`](worlds-plan.md)). This build ships the mechanism,
-development steer tables and the endless highway layout (its roadside kit
-comes with worlds-plan.md WP10); suburban, urban and OpenStreetMap map worlds
-arrive later. Agents use [`PromptDrive.world.*`](#worlds--world) and the
+development steer tables, the endless highway with its roadside kit, and one
+OpenStreetMap map world (*Map worlds*, below; its buildings and side streets
+come with worlds-plan.md WP16); suburban and urban worlds arrive later.
+Agents use [`PromptDrive.world.*`](#worlds--world) and the
 `world.*` config keys; underneath, the facade is `window.WorldRoads`
 (`src/world/` → `static/js/world.js`), described here.
 
@@ -1312,9 +1349,9 @@ arrive later. Agents use [`PromptDrive.world.*`](#worlds--world) and the
   order. Any highway or test spec may end in `;hand:right` for right-hand
   traffic (see *Traffic hand*), e.g. `?world=highway;hand:right`.
   `&worldPose=x,z,heading` places node 0. `?world=map:<mapId>@<version>`,
-  or `?map=<mapId>@<version>` for short, names a map world; none ships yet, so
-  it answers `unknown_map` (with both `?world=` and `?map=`, `?map=` is
-  ignored).
+  or `?map=<mapId>@<version>` for short, names a map world
+  (`?map=ingolstadt-01@2026.12`; another name answers `unknown_map`; with
+  both `?world=` and `?map=`, `?map=` is ignored).
   A valid `?world=` is persisted (`localStorage['pd-world-config']`) like
   `?seed=`; an invalid one is logged and the stored world is kept.
 - **Script:** `WorldRoads.set('test:basic')` → `{ ok, value }` or
@@ -1340,9 +1377,31 @@ arrive later. Agents use [`PromptDrive.world.*`](#worlds--world) and the
   trees }` or `null`), `clearAt(x, z)` (are trees and field walls cleared at
   that world point), `terrain()` (the active profile's heightmap parameters,
   `roadWidth` and `smoothWindow`; `null` on rural), `live()` (`vehicleIndex`,
-  `routeEndNode`, `routeEnded`, `steerErrors`, `clearCells`), `error()`,
-  `on('attach' | 'routeEnd' | 'reset' | 'steerError', fn)`, and `scenery`
-  (see *Kerbs and sidewalks*).
+  `routeEndNode`, `routeEnded`, `steerErrors`, `clearCells`, `edge`), `error()`,
+  `map()` (a map world's load state, as `world.info().map`; `null`
+  otherwise), `roadAt(k)`, `toLocal(lat, lon)` and `toWgs84(x, z)` (map
+  worlds; `null` when not loaded or for bad arguments),
+  `on('attach' | 'routeEnd' | 'reset' | 'steerError' | 'load' | 'loadError' | 'edge', fn)`,
+  and `scenery` (see *Kerbs and sidewalks*).
+- **Map worlds:** `map:<mapId>@<version>` names a route the build pins in
+  `WORLD_MAPS` (`src/world/registry.js`) by the SHA-256 of its
+  `corridor.json` (its LF text), its `route.json` (canonical JSON) and its
+  world pack (the canonical manifest). At boot `src/world/loader.js` fetches
+  `maps/<id>/<ver>/{corridor,route}.json` and
+  `worlds/<id>/<ver>/{manifest.json,LICENSE,NOTICE.md}`, checks each hash
+  and the chain between them (map id, world, route, hand, origin), then
+  decodes the corridor: steer runs, lane and decoration runs, start pose,
+  spawn, start and route-end nodes, edges per node and junctions. The
+  engine's `generate()` waits for the check (`WorldRoads._defer`, seam
+  `WR_defer`), so the first road node is already the map's. The check takes
+  about 20-250 ms. Error codes: `fetch_failed`, `hash_mismatch`,
+  `bad_json`, `bad_format`, `unsupported_version`, `bad_chain`,
+  `bad_content`. A map world takes no table, lanes, decoration, pose or
+  hand (`bad_config`). Its hand is the route's (right for Ingolstadt), its
+  terrain `gentle`, its progress key suffix `_world-map-<mapId>-<ver>`
+  (dots become dashes). `network.json` and `areas.json`, the pack's road
+  network and buildings, are not fetched yet: they come with the map
+  scenery (worlds-plan.md WP16).
 - **Terrain:** a guided world brings its own ground. Every guided kind uses
   the `gentle` profile: rolling ground about 30-70 m high, with no water, sea
   walls or bridges, and road grades under 8 % (about 4 % typical). The
@@ -1530,12 +1589,12 @@ All mutating calls return `{ ok, … }`. Failures carry an `error` code:
 | `no_metrics` | A `run.*` call was made but the metrics subsystem is absent. |
 | `unavailable` | A dependency (e.g. `LaneRoads`, `localStorage`) is missing. |
 | `world_controlled` | The guided world sets this itself: `lanes` while a world with a lane table is active (or, for `config.set`, stored). Includes `path`, `world` and `message`. See *Guided worlds*. |
-| `unknown_map` | `world.map` / `map:` names a map world this build does not have (none ships yet). Content maps on the native road load with `content.map.apply`. |
+| `unknown_map` | `world.map` / `map:` names a map world this build does not pin (it has `ingolstadt-01@2026.12`). Content maps on the native road load with `content.map.apply`. |
 | `kind_unavailable` | `world.kind` names a kind that arrives later (`suburban`, `urban`). |
 | `unknown_kind`, `unknown_test` | Not a world kind / not a built-in test table. |
 | `bad_spec`, `bad_table`, `bad_lanes`, `bad_deco`, `bad_pose`, `bad_config` | A world spec or config that does not parse or validate; `message` says why (e.g. `world.spec` given with other `world.*` keys, or the highway given a table, lanes, decoration or pose, is `bad_config`). |
-| `not_ready` | `world.position()` before the car is on the road. |
-| `no_geo` | `world.toLocal` / `world.toWgs84` in a world without a geographic reference (all of them, until map worlds). |
+| `not_ready` | `world.position()` before the car is on the road; `world.toLocal` / `toWgs84` / `road` while a map world is still loading its corridor (and `road()` without a node before the car is on the road). |
+| `no_geo` | `world.toLocal` / `world.toWgs84` / `world.road` in a world without a geographic reference (every world but a loaded map world). |
 | `disabled` | The feature is turned off — e.g. a `console.*` action while `vehicle.showConsole` is `false`. |
 | `unsupported_apply_mode` | `config.apply` was called with an unknown `mode`. |
 | `unknown_op` | (WebSocket transport) the requested `op` is not a facade method. |

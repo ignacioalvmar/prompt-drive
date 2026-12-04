@@ -56,9 +56,12 @@
  *
  * A map world names a pinned route through an OpenStreetMap pack,
  * '<mapId>@<version>' like the content maps under maps/<mapId>/<version>/:
- * { kind: 'map', map: 'ingolstadt-01@2027.01' }, string form
- * 'map:ingolstadt-01@2027.01' (`?map=ingolstadt-01@2027.01`). No map world
- * ships yet (WORLD_MAPS is empty), so a well-formed name answers unknown_map.
+ * { kind: 'map', map: 'ingolstadt-01@2026.12' }, string form
+ * 'map:ingolstadt-01@2026.12' (`?map=ingolstadt-01@2026.12`). Only maps in
+ * WORLD_MAPS load; another well-formed name answers unknown_map. A map world
+ * takes no table, lanes, deco, pose or hand: its corridor.json brings them,
+ * and the loader (loader.js) fetches it and checks it against the pins below
+ * before the engine builds any road (worlds-plan.md WP15).
  */
 
 import { TERRAIN_PROFILES } from '../../packages/world-plan/src/terrain.js';
@@ -72,8 +75,8 @@ const WORLD_KINDS = ['rural', 'highway', 'suburban', 'urban', 'map', 'test'];
 /** Traffic hands: the side of the road traffic keeps to (see header). */
 const WORLD_HANDS = ['left', 'right'];
 
-/** Kinds this build can load. The rest arrive with WP15-WP19. */
-const WORLD_AVAILABLE = { rural: true, highway: true, test: true };
+/** Kinds this build can load. The rest arrive with WP18-WP19. */
+const WORLD_AVAILABLE = { rural: true, highway: true, map: true, test: true };
 
 /**
  * Synthetic kinds: laid out from the scene seed by a generator, endless, with
@@ -92,8 +95,26 @@ const WORLD_SYNTHETIC = {
  * Map worlds this build can load, by '<mapId>@<version>' (worlds-plan.md
  * WP12-WP15). Content maps pinned on the native road (synth-town-01) are not
  * map worlds: PromptDrive.content.map.apply loads them.
+ *
+ * Each entry pins one chain (worlds-plan.md §4.5): `corridorSha256` is the
+ * SHA-256 of maps/<mapId>/<version>/corridor.json (its LF text), which pins
+ * route.json (`routeSha256`, the SHA-256 of its canonical JSON) and the world
+ * pack (`worldSha256`, the pack id: the SHA-256 of its canonical manifest).
+ * `hand` is the corridor's traffic hand, needed before the corridor arrives
+ * (the engine reads it while it builds its materials). A rebuilt map gets a
+ * new version and new pins; test/world/map.test.js checks them against the
+ * committed files.
  */
-const WORLD_MAPS = {};
+const WORLD_MAPS = {
+  'ingolstadt-01@2026.12': {
+    label: 'Ingolstadt: 3.05 km from Neuburger Straße round the north of the old town to Goethestraße (OpenStreetMap, right-hand traffic)',
+    hand: 'right',
+    world: 'ingolstadt-01@2026.12',
+    worldSha256: 'c01be2d55429cd3b525376edc12075ba5ba7293f75ed782f2094617c42ae07f2',
+    routeSha256: 'd7bd35e70ddf9e0651e18269161f73c5fbc92cc4ceeb1bfa5acf5ada9975d6e0',
+    corridorSha256: '99072e1afd3fbd192082263432b1af6c2e57a13a1dbf035b263299750101b5d2',
+  },
+};
 
 /** '<mapId>@<version>': lower-case id, version of letters, digits and . _ - */
 const WORLD_MAP_NAME = /^[a-z0-9][a-z0-9-]{0,63}@[0-9A-Za-z][0-9A-Za-z._-]{0,31}$/;
@@ -432,6 +453,16 @@ function normaliseWorld(input) {
   if (!WORLD_AVAILABLE[kind]) {
     return worldError('kind_unavailable', 'world kind "' + kind + '" is not available in this build yet');
   }
+  if (kind === 'map') {
+    if (cfg.map == null) {
+      const known = Object.keys(WORLD_MAPS);
+      return worldError('bad_config', 'a map world needs map "<mapId>@<version>"' + (known.length ? ' (known: ' + known.join(', ') + ')' : ''));
+    }
+    if (cfg.test != null || cfg.segments != null || cfg.lanes != null || cfg.deco != null || cfg.pose != null) {
+      return worldError('bad_config', 'a map world brings its own road, lanes, roadside and start pose; it takes no test, segments, lanes, deco or pose');
+    }
+    return { ok: true, value: { kind: 'map', map: cfg.map } };
+  }
   if (kind === 'rural') {
     if (cfg.test != null || cfg.segments != null || cfg.lanes != null || cfg.deco != null || cfg.pose != null) {
       return worldError('bad_config', 'the rural world takes no test, segments, lanes, deco or pose');
@@ -482,13 +513,15 @@ function normaliseWorld(input) {
   return { ok: true, value: out };
 }
 
-/** Traffic hand of a config: 'right' or 'left'. */
+/** Traffic hand of a config: 'right' or 'left'. A map world's is pinned. */
 function worldHand(cfg) {
+  if (cfg && cfg.kind === 'map') return hasOwn(WORLD_MAPS, cfg.map) && WORLD_MAPS[cfg.map].hand === 'right' ? 'right' : 'left';
   return cfg && cfg.hand === 'right' ? 'right' : 'left';
 }
 
 /** Canonical config -> spec string (pose not included; see `worldPose`). */
 function worldSpec(cfg) {
+  if (cfg && cfg.kind === 'map') return 'map:' + cfg.map;
   const hand = worldHand(cfg) === 'right' ? ';hand:right' : '';
   if (!cfg || cfg.kind === 'rural') return 'rural';
   if (cfg.test) return 'test:' + cfg.test + hand;
@@ -504,6 +537,8 @@ function worldSpec(cfg) {
  */
 function worldId(cfg) {
   if (!cfg || cfg.kind === 'rural') return 'rural';
+  // A map's name pins its geometry and its hand.
+  if (cfg.kind === 'map') return 'map:' + cfg.map;
   const hand = worldHand(cfg) === 'right' ? '/rh' : '';
   // A synthetic world is a function of the seed, which the progress key
   // already holds.
@@ -581,6 +616,32 @@ function resolveWorld(cfg) {
   const terrain = worldTerrainName(cfg.kind);
   const hand = worldHand(cfg);
   const handLabel = hand === 'right' ? ' (right-hand traffic)' : '';
+  if (cfg.kind === 'map') {
+    // The road, lanes, roadside and start pose arrive with the corridor: the
+    // facade fills them in from the loader's result (WorldRoads.js adoptMap)
+    // before the engine builds any road. Until then the descriptor holds the
+    // pins.
+    const pin = WORLD_MAPS[cfg.map];
+    return {
+      id: id,
+      kind: 'map',
+      spec: worldSpec(cfg),
+      label: pin.label,
+      guided: true,
+      hand: hand,
+      generator: null,
+      segments: null,
+      table: null,
+      lanes: null,
+      stamps: null,
+      deco: null,
+      decoCompiled: null,
+      pose0: null,
+      suffix: worldSuffix(cfg),
+      terrain: terrain,
+      map: { name: cfg.map, pin: Object.assign({}, pin) },
+    };
+  }
   if (hasOwn(WORLD_SYNTHETIC, cfg.kind)) {
     const syn = WORLD_SYNTHETIC[cfg.kind];
     const lanes = checkLaneSegments(syn.lanes).value;
@@ -644,7 +705,7 @@ function listWorlds() {
     hands: WORLD_HANDS.slice(),
     terrains: Object.keys(TERRAIN_PROFILES).map((name) => ({ name: name, label: TERRAIN_PROFILES[name].label })),
     decoProfiles: Object.keys(DECO_PROFILES).map((name) => Object.assign({ name: name }, DECO_PROFILES[name])),
-    maps: Object.keys(WORLD_MAPS).map((name) => ({ spec: 'map:' + name, map: name, label: WORLD_MAPS[name].label })),
+    maps: Object.keys(WORLD_MAPS).map((name) => ({ spec: 'map:' + name, map: name, label: WORLD_MAPS[name].label, hand: WORLD_MAPS[name].hand, world: WORLD_MAPS[name].world })),
     tests: Object.keys(WORLD_TEST_TABLES).map((name) => ({
       spec: 'test:' + name,
       label: WORLD_TEST_TABLES[name].label,

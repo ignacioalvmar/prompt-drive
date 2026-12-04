@@ -162,7 +162,7 @@ test('PromptDrive.world works before the engine attaches', () => {
   assert.equal(g.value.error.code, 'unknown_map');
   assert.equal(host(page.PD.world.check('test:basic')).value.kind, 'test');
   assert.equal(host(page.PD.world.check('map:x@1')).error, 'unknown_map');
-  assert.deepEqual(host(page.PD.world.list()).value.maps, []);
+  assert.deepEqual(host(page.PD.world.list()).value.maps.map((m) => [m.spec, m.hand, m.world]), [['map:ingolstadt-01@2026.12', 'right', 'ingolstadt-01@2026.12']]);
   const s = host(page.PD.world.set('test:turns'));
   assert.deepEqual(s, { ok: true, value: { kind: 'test', test: 'turns' }, spec: 'test:turns', appliesOn: 'reload' });
   assert.equal(page.location.search, '', '?map= dropped');

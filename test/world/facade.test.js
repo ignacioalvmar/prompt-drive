@@ -161,7 +161,12 @@ test('invalid worlds are rejected with a code and leave the stored world alone',
   const cases = [
     ['suburban', 'kind_unavailable'],
     ['urban', 'kind_unavailable'],
-    ['map', 'kind_unavailable'],
+    ['map', 'bad_config'],
+    [{ kind: 'map', map: 'ingolstadt-01@2026.12', pose: { x: 0, z: 0, a: 0 } }, 'bad_config'],
+    [{ kind: 'map', map: 'ingolstadt-01@2026.12', segments: [[10, 0]] }, 'bad_config'],
+    [{ kind: 'map', map: 'ingolstadt-01@2026.12', lanes: [[1, { forward: 1, backward: 1 }]] }, 'bad_config'],
+    [{ kind: 'map', map: 'ingolstadt-01@2026.12', hand: 'left' }, 'bad_config'],
+    ['map:ingolstadt-01@2026.12;hand:left', 'bad_config'],
     ['highway:x', 'bad_spec'],
     [{ kind: 'highway', segments: [[10, 0]] }, 'bad_config'],
     [{ kind: 'highway', lanes: [[1, { forward: 1, backward: 1 }]] }, 'bad_config'],
@@ -367,11 +372,11 @@ test('list() names every kind and the built-in test tables', () => {
   const { WR } = load();
   const l = host(WR.list());
   assert.deepEqual(l.kinds.map((k) => k.kind), ['rural', 'highway', 'suburban', 'urban', 'map', 'test']);
-  assert.deepEqual(l.kinds.filter((k) => k.available).map((k) => k.kind), ['rural', 'highway', 'test']);
+  assert.deepEqual(l.kinds.filter((k) => k.available).map((k) => k.kind), ['rural', 'highway', 'map', 'test']);
   assert.deepEqual(l.kinds.filter((k) => k.synthetic).map((k) => k.kind), ['highway']);
   assert.deepEqual(l.kinds.map((k) => k.terrain), [null, 'gentle', 'gentle', 'gentle', 'gentle', 'gentle']);
   assert.deepEqual(l.terrains.map((t) => t.name), ['gentle']);
-  assert.deepEqual(l.maps, [], 'no map world ships yet');
+  assert.deepEqual(l.maps.map((m) => [m.spec, m.map, m.hand, m.world]), [['map:ingolstadt-01@2026.12', 'ingolstadt-01@2026.12', 'right', 'ingolstadt-01@2026.12']]);
   assert.deepEqual(l.tests.map((t) => [t.spec, t.nodes, t.lanes, t.deco]), [
     ['test:basic', 162, false, false], ['test:turns', 114, false, false], ['test:loop', 85, false, false], ['test:long', 5000, false, false],
     ['test:lanes', 276, true, false], ['test:deco', 702, true, true],

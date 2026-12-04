@@ -1559,6 +1559,20 @@ src = replaceOnce(
       if (wr._engineUpdate) wr._engineUpdate(dt);
     } catch (wrErr) {}
   };
+  // Map worlds (WP15) fetch and check their corridor before the road exists:
+  // true holds the engine's generate(), which the facade calls again once
+  // the corridor checks out, or never when it fails (the facade then shows a
+  // blocking overlay). False, at once, on the rural road and every other
+  // world.
+  const WR_defer = run => {
+    if (!WR_on()) return false;
+    try {
+      const wr = WR_get();
+      return !!(wr._defer && wr._defer(run));
+    } catch (wrErr) {
+      return false;
+    }
+  };
   // The engine is rebuilding the road (seam S7).
   const WR_reset = () => {
     if (!WR_on()) return;
@@ -2126,6 +2140,22 @@ src = replaceOnce(
       d.set(true);
       WR_reset();`,
   'WorldRoads reset',
+);
+
+// --- Patch (WP15): a map world's road waits for its corridor. The facade
+// fetches corridor.json and checks it against the build's pins; until then
+// (or for good, when the check fails) the engine does not start its load
+// stages. No other world ever waits. ---
+src = replaceOnce(
+  src,
+  `    generate() {
+      this.loadProgress = 0;
+      this.midlineDidReset = true;`,
+  `    generate() {
+      if (WR_defer(() => this.generate())) return;
+      this.loadProgress = 0;
+      this.midlineDidReset = true;`,
+  'WorldRoads map corridor wait',
 );
 
 // ---------------------------------------------------------------------------

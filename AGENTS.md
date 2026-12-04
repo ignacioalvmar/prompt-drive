@@ -134,12 +134,13 @@ profiles and raster, street and highway kits, synthetic generators, steer
 corridors and the self-proximity check) shared by tools and tests: plain ES
 modules, no dependencies, no I/O. `scripts/build-world.js` also bundles
 `packages/world-plan/src/terrain.js`, `stamps.js`, `deco.js`, `kits.js`,
-`hwkit.js`, `synth/rng.js`, `synth/profile.js`, `synth/highway.js` and
-`corridor/steer.js` into
+`hwkit.js`, `synth/rng.js`, `synth/profile.js`, `synth/highway.js`,
+`corridor/steer.js`, `pack/hash.js` and `projection.js` into
 `world.js`, in one scope with `src/world/`, so keep those files free of
 imports and their top-level names distinct (`src/world/WorldPanel.js`, the
 settings-sidebar section, prefixes its names `WP_` / `wp`; the scenery files
-use `SC_` / `sc`; `hwkit.js` uses `HK_` / `hk`). The API side
+use `SC_` / `sc`; `hwkit.js` uses `HK_` / `hk`; `pack/hash.js` uses `pk` /
+`PK_`; `src/world/loader.js` uses `LD_` / `ld`). The API side
 (`world.*` config keys, `PromptDrive.world.*`, world events) delegates to the
 facade: validation lives in `src/world/registry.js` (`WorldRoads.check`), not
 in `src/api/`. `stamps.js` reproduces the engine's `laneSync` /
@@ -149,6 +150,25 @@ them in `build-main.js`) must leave the rural path byte-identical: with no
 world active, `content.map.check()` on `synth-town-01` must still pass. Saved
 progress for a guided world lives under `<seed>_<scene>_<topo>_world-<id>_node`,
 never under the rural key. Tests: `npm run test:world`.
+
+**Map worlds** (WP15, worlds-plan Appendix R) drive a committed map chain in
+the engine. `map:<id>@<ver>` (`?map=`) loads only if `WORLD_MAPS` in
+`src/world/registry.js` pins it by three SHA-256 hashes: `corridorSha256`
+(the LF text of `corridor.json`), `routeSha256` (canonical JSON of
+`route.json`) and `worldSha256` (the pack id). **Rebuilding a map or its pack
+changes them: update the pin in the same commit** (`test/world/map.test.js`
+compares pins with the committed files). `src/world/loader.js` fetches the
+chain at boot, checks every hash and link, decodes the corridor and never
+rejects: it resolves to `{ ok:false, code, file, message }` instead. The
+engine waits through the `WR_defer` seam at the top of the road generator's
+`generate()`: `WorldRoads._defer(run)` holds the run while the map loads
+(the latest only), runs it once the map is adopted, and drops it after a
+failure, so a failed map never builds a road. It shows a blocking overlay
+and emits `loadError` (the API's `worldError`, `kind:'load'`; `health()`
+says `engine:'error'`). Everything the engine asks before `generate()`
+(`_hand`, `_lanes`, `_deco`, `_on`, the progress suffix) is known from the
+pin, synchronously. `network.json` and `areas.json` are not fetched yet
+(WP16). The map credit lives in `#game-main` (z-index 50, below the HUD bars).
 
 **OSM import and world packs** (WP12, worlds-plan Appendix O) are Node-only so
 far, in `packages/world-plan/src/`: `osm/` (Overpass query, parse, tag rules
@@ -162,8 +182,9 @@ the same input changes, and `WORLD_PACK_FORMAT_VERSION` when the file format
 changes. The fixtures `test/fixtures/*.osm.json` are synthetic (not OSM data)
 and generated: edit `test/fixtures/make-fixtures.js` and rerun it, or a test
 fails on the stale file. Never commit a real Overpass response outside a
-`worlds/<id>/<ver>/` pack with its ODbL `LICENSE` and `NOTICE.md`. These files
-are not bundled yet; when WP15 bundles them, the `poly` / `tri` / `pk` / `PK_`
+`worlds/<id>/<ver>/` pack with its ODbL `LICENSE` and `NOTICE.md`. Only
+`pack/hash.js` (and `projection.js`) are bundled so far, for the map loader;
+if more of these files are bundled, the `poly` / `tri` / `pk` / `PK_`
 prefixes keep their top-level names distinct.
 
 **Routes, corridors and map chains** (WP13, worlds-plan Appendix P) are

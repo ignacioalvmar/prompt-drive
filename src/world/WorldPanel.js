@@ -69,6 +69,8 @@ class WorldPanel {
       this._loadForm();
       this._render();
     });
+    // A map world's corridor arrives (or fails its check) after the panel is built.
+    this._unsubMap = [wr.on('load', () => this._render()), wr.on('loadError', () => this._render())];
   }
 
   _injectStyle() {
@@ -143,6 +145,18 @@ class WorldPanel {
     this.testSel.appendChild(custom);
     this.testRow.appendChild(this.testSel);
 
+    // Map worlds this build pins (WP15).
+    this.mapRow = wpEl('label', 'pd-wrow');
+    this.mapRow.appendChild(wpEl('span', null, 'Map'));
+    this.mapSel = wpEl('select');
+    for (const m of list.maps) {
+      const o = wpEl('option', null, m.map);
+      o.value = m.spec;
+      o.title = m.label;
+      this.mapSel.appendChild(o);
+    }
+    this.mapRow.appendChild(this.mapSel);
+
     this.specRow = wpEl('label', 'pd-wrow');
     this.specIn = wpEl('input');
     this.specIn.type = 'text';
@@ -163,17 +177,18 @@ class WorldPanel {
     this.handRow.appendChild(this.handSel);
 
     this.err = wpEl('div', 'pd-werr');
-    this.content.append(this.kindRow, this.testRow, this.specRow, this.handRow, this.err);
+    this.content.append(this.kindRow, this.testRow, this.mapRow, this.specRow, this.handRow, this.err);
 
     const stop = (fn) => (e) => {
       e.stopPropagation();
       fn();
     };
-    for (const ctl of [this.kindSel, this.testSel, this.specIn, this.handSel]) {
+    for (const ctl of [this.kindSel, this.testSel, this.mapSel, this.specIn, this.handSel]) {
       ctl.addEventListener('click', (e) => e.stopPropagation());
     }
     this.kindSel.addEventListener('change', () => this._render());
     this.testSel.addEventListener('change', () => this._render());
+    this.mapSel.addEventListener('change', () => this._render());
     this.specIn.addEventListener('input', () => this._render());
     this.handSel.addEventListener('change', () => this._render());
 
@@ -201,12 +216,14 @@ class WorldPanel {
       this.testSel.value = builtin || WP_CUSTOM;
       if (!builtin) this.specIn.value = spec;
     }
+    if (cfg.kind === 'map') this.mapSel.value = spec;
   }
 
   /** The world the form describes: a spec string, or null with no input yet. */
   _formSpec() {
     const kind = this.kindSel.value;
     const hand = this._handShown() && this.handSel.value === 'right' ? ';hand:right' : '';
+    if (kind === 'map') return this.mapSel.value || null;
     if (kind !== 'test') return kind + hand;
     if (this.testSel.value !== WP_CUSTOM) return this.testSel.value + hand;
     const text = this.specIn.value.trim();
@@ -263,7 +280,10 @@ class WorldPanel {
     const a = this.wr.active();
     const bootErr = this.wr.error();
     const synth = this.wr.synth ? this.wr.synth() : null;
+    const map = this.wr.map ? this.wr.map() : null;
     const extras = [
+      map && map.state === 'loading' ? 'loading its corridor' : null,
+      map && map.state === 'failed' ? 'NOT LOADED: ' + map.error.code + (map.error.file ? ' (' + map.error.file + ')' : '') : null,
       synth ? 'laid out from seed ' + synth.seed : null,
       a.terrain ? a.terrain + ' terrain' : null,
       a.lanes ? 'own lanes' : null,
@@ -278,6 +298,7 @@ class WorldPanel {
     const isTest = kind === 'test';
     const isCustom = isTest && this.testSel.value === WP_CUSTOM;
     this.testRow.classList.toggle('hidden', !isTest);
+    this.mapRow.classList.toggle('hidden', kind !== 'map');
     this.specRow.classList.toggle('hidden', !isCustom);
     this.handRow.classList.toggle('hidden', !this._handShown());
 
@@ -292,6 +313,10 @@ class WorldPanel {
     if (bootErr) notes.push('The address bar asked for <b>' + wpEsc(bootErr.spec) + '</b>, which was refused (' + wpEsc(bootErr.code) + ').');
     if (stored !== a.spec) notes.push('Stored for the next load: <b>' + wpEsc(stored) + '</b>.');
     if (kind === 'highway' || synth) notes.push('The highway is endless and lays its road out from the seed: the same seed always gives the same highway, another seed (scene menu) another one.');
+    if (kind === 'map' || map) {
+      notes.push('A map world follows a pinned route through OpenStreetMap data (map data © OpenStreetMap contributors, ODbL). ' +
+        'It loads only when its files match this build exactly; the seed shapes the ground, not the route. Traffic keeps to the side the map drives on.');
+    }
     notes.push(
       'A world is read when the page loads: <b>Load world</b> stores it and reloads. ' +
         'Seed, season and weather stay in the scene menu; a guided world takes its terrain from the seed ' +
@@ -303,6 +328,7 @@ class WorldPanel {
   dispose() {
     if (this._observer) this._observer.disconnect();
     if (this._unsub) this._unsub();
+    if (this._unsubMap) this._unsubMap.forEach((fn) => fn());
     if (this.header) this.header.remove();
     if (this.content) this.content.remove();
   }
