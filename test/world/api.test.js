@@ -101,9 +101,9 @@ test('world errors come back at stage time with the world code', () => {
   r = one({ 'world.kind': 'map', 'world.map': 'ingolstadt-01@2027.01' });
   assert.equal(r['world.kind'].error, 'unknown_map', 'every given key carries the verdict');
   assert.equal(r['world.map'].error, 'unknown_map');
-  assert.equal(one({ 'world.kind': 'urban' })['world.kind'].error, 'kind_unavailable');
   assert.equal(one({ 'world.kind': 'highway', 'world.test': 'basic' })['world.test'].error, 'bad_config', 'the highway takes no table');
   assert.equal(one({ 'world.kind': 'suburban', 'world.test': 'basic' })['world.test'].error, 'bad_config', 'nor does the suburb');
+  assert.equal(one({ 'world.kind': 'urban', 'world.test': 'basic' })['world.kind'].error, 'bad_config', 'nor does the city');
   assert.equal(one({ 'world.kind': 'boat' })['world.kind'].error, 'bad_value', 'not in the enum');
   assert.equal(one({ 'world.test': 'nope' })['world.test'].error, 'unknown_test');
   assert.equal(one({ 'world.kind': 'test' })['world.kind'].error, 'bad_config');
@@ -114,7 +114,7 @@ test('world errors come back at stage time with the world code', () => {
   assert.equal(one({ 'world.spec': null })['world.spec'].error, 'bad_value');
   assert.deepEqual(host(page.PD.config.pending()), {}, 'nothing staged by a rejected world');
   // Other keys of the same call are staged on their own merit.
-  r = one({ 'world.kind': 'urban', units: 1 });
+  r = one({ 'world.kind': 'urban', 'world.test': 'basic', units: 1 });
   assert.equal(r.units.ok, true);
   assert.deepEqual(host(page.PD.config.pending()), { units: 1 });
 });
@@ -167,7 +167,7 @@ test('PromptDrive.world works before the engine attaches', () => {
   const s = host(page.PD.world.set('test:turns'));
   assert.deepEqual(s, { ok: true, value: { kind: 'test', test: 'turns' }, spec: 'test:turns', appliesOn: 'reload' });
   assert.equal(page.location.search, '', '?map= dropped');
-  assert.equal(host(page.PD.world.set('urban')).error, 'kind_unavailable');
+  assert.equal(host(page.PD.world.set('urban:x')).error, 'bad_spec');
   page.PD.config.set({ 'world.test': 'lanes' });
   assert.equal(host(page.PD.world.get()).value.pending, 'test:lanes');
   assert.equal(page.PD.world.position().error, 'not_ready');

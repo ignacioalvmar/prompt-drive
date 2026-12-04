@@ -242,7 +242,7 @@ test('steer chunks are deterministic and index-addressable', () => {
   // Other seeds, other roads; the same seed, the same road.
   assert.notEqual(sha([createSynthCorridor('highway', SEEDS[1]).corridor.chunk(1)]), sha([sequential[1]]));
   assert.equal(sha([createSynthCorridor('highway', seed).corridor.chunk(9)]), sha([sequential[9]]));
-  assert.throws(() => createSynthCorridor('urban', seed), /unknown synthetic kind/);
+  assert.throws(() => createSynthCorridor('map', seed), /unknown synthetic kind/);
 });
 
 test('pose chunks are deterministic in any order', () => {

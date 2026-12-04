@@ -152,16 +152,19 @@ test('saved progress gets a per-world key suffix; rural keeps its native key', (
   assert.equal(WR.progressSuffix('test:seg:10x0,5x0.5'), s1, 'stable');
   const posed = WR.progressSuffix({ kind: 'test', test: 'basic', pose: { x: 1, z: 2, a: 0.3 } });
   assert.match(posed, /^_world-test-basic-[0-9a-f]{8}$/);
-  assert.equal(WR.progressSuffix('urban'), null, 'invalid world has no key');
+  assert.equal(WR.progressSuffix('urban:x'), null, 'invalid world has no key');
   assert.equal(WR.progressSuffix('highway'), '_world-highway', 'the seed is already in the key');
   assert.equal(WR.progressSuffix('suburban'), '_world-suburban');
   assert.equal(WR.progressSuffix('suburban;hand:right'), '_world-suburban-rh');
+  assert.equal(WR.progressSuffix('urban'), '_world-urban');
+  assert.equal(WR.progressSuffix('urban;hand:right'), '_world-urban-rh');
 });
 
 test('invalid worlds are rejected with a code and leave the stored world alone', () => {
   const { WR } = load({ search: '?world=test:turns' });
   const cases = [
-    ['urban', 'kind_unavailable'],
+    ['urban:x', 'bad_spec'],
+    [{ kind: 'urban', segments: [[10, 0]] }, 'bad_config'],
     ['suburban:x', 'bad_spec'],
     [{ kind: 'suburban', segments: [[10, 0]] }, 'bad_config'],
     [{ kind: 'suburban', deco: [[10, 'urban']] }, 'bad_config'],
@@ -376,10 +379,10 @@ test('list() names every kind and the built-in test tables', () => {
   const { WR } = load();
   const l = host(WR.list());
   assert.deepEqual(l.kinds.map((k) => k.kind), ['rural', 'highway', 'suburban', 'urban', 'map', 'test']);
-  assert.deepEqual(l.kinds.filter((k) => k.available).map((k) => k.kind), ['rural', 'highway', 'suburban', 'map', 'test']);
-  assert.deepEqual(l.kinds.filter((k) => k.synthetic).map((k) => k.kind), ['highway', 'suburban']);
-  // Map worlds stand on level ground (WP16: buildings and side streets beside the road).
-  assert.deepEqual(l.kinds.map((k) => k.terrain), [null, 'gentle', 'gentle', 'gentle', 'flat', 'gentle']);
+  assert.deepEqual(l.kinds.filter((k) => k.available).map((k) => k.kind), ['rural', 'highway', 'suburban', 'urban', 'map', 'test']);
+  assert.deepEqual(l.kinds.filter((k) => k.synthetic).map((k) => k.kind), ['highway', 'suburban', 'urban']);
+  // Map and urban worlds stand on level ground (WP16, WP19: a street wall beside the road).
+  assert.deepEqual(l.kinds.map((k) => k.terrain), [null, 'gentle', 'gentle', 'flat', 'flat', 'gentle']);
   assert.deepEqual(l.terrains.map((t) => t.name), ['gentle', 'flat']);
   assert.deepEqual(l.maps.map((m) => [m.spec, m.map, m.hand, m.world]), [['map:ingolstadt-01@2026.12', 'ingolstadt-01@2026.12', 'right', 'ingolstadt-01@2026.12']]);
   assert.deepEqual(l.tests.map((t) => [t.spec, t.nodes, t.lanes, t.deco]), [

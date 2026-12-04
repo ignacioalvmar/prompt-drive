@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 
 import { createSynthCorridor } from '../src/synth/build.js';
 import { createSuburbPlan, SUBURB_PLAN_VERSION, SUBURB_CHUNK, SUBURB_RULES } from '../src/suburb/plan.js';
-import { mkCorridor, mkClearance } from '../src/mapkit/plan.js';
+import { mkCorridor, mkClearance, mkNearest } from '../src/mapkit/plan.js';
 import { mkArrays, mkRoadArrays, mkBuildingArrays, mkStreetArrays, mkWalkArrays } from '../src/mapkit/mesh.js';
 import { runCorridor } from '../src/recurrence.js';
 
@@ -86,7 +86,7 @@ function strip(left, right) {
 const owner = (id) => id.split(':g')[0];
 
 test('the suburb plan is versioned and laid out in 16-node chunks', () => {
-  assert.equal(SUBURB_PLAN_VERSION, 1);
+  assert.equal(SUBURB_PLAN_VERSION, 2);
   assert.equal(SUBURB_CHUNK, 16);
   assert.ok(Object.isFrozen(SUBURB_RULES));
   const plan = planOf('3b2f86cd');
@@ -109,12 +109,12 @@ test('the suburb plan is versioned and laid out in 16-node chunks', () => {
 test('chunk hashes are pinned and independent of the order chunks are asked for', () => {
   const seed = '3b2f86cd';
   const a = planOf(seed);
-  // Golden: the first four chunks of seed 3b2f86cd (SUBURB_PLAN_VERSION 1).
+  // Golden: the first four chunks of seed 3b2f86cd (SUBURB_PLAN_VERSION 2).
   assert.deepEqual([0, 1, 2, 3].map((c) => a.hash(c)), [
-    'e8c0e925073d7bf720d112403d63c565f6e31ec63642e23a841a85fdc515757f',
-    'e02e5ef826fdbaf576d6cef47fbdb4cb1e45c6ca947a699028a1fb509592d83c',
-    '31c36cd1fa6d046890986965cbdaeb8b4494f4f1361376acb764ebd79327033e',
-    '62c655b372a831f9f89e83e4e39d8cced7c0d64f298e794aface1b8fcd8e45e7',
+    '09ad4cc56718aa7190e101b73dd89cbf8652de5d3abffe979bd71a5db7649f50',
+    'ac0dcc56846f9f5daef576cfad5b19b13c373e8ca1299b173929bbeef53305d2',
+    '7e3acda78d1e6033d9c3ecfcc14a3c8b99fc381095a85e16f3489ec5a6c8acec',
+    'c9bc7dfc34babd599dd3c3b4bf0ea046f3f7d48c452e10c089a134b7a9c8d6bf',
   ]);
   const forward = [];
   for (let c = 0; c < 80; c++) forward.push(a.hash(c));
@@ -219,20 +219,27 @@ test('nothing stands on a cul-de-sac, and no cul-de-sac sidewalk runs on the col
       }
     }
     assert.equal(onStreet, 0, `${seed}: buildings on a cul-de-sac`);
-    // A cul-de-sac's sidewalks start at the collector's kerb line and leave it.
+    // A cul-de-sac's sidewalks start where its kerb returns end and leave the
+    // collector; the paved corners take the kit's place in its gap, up to
+    // the carriageway's edge.
     let onRoad = 0;
+    let cornerOnRoad = 0;
     for (const ch of chunks) {
       for (const st of ch.streets) {
         for (const wk of st.walks) {
           for (const e of [wk.left, wk.right]) {
             for (let i = 0; i < e.length; i += 3) {
-              if (mkClearance(full, [e[i], e[i + 1], e[i] + 0.01, e[i + 1]]).margin < -0.35) onRoad += 1;
+              if (wk.corner) {
+                const n = mkNearest(full, e[i], e[i + 1]);
+                if (n && n.d - n.w < -0.01) cornerOnRoad += 1;
+              } else if (mkClearance(full, [e[i], e[i + 1], e[i] + 0.01, e[i + 1]]).margin < -0.35) onRoad += 1;
             }
           }
         }
       }
     }
     assert.equal(onRoad, 0, `${seed}: cul-de-sac sidewalk points on the collector`);
+    assert.equal(cornerOnRoad, 0, `${seed}: corner paving on the collector`);
   }
 });
 
@@ -255,8 +262,14 @@ test('cul-de-sacs: one at most per chunk, in range, with a mouth in the kerb', (
       assert.ok(s.side === -1 || s.side === 1);
       assert.ok(s.length >= S.minLength - 0.05 && s.length <= S.length[1] + 0.05, `${seed}: stub length ${s.length}`);
       assert.equal(ch.streets[0].cls, 'residential');
-      // A sidewalk each side of the street and one round the turning circle.
-      assert.equal(ch.streets[0].walks.length, 3);
+      // A sidewalk each side of the street and one round the turning circle,
+      // and a kerb return at both corners of the mouth: a fill and a paved
+      // corner each.
+      const st = ch.streets[0];
+      assert.equal(st.walks.filter((w) => !w.corner).length, 3);
+      assert.equal(st.walks.filter((w) => w.corner).length, 2);
+      assert.equal(st.pieces.filter((p) => p.corner).length, 2);
+      assert.equal(st.pieces.length, 4, 'the street, its turning circle and two corners');
       assert.ok(ch.axis && isFinite(ch.axis.bx) && isFinite(ch.axis.bz));
       // The kerb opens on the stub's side, round its node, and not on the other side.
       const mine = s.side < 0 ? ch.gaps.left : ch.gaps.right;

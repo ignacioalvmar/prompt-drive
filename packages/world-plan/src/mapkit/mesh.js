@@ -46,6 +46,56 @@ export const MK_ATLAS = Object.freeze({
   }),
 });
 
+/**
+ * Windows of the atlas bands that have any (WP19): the panes of one repeat
+ * as [x, y, w, h] in canvas px (x from the atlas's left edge, y from the
+ * band's top), which of them are lit at night (1), and the step in bays by
+ * which a storey's facade may be shifted (2 where shutters or windows repeat
+ * every other bay). The painter (atlas.js) draws exactly these panes and lit
+ * windows; mkBuildingArrays counts the panes a facade shows and the lit ones.
+ * Every storey is shifted by whole bays (mkStoreyShift), so a lit pattern
+ * does not repeat floor after floor and windows stay one above another.
+ */
+export const MK_WINDOWS = Object.freeze(mkWindowSpec());
+
+function mkWindowSpec() {
+  const B = MK_ATLAS.bands;
+  const bay = MK_ATLAS.width / MK_ATLAS.bays;
+  const per = (f) => {
+    const out = [];
+    for (let b = 0; b < MK_ATLAS.bays; b++) for (const p of f(b)) out.push(Object.freeze(p));
+    return out;
+  };
+  const spec = (panes, lit, step) => Object.freeze({ panes: Object.freeze(panes), lit: Object.freeze(lit), step });
+  const out = {};
+  out[B.plasterA] = spec(per((b) => [[b * bay + 40, 14, 48, 32]]), [1, 1, 0, 0], 1);
+  out[B.plasterB] = spec(per((b) => [[b * bay + 18, 14, 34, 32], [b * bay + 76, 14, 34, 32]]), [1, 1, 0, 1, 0, 0, 1, 0], 1);
+  out[B.oldTown] = spec(per((b) => [[b * bay + 46, 10, 36, 40]]), [0, 1, 1, 0], 2);
+  out[B.brick] = spec(per((b) => [[b * bay + 40, 14, 48, 32]]), [1, 0, 1, 0], 1);
+  out[B.shop] = spec(per((b) => [[b * bay + 8, 18, 112, 40]]), [1, 1, 0, 1], 1);
+  const office = [];
+  for (let i = 0; i < MK_ATLAS.bays * 4; i++) office.push(Object.freeze([i * 32 + 2, 16, 28, 30]));
+  out[B.office] = spec(office, [1, 1, 1, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 0, 0], 1);
+  out[B.industrial] = spec([0, 2].map((b) => Object.freeze([b * bay + 40, 10, 64, 14])), [1, 0], 2);
+  out[B.house] = spec(per((b) => [[b * bay + 46, 16, 36, 28]]), [1, 0, 0, 1], 2);
+  out[B.door] = spec([0, 2, 3].map((b) => Object.freeze([b * bay + 40, 16, 48, 30])), [1, 0, 1], 1);
+  out[B.church] = spec(per((b) => [[b * bay + 48, 14, 32, 40]]), [0, 1, 0, 0], 1);
+  return out;
+}
+
+/**
+ * Whole bays (0 .. bays - 1, a multiple of `step`) by which storey `s` of the
+ * building with hash `h` shifts its facade: a fixed function of both.
+ */
+export function mkStoreyShift(h, s, step) {
+  let x = ((h >>> 0) ^ Math.imul(s + 1, 0x9e3779b1)) >>> 0;
+  x = Math.imul(x ^ (x >>> 16), 0x85ebca6b) >>> 0;
+  x = (x ^ (x >>> 13)) >>> 0;
+  const st = Math.max(1, step || 1);
+  const n = Math.max(1, Math.floor(MK_ATLAS.bays / st));
+  return (x % n) * st;
+}
+
 /** v range [bottom, top] of atlas band `i` (three.js flips canvas rows: v = 1 is row 0). */
 export function mkBandV(i) {
   const A = MK_ATLAS;
@@ -173,10 +223,31 @@ function mkRingArea2(r) {
 // --- buildings ----------------------------------------------------------------------
 
 /**
- * Walls of one ring. `facing` +1 for an outer ring (walls face away from
- * its inside), -1 for a courtyard (walls face into it).
+ * Panes of band spec `w` whose centres a wall shows between u = ua and ub
+ * (repeats): { panes, lit }.
  */
-function mkWalls(out, ring, facing, bands, ox, oz, u0, colour) {
+function mkCountPanes(w, ua, ub) {
+  let panes = 0;
+  let lit = 0;
+  for (let i = 0; i < w.panes.length; i++) {
+    const p = w.panes[i];
+    const uc = (p[0] + p[2] / 2) / MK_ATLAS.width;
+    // Centres at uc + n for every integer n in [ua, ub).
+    const n = Math.ceil(ub - uc) - Math.ceil(ua - uc);
+    if (n > 0) {
+      panes += n;
+      if (w.lit[i]) lit += n;
+    }
+  }
+  return { panes, lit };
+}
+
+/**
+ * Walls of one ring. `facing` +1 for an outer ring (walls face away from
+ * its inside), -1 for a courtyard (walls face into it). Each band may shift
+ * its u (`band.shift`, repeats) and count its windows into `windows`.
+ */
+function mkWalls(out, ring, facing, bands, ox, oz, u0, colour, windows) {
   const n = ring.length >> 1;
   const away = mkRingArea2(ring) < 0 ? 1 : -1;
   let s = u0 * MK_ATLAS.repeat;
@@ -198,11 +269,18 @@ function mkWalls(out, ring, facing, bands, ox, oz, u0, colour) {
     for (const band of bands) {
       const v = mkBandV(band.band);
       const c = mkGain(band.colour || colour);
-      const a0 = mkVert(out, ax, band.y0, az, nrm, c, ua, v[0]);
-      const b0 = mkVert(out, bx, band.y0, bz, nrm, c, ub, v[0]);
-      const b1 = mkVert(out, bx, band.y1, bz, nrm, c, ub, v[1]);
-      const a1 = mkVert(out, ax, band.y1, az, nrm, c, ua, v[1]);
+      const sh = band.shift || 0;
+      const a0 = mkVert(out, ax, band.y0, az, nrm, c, ua + sh, v[0]);
+      const b0 = mkVert(out, bx, band.y0, bz, nrm, c, ub + sh, v[0]);
+      const b1 = mkVert(out, bx, band.y1, bz, nrm, c, ub + sh, v[1]);
+      const a1 = mkVert(out, ax, band.y1, az, nrm, c, ua + sh, v[1]);
       mkQuad(out, a0, b0, b1, a1, nrm);
+      const w = windows && MK_WINDOWS[band.band];
+      if (w && band.windows !== false) {
+        const n = mkCountPanes(w, ua + sh, ub + sh);
+        windows.panes += n.panes;
+        windows.lit += n.lit;
+      }
     }
     s += len;
   }
@@ -318,13 +396,16 @@ function mkPitchedRoof(out, b, kind, eave, ox, oz, style, gableColour) {
 /**
  * Append one building to `out`.
  * b: a plan building (plan.js); ground: { base, low } — the ground under its
- * footprint (highest and lowest point, m); opts: { originX, originZ }.
- * Returns the number of triangles added.
+ * footprint (highest and lowest point, m); opts: { originX, originZ,
+ * windows } with `windows` an optional { panes, lit } the building's window
+ * panes are added to (MK_WINDOWS: every pane its facades show, and the ones
+ * lit at night). Returns the number of triangles added.
  */
 export function mkBuildingArrays(out, b, ground, opts) {
   const o = opts || {};
   const ox = o.originX || 0;
   const oz = o.originZ || 0;
+  const windows = o.windows && typeof o.windows === 'object' ? o.windows : null;
   const tri0 = out.indices.length;
   const style = mkBuildingStyle(b);
   const base = ground.base;
@@ -335,10 +416,14 @@ export function mkBuildingArrays(out, b, ground, opts) {
   const fh = (top - plinthTop) / storeys;
   const bands = [{ band: MK_ATLAS.bands.plain, y0: low - 0.6, y1: plinthTop, colour: MK_COLOURS.plinth }];
   for (let s = 0; s < storeys; s++) {
-    bands.push({ band: s === 0 ? style.ground : style.upper, y0: plinthTop + s * fh, y1: plinthTop + (s + 1) * fh });
+    const band = s === 0 ? style.ground : style.upper;
+    const w = MK_WINDOWS[band];
+    // Whole bays, so windows stay one above another (MK_WINDOWS).
+    const shift = w ? mkStoreyShift(b.form.hash >>> 0, s, w.step) / MK_ATLAS.bays : 0;
+    bands.push({ band, y0: plinthTop + s * fh, y1: plinthTop + (s + 1) * fh, shift });
   }
-  mkWalls(out, b.outer, 1, bands, ox, oz, style.u0, style.colour);
-  for (const h of b.holes || []) mkWalls(out, h, -1, bands, ox, oz, style.u0, style.colour);
+  mkWalls(out, b.outer, 1, bands, ox, oz, style.u0, style.colour, windows);
+  for (const h of b.holes || []) mkWalls(out, h, -1, bands, ox, oz, style.u0, style.colour, windows);
   let pitched = false;
   if (b.form.roof === 'gabled' || b.form.roof === 'hipped') {
     pitched = mkPitchedRoof(out, b, b.form.roof, top, ox, oz, style, style.colour);

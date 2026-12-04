@@ -233,7 +233,7 @@ class WorldPanel {
   /** Whether the form offers a traffic hand: a synthetic world or a built-in test table. */
   _handShown() {
     const kind = this.kindSel.value;
-    return kind === 'highway' || kind === 'suburban' || (kind === 'test' && this.testSel.value !== WP_CUSTOM);
+    return kind === 'highway' || kind === 'suburban' || kind === 'urban' || (kind === 'test' && this.testSel.value !== WP_CUSTOM);
   }
 
   _load() {
@@ -312,9 +312,10 @@ class WorldPanel {
     const notes = [];
     if (bootErr) notes.push('The address bar asked for <b>' + wpEsc(bootErr.spec) + '</b>, which was refused (' + wpEsc(bootErr.code) + ').');
     if (stored !== a.spec) notes.push('Stored for the next load: <b>' + wpEsc(stored) + '</b>.');
-    const synthKind = kind === 'highway' || kind === 'suburban' ? kind : synth ? synth.kind : null;
+    const synthKind = kind === 'highway' || kind === 'suburban' || kind === 'urban' ? kind : synth ? synth.kind : null;
     if (synthKind === 'highway') notes.push('The highway is endless and lays its road out from the seed: the same seed always gives the same highway, another seed (scene menu) another one.');
     if (synthKind === 'suburban') notes.push('The suburb is endless and lays its road, houses and cul-de-sacs out from the seed: the same seed always gives the same streets, another seed (scene menu) another one.');
+    if (synthKind === 'urban') notes.push('The city is endless and lays its blocks, street wall and cross streets out from the seed: the same seed always gives the same streets, another seed (scene menu) another one. Set the time of day to night to see the windows lit.');
     if (kind === 'map' || map) {
       notes.push('A map world follows a pinned route through OpenStreetMap data (map data © OpenStreetMap contributors, ODbL). ' +
         'It loads only when its files match this build exactly; the seed shapes the ground, not the route. Traffic keeps to the side the map drives on.');

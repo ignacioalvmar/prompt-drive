@@ -18,6 +18,11 @@
 // round the car (wanted, items), and the kerb kit cuts each cul-de-sac's
 // mouth (gapAt).
 //
+// An urban world (WP19) uses the same source with its own plan
+// (createUrbanSource, source-urban.js): opts.plan is the plan, and a chunk's
+// cross streets come as paving capsules (`paves`) instead of a cul-de-sac's
+// axis.
+//
 // Top-level names carry the SC_ / sc prefix: world.js shares one scope.
 
 import { createSuburbPlan, SUBURB_PLAN_VERSION, SUBURB_RULES } from '../../../packages/world-plan/src/suburb/plan.js';
@@ -43,7 +48,9 @@ function scSuburbWrap(a) {
  * Suburb source for a seed. opts: { seed, steerAt(k), widthAt(k), outerAt(k)
  * } as createSuburbPlan, plus onChunk(c, chunk) called once per chunk as it
  * is moved into world coordinates (the facade marks its footprints in the
- * clear raster). Returns the source the map layer and the facade read:
+ * clear raster), and optionally plan (another plan with the suburb plan's
+ * chunk / hash / gapAt / poseAt, such as the urban plan) and kind (its name
+ * in state()). Returns the source the map layer and the facade read:
  *
  *   plan               the suburb plan (its own frame)
  *   chunkNodes         nodes per chunk
@@ -66,8 +73,13 @@ function scSuburbWrap(a) {
  */
 function createSuburbSource(opts) {
   const o = opts || {};
-  const plan = createSuburbPlan(o);
+  const plan = o.plan || createSuburbPlan(o);
+  const kind = typeof o.kind === 'string' ? o.kind : 'suburb';
+  const version = typeof plan.version === 'number' ? plan.version : SUBURB_PLAN_VERSION;
   const cn = plan.chunkNodes;
+  // A chunk's k1 is at most this many nodes past its first node (the
+  // suburb's: its window's end, 80 nodes on; the urban plan says its own).
+  const reach = typeof plan.reach === 'number' && plan.reach > 0 ? plan.reach : 80;
   const S = SUBURB_RULES.stubs;
   const onChunk = typeof o.onChunk === 'function' ? o.onChunk : null;
   // world = W + R(theta) (local - L)
@@ -78,7 +90,7 @@ function createSuburbSource(opts) {
   const pave = new Map();
   let first = null;
   let last = -1;
-  const stats = { aligned: 0, planned: 0, pruned: 0, planMs: 0, maxPlanMs: 0, violations: 0, houses: 0, stubs: 0 };
+  const stats = { aligned: 0, planned: 0, pruned: 0, planMs: 0, maxPlanMs: 0, violations: 0, houses: 0, stubs: 0, buildings: 0, streets: 0 };
 
   const key = (ix, iz) => (ix + 1048576) * 2097152 + (iz + 1048576);
 
@@ -144,9 +156,20 @@ function createSuburbSource(opts) {
       buildings: ch.buildings.map(movedBuilding),
       streets: ch.streets.map(movedStreet),
       stub: null,
-      houses: ch.stats.houses,
+      // Urban cross streets as paving capsules (world coordinates).
+      paves: [],
+      houses: ch.stats.houses || 0,
       violations: ch.stats.violations,
     };
+    // Urban cross streets: one capsule each, from the road's edge to the far end.
+    for (const pv of ch.paves || []) {
+      const P = toWorld(pv.px, pv.pz);
+      const Q = toWorld(pv.qx, pv.qz);
+      const shape = { c, px: P[0], pz: P[1], qx: Q[0], qz: Q[1], r1: pv.r, bx: Q[0], bz: Q[1], r2: 0 };
+      rec.paves.push(shape);
+      addPave(shape);
+      stats.streets += 1;
+    }
     if (ch.axis) {
       // The cul-de-sac's paving as two shapes: the street with its sidewalks
       // (from the collector's centre to the turning circle) and the circle.
@@ -161,6 +184,7 @@ function createSuburbSource(opts) {
     chunks.set(c, rec);
     stats.planned += 1;
     stats.houses += rec.houses;
+    stats.buildings += rec.buildings.length;
     stats.violations += rec.violations;
     const ms = scSuburbNow() - t0;
     stats.planMs += ms;
@@ -186,8 +210,9 @@ function createSuburbSource(opts) {
 
   return {
     plan,
+    kind,
     chunkNodes: cn,
-    version: SUBURB_PLAN_VERSION,
+    version,
     seed: plan.seed,
     align(node) {
       if (T || !node || !node.p || !Number.isInteger(node.i) || node.i < 0) return false;
@@ -254,10 +279,10 @@ function createSuburbSource(opts) {
     wanted(k, ahead, behind) {
       if (!T) return [];
       const out = [];
-      // A chunk's k1 is at most its window's end, 80 nodes past its start.
+      // A chunk's k1 is at most `reach` nodes past its start.
       // Chunks before the first planned one were never cleared of trees: left out.
       if (first === null) return out;
-      const c0 = Math.max(first, Math.floor((k - behind - 96) / cn));
+      const c0 = Math.max(first, Math.floor((k - behind - reach - cn) / cn));
       const c1 = Math.floor((k + ahead) / cn);
       for (let c = c0; c <= c1; c++) {
         // Planned already when the engine created its nodes; planned now otherwise.
@@ -293,8 +318,8 @@ function createSuburbSource(opts) {
         violations += rec.violations;
       }
       return {
-        kind: 'suburb',
-        version: SUBURB_PLAN_VERSION,
+        kind,
+        version,
         seed: plan.seed,
         chunkNodes: cn,
         aligned: T ? { node: T.node, theta: T.theta } : null,
@@ -304,7 +329,7 @@ function createSuburbSource(opts) {
         streets: { streets },
         planMs: Math.round(stats.planMs * 10) / 10,
         maxPlanMs: stats.maxPlanMs,
-        totals: { chunks: stats.planned, houses: stats.houses, stubs: stats.stubs, pruned: stats.pruned, violations: stats.violations },
+        totals: { chunks: stats.planned, buildings: stats.buildings, houses: stats.houses, stubs: stats.stubs, streets: stats.streets, pruned: stats.pruned, violations: stats.violations },
         // Kept footprints closer to the road than the clearance rule, in the chunks held.
         violations,
       };

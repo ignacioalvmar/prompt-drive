@@ -75,10 +75,10 @@ function run(seed) {
 }
 
 test('suburban is a synthetic kind with its own stream', () => {
-  assert.deepEqual(SYNTH_KINDS, ['highway', 'suburban']);
+  assert.deepEqual(SYNTH_KINDS, ['highway', 'suburban', 'urban']);
   assert.equal(SUBURBAN_VERSION, 1);
   assert.equal(SUBURBAN_STREAM, 'suburban/layout/v1');
-  assert.throws(() => createSynthCorridor('urban', 'x'), /unknown synthetic kind/);
+  assert.throws(() => createSynthCorridor('rural', 'x'), /unknown synthetic kind/);
   assert.throws(() => createSynthCorridor('toString', 'x'), /unknown synthetic kind/);
   // Transitions: R / 3 in 10 m steps within [20, 60], at most half the turn.
   assert.equal(suburbanTransition(40, Math.PI / 2), 20);

@@ -1,6 +1,7 @@
 // Map layer of the scenery (worlds-plan.md §4.8, WP16): the buildings, side
 // streets and side-street sidewalks of a map world, streamed along the road;
-// and a suburban world's houses and cul-de-sacs (WP18).
+// a suburban world's houses and cul-de-sacs (WP18); and an urban world's
+// street wall, cross streets and paving (WP19).
 //
 // A source sorts everything into chunks of 16 nodes and records for each the
 // last node any of it is within range of (k1): a map world's plan
@@ -72,7 +73,8 @@ function scNightOf(sun) {
 
 class ScMapLayer {
   /**
-   * source: createMapSource's or createSuburbSource's result: { chunkNodes,
+   * source: createMapSource's or createSuburbSource's result (suburban and
+   * urban): { chunkNodes,
    * wanted(k, ahead, behind) -> [c], items(c) -> { buildings, streets, k1 }
    * or null, findBuilding(id) -> { b, c } or null, state() }.
    */
@@ -186,16 +188,22 @@ class ScMapLayer {
       st.pieces.forEach((p, j) => items.push(['p', st, j, (p.left.length + p.right.length) / 3]));
       st.walks.forEach((w, j) => items.push(['w', st, j, (w.left.length + w.right.length) / 3]));
     }
-    // Origin: the first member's first point, rounded (float precision).
+    // Origin: the first member's first point, rounded (float precision). An
+    // urban chunk's paving is a street of sidewalks only (no pieces).
     let ox = 0;
     let oz = 0;
     if (rec.buildings.length) {
       ox = Math.round(rec.buildings[0].outer[0]);
       oz = Math.round(rec.buildings[0].outer[1]);
-    } else if (rec.streets.length) {
-      const p = rec.streets[0].pieces[0];
-      ox = Math.round(p.left[0]);
-      oz = Math.round(p.left[1]);
+    } else {
+      for (const st of rec.streets) {
+        const e = (st.pieces[0] && st.pieces[0].left) || (st.walks[0] && st.walks[0].left);
+        if (e && e.length >= 2) {
+          ox = Math.round(e[0]);
+          oz = Math.round(e[1]);
+          break;
+        }
+      }
     }
     this.stats.jobs += 1;
     return {
@@ -204,7 +212,8 @@ class ScMapLayer {
       pos: 0,
       out: mkArrays(),
       road: mkRoadArrays(),
-      opts: { originX: ox, originZ: oz },
+      // Window panes of the chunk's facades, and the lit ones (MK_WINDOWS).
+      opts: { originX: ox, originZ: oz, windows: { panes: 0, lit: 0 } },
       heightAt: this._heightFn(sc, yRef),
       tris: { buildings: 0, streets: 0, walks: 0 },
       buildings: rec.buildings.length,
@@ -241,7 +250,8 @@ class ScMapLayer {
         const st = it;
         const at = (x, z) => job.heightAt(x, z) + SC_STREET_LIFT;
         if (type === 'p') job.tris.streets += mkStreetArrays(job.road, { ...st, pieces: [st.pieces[j]] }, at, job.opts);
-        else job.tris.walks += mkWalkArrays(job.out, { ...st, walks: [st.walks[j]] }, at, job.opts, MK_LIMITS.sideKerb);
+        // A street may set its kerb height (an urban world's paving up to the facades).
+        else job.tris.walks += mkWalkArrays(job.out, { ...st, walks: [st.walks[j]] }, at, job.opts, typeof st.kerb === 'number' ? st.kerb : MK_LIMITS.sideKerb);
       }
       const now = scNowMs();
       const dt = now - ti;
@@ -270,7 +280,7 @@ class ScMapLayer {
 
   _finish(sc, job) {
     const T = sc.three.classes;
-    const rec = { c: job.c, meshes: [], geometries: [], triangles: 0, vertices: 0, tris: job.tris, buildings: job.buildings, streets: job.streets };
+    const rec = { c: job.c, meshes: [], geometries: [], triangles: 0, vertices: 0, tris: job.tris, buildings: job.buildings, streets: job.streets, windows: job.opts.windows };
     const out = job.out;
     if (out.indices.length > 0) {
       const g = new T.BufferGeometry();
@@ -386,12 +396,18 @@ class ScMapLayer {
     let meshes = 0;
     let buildings = 0;
     let streets = 0;
+    let panes = 0;
+    let lit = 0;
     for (const rec of this.chunks.values()) {
       triangles += rec.triangles;
       vertices += rec.vertices;
       meshes += rec.meshes.length;
       buildings += rec.buildings;
       streets += rec.streets;
+      if (rec.windows) {
+        panes += rec.windows.panes;
+        lit += rec.windows.lit;
+      }
     }
     return Object.assign(this.src.state(), {
       layout: { chunkNodes: this.cn, behind: this.behind, ahead: this.ahead, budgetMs: SC_MAP_BUDGET_MS, warmMs: SC_MAP_WARM_MS },
@@ -401,6 +417,8 @@ class ScMapLayer {
       triangles: triangles,
       vertices: vertices,
       inRange: { buildings: buildings, streets: streets },
+      // Window panes on the facades built, and the share lit at night (MK_WINDOWS).
+      windows: { panes: panes, lit: lit, share: panes ? Math.round((lit / panes) * 1000) / 1000 : null },
       building: this.job ? { c: this.job.c, done: this.job.pos, of: this.job.items.length } : null,
       warm: this.warm,
       atlas: !!this.atlas,

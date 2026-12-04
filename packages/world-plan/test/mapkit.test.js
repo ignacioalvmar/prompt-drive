@@ -10,9 +10,9 @@ import { fileURLToPath } from 'node:url';
 
 import {
   MK_LIMITS, MK_PLAN_VERSION, mkCorridor, mkNearest, mkNodeReach, mkNearNode, mkNodeSpan, mkClearance, mkPlanMap, mkInGap,
-  mkBuildingForm, mkKindClass,
+  mkBuildingForm, mkKindClass, mkKerbReturn,
 } from '../src/mapkit/plan.js';
-import { MK_ATLAS, MK_WALL_GAIN, MK_PLAIN, mkBandV, mkArrays, mkRoadArrays, mkBuildingArrays, mkStreetArrays, mkWalkArrays } from '../src/mapkit/mesh.js';
+import { MK_ATLAS, MK_WALL_GAIN, MK_PLAIN, MK_WINDOWS, mkStoreyShift, mkBandV, mkArrays, mkRoadArrays, mkBuildingArrays, mkStreetArrays, mkWalkArrays } from '../src/mapkit/mesh.js';
 import { runCorridor, expandSegments, normalAt } from '../src/recurrence.js';
 import { decodeWorldPack } from '../src/pack/pack.js';
 import { compileStamps, stampAt } from '../src/stamps.js';
@@ -404,6 +404,128 @@ test('a crossing street: two pieces with mouths onto the road, kerb gaps both si
   assert.equal(mkPlanMap(syntheticPlan().world, cor, { skipEdges: ['road'] }).streets.length, 1, 'deterministic');
 });
 
+test('kerb returns: an arc of radius R from the kerb line to the street edge, the kit stopping on a sample', () => {
+  const { cor, world, plan: square } = syntheticPlan();
+  assert.equal(square.stats.returns, undefined, 'square mouths unless asked for');
+  const R = 6;
+  const plan = mkPlanMap(world, cor, { skipEdges: ['road'], chunkNodes: 16, kerbReturn: R });
+  assert.equal(plan.stats.returns, 4);
+  assert.equal(plan.stats.violations, 0);
+  // The street's edges at x 197 and 203, the kerb lines at z ±3.5: centres at
+  // x 191 / 209, z ±9.5, so T1 at node 19.1 / 20.9 and the kit stops at the
+  // samples beyond, nodes 19 and 21 (the square gap was 19.6 to 20.4).
+  for (const side of ['left', 'right']) {
+    assert.equal(plan.gaps[side].length, 1, side);
+    close(plan.gaps[side][0][0], 19, 1e-9, side + ' gap start');
+    close(plan.gaps[side][0][1], 21, 1e-9, side + ' gap end');
+  }
+  const st = plan.streets[0];
+  const fills = st.pieces.filter((p) => p.corner);
+  const corners = st.walks.filter((w) => w.corner);
+  assert.equal(st.pieces.length - fills.length, 2, 'the street\'s own pieces are kept');
+  assert.equal(fills.length, 4);
+  assert.equal(corners.length, 4);
+  const seen = new Set();
+  for (let i = 0; i < 4; i++) {
+    const f = fills[i];
+    const w = corners[i];
+    assert.deepEqual(w.right, f.left, 'the paved corner\'s kerb face is the fill\'s edge');
+    assert.equal(w.side, -1);
+    const sz = Math.sign(f.left[1]);
+    const west = f.left[0] < 200;
+    seen.add(sz + (west ? 'w' : 'e'));
+    const cx = west ? 191 : 209;
+    const cz = 9.5 * sz;
+    const n = f.left.length;
+    // Along the kerb from the kit's end to T1, round the arc to T2.
+    close(f.left[0], west ? 190 : 210, 1e-6, 'kit end x');
+    close(f.left[1], 3.5 * sz, 1e-6, 'kit end z');
+    close(f.left[3], cx, 1e-6, 'T1 x');
+    close(f.left[4], 3.5 * sz, 1e-6, 'T1 z');
+    close(f.left[n - 3], west ? 197 : 203, 1e-6, 'T2 x');
+    close(f.left[n - 2], cz, 1e-6, 'T2 z');
+    for (let j = 3; j < n; j += 3) close(Math.hypot(f.left[j] - cx, f.left[j + 1] - cz), R, 1e-6, 'on the arc');
+    for (let j = 3; j < n; j += 3) assert.ok(f.left[j + 2] > f.left[j - 1], 'v grows along the kerb');
+    // The fill reaches onto the carriageway by the overlap at most, never into the street.
+    for (let j = 0; j < f.right.length; j += 3) {
+      assert.ok(Math.abs(f.right[j + 1]) >= 3.5 - MK_LIMITS.mouthOverlap - 1e-6, `fill at z ${f.right[j + 1]}`);
+      assert.ok(west ? f.right[j] <= 197 + 1e-6 : f.right[j] >= 203 - 1e-6, `fill at x ${f.right[j]}`);
+    }
+    // The paved corner: out to the kit's pavement (z ±5.5) or the street's sidewalk.
+    for (let j = 0; j < w.left.length; j += 3) {
+      const x = w.left[j];
+      const z = Math.abs(w.left[j + 1]);
+      const lat = west ? 197 - x : x - 203;
+      assert.ok(z >= 5.5 - 1e-4 || lat >= MK_LIMITS.sideWalk - 1e-4, `corner edge at ${x}, ${w.left[j + 1]}`);
+      assert.ok(Math.hypot(x - cx, w.left[j + 1] - cz) <= R + 1e-6, 'inside the arc');
+    }
+  }
+  assert.equal(seen.size, 4, 'one return at each corner');
+  // The street's sidewalks start where the returns end (z ±9.5).
+  for (const w of st.walks.filter((wk) => !wk.corner)) {
+    for (const e of [w.left, w.right]) {
+      for (let j = 0; j < e.length; j += 3) assert.ok(Math.abs(e[j + 1]) >= 9.5 - 1e-6, `walk at z ${e[j + 1]}`);
+    }
+  }
+  // Every street and corner meshes.
+  const road = mkRoadArrays();
+  assert.ok(mkStreetArrays(road, st, () => 0) > 0 && road.positions.every(Number.isFinite));
+  const walk = mkArrays();
+  assert.ok(mkWalkArrays(walk, st, () => 0) > 0 && walk.positions.every(Number.isFinite));
+});
+
+test('mkKerbReturn on a curve, the street leaving at a slant', () => {
+  const cor = corridorOf([[10, 0], [40, 0.25]], 80, { w: 3.25, outer: 2.35 });
+  const R = 5;
+  for (const side of [-1, 1]) {
+    for (const slant of [-0.35, 0, 0.35]) {
+      const s = 30 * MK_LIMITS.samples;
+      const px = cor.sx[s];
+      const pz = cor.sz[s];
+      const nx0 = cor.snx[s] * side;
+      const nz0 = cor.snz[s] * side;
+      // The street's axis leaves the road at node 30, turned by the slant.
+      const dx = nx0 * Math.cos(slant) - nz0 * Math.sin(slant);
+      const dz = nx0 * Math.sin(slant) + nz0 * Math.cos(slant);
+      for (const e of [-1, 1]) {
+        const ex = px + e * 3 * -dz;
+        const ez = pz + e * 3 * dx;
+        const r = mkKerbReturn(cor, { ex, ez, dx, dz, nx: e * -dz, nz: e * dx, side, radius: R, walk: 2, overlap: MK_LIMITS.mouthOverlap });
+        const tag = `side ${side} slant ${slant} edge ${e}`;
+        assert.ok(r, tag);
+        close(Math.hypot(r.x1 - r.cx, r.z1 - r.cz), R, 1e-6, tag + ' |C - T1|');
+        close(Math.hypot(r.x2 - r.cx, r.z2 - r.cz), R, 1e-6, tag + ' |C - T2|');
+        // C is R beyond the carriageway edge and R from the street's edge; T1 on the edge, T2 on the street's edge.
+        const nC = mkNearest(cor, r.cx, r.cz);
+        assert.equal(nC.side, side, tag);
+        close(nC.d - nC.w, R, 1e-6, tag + ' C beyond the edge');
+        close((r.cx - ex) * e * -dz + (r.cz - ez) * e * dx, R, 1e-9, tag + ' C beside the street');
+        const n1 = mkNearest(cor, r.x1, r.z1);
+        close(n1.d - n1.w, 0, 1e-3, tag + ' T1 on the kerb line');
+        close((r.x2 - ex) * e * -dz + (r.z2 - ez) * e * dx, 0, 1e-9, tag + ' T2 on the street edge');
+        // The kit stops on a sample at most one sample from T1, away from the street.
+        const v = r.kS * MK_LIMITS.samples;
+        close(v, Math.round(v), 1e-9, tag + ' kS on a sample');
+        assert.ok(Math.abs(r.kS - r.kT) < 1 / MK_LIMITS.samples + 1e-9, tag + ` kS ${r.kS} kT ${r.kT}`);
+        assert.ok((r.kS - 30) * (r.kT - 30) >= 0 && Math.abs(r.kS - 30) >= Math.abs(r.kT - 30) - 1e-9, tag + ' beyond T1');
+        // Fill and corner share the arc; every point is finite.
+        assert.deepEqual(r.walk.right, r.fill.left);
+        assert.ok(r.fill.left.length === r.fill.right.length && r.walk.left.length === r.walk.right.length);
+        for (const list of [r.fill.left, r.fill.right, r.walk.left]) assert.ok(list.every(Number.isFinite), tag);
+        for (let j = 0; j < r.walk.left.length; j += 3) {
+          const nw = mkNearest(cor, r.walk.left[j], r.walk.left[j + 1]);
+          assert.ok(nw.d - nw.w >= -1e-6, tag + ' the corner stays off the carriageway');
+        }
+      }
+    }
+  }
+  // No arc fits: a radius inside the pavement, or a street edge running along the road.
+  const s = 30 * MK_LIMITS.samples;
+  const base = { ex: cor.sx[s] + cor.snx[s] * 9, ez: cor.sz[s] + cor.snz[s] * 9, side: 1, walk: 2, overlap: 0.6 };
+  assert.equal(mkKerbReturn(cor, Object.assign({ dx: cor.snx[s], dz: cor.snz[s], nx: -cor.snz[s], nz: cor.snx[s], radius: 2 }, base)), null);
+  assert.equal(mkKerbReturn(cor, Object.assign({ dx: cor.snz[s], dz: -cor.snx[s], nx: cor.snx[s], nz: cor.snz[s], radius: 5 }, base)), null);
+});
+
 test('the plan is the same every time', () => {
   const a = syntheticPlan().plan;
   const b = syntheticPlan().plan;
@@ -527,6 +649,56 @@ test('a gabled house: slopes up, gables out, ridge above the eaves; courtyards f
     assert.ok(n[0] * (15 - p[0]) + n[2] * (15 - p[2]) > 0, 'courtyard wall faces in');
   }
   assert.ok(inner > 0);
+});
+
+test('windows: lit panes per band, storeys shifted by whole bays, counted per facade', () => {
+  const B = MK_ATLAS.bands;
+  assert.ok(Object.isFrozen(MK_WINDOWS));
+  assert.deepEqual(Object.keys(MK_WINDOWS).map(Number), [B.plasterA, B.plasterB, B.oldTown, B.brick, B.shop, B.office, B.industrial, B.house, B.door, B.church]);
+  const bay = MK_ATLAS.width / MK_ATLAS.bays;
+  for (const [band, w] of Object.entries(MK_WINDOWS)) {
+    assert.ok(Object.isFrozen(w) && Object.isFrozen(w.panes) && Object.isFrozen(w.lit));
+    assert.equal(w.panes.length, w.lit.length, 'band ' + band);
+    assert.ok(w.step === 1 || w.step === 2);
+    for (const p of w.panes) {
+      // Inside the atlas and inside the band (its gutters are 4 px).
+      assert.ok(p[0] >= 0 && p[0] + p[2] <= MK_ATLAS.width, `band ${band}: pane ${p}`);
+      assert.ok(p[1] >= MK_ATLAS.gutter && p[1] + p[3] <= MK_ATLAS.band - MK_ATLAS.gutter, `band ${band}: pane ${p}`);
+    }
+    // Shifting by whole steps keeps panes on panes, so windows stay one above
+    // another (the door band is a ground floor with no windows of its own above).
+    const at = new Set(w.panes.map((p) => p.join()));
+    if (Number(band) !== B.door) for (const p of w.panes) assert.ok(at.has([(p[0] + w.step * bay) % MK_ATLAS.width, p[1], p[2], p[3]].join()), `band ${band}: pane ${p}`);
+    const share = w.lit.reduce((a, b) => a + b, 0) / w.lit.length;
+    assert.ok(share >= 0.25 && share <= 0.75, `band ${band}: ${share} lit`);
+  }
+  // Shifts: whole bays, multiples of the step, all of them used, fixed per building and storey.
+  for (const step of [1, 2]) {
+    const seen = new Set();
+    for (let h = 0; h < 200; h++) {
+      for (let s = 0; s < 6; s++) {
+        const v = mkStoreyShift(h * 0x9e3779b9, s, step);
+        assert.ok(Number.isInteger(v) && v >= 0 && v < MK_ATLAS.bays && v % step === 0);
+        assert.equal(mkStoreyShift(h * 0x9e3779b9, s, step), v);
+        seen.add(v);
+      }
+    }
+    assert.equal(seen.size, MK_ATLAS.bays / step);
+  }
+  // Storeys of one building do not all shift alike.
+  const shifts = new Set([0, 1, 2, 3, 4, 5].map((s) => mkStoreyShift(0x1234567, s, 1)));
+  assert.ok(shifts.size > 1);
+  // An office block counts its panes, some of them lit.
+  const b = planBuilding([0, 0, 24, 0, 24, 12, 0, 12], { cls: 'office', storeys: 4, height: 12.5 });
+  const windows = { panes: 0, lit: 0 };
+  mkBuildingArrays(mkArrays(), b, { base: 0, low: 0 }, { windows });
+  assert.ok(windows.panes > 0 && windows.lit > 0 && windows.lit < windows.panes, JSON.stringify(windows));
+  // Without the option nothing is counted, and the mesh is the same.
+  const a1 = mkArrays();
+  const a2 = mkArrays();
+  mkBuildingArrays(a1, b, { base: 0, low: 0 }, {});
+  mkBuildingArrays(a2, b, { base: 0, low: 0 }, { windows: { panes: 0, lit: 0 } });
+  assert.deepEqual(a1.uvs, a2.uvs);
 });
 
 test('street ribbons face up in the road material; sidewalks kerb toward the street', () => {

@@ -146,7 +146,7 @@
               <option value="map">Map world…</option>
               <option value="highway">Highway (endless, from the seed)</option>
               <option value="suburban">Suburban (endless, from the seed)</option>
-              <option value="urban" disabled>Urban (later)</option>
+              <option value="urban">Urban (endless, from the seed)</option>
             </select></div>
           <div class="row" id="s-world-test-row" style="display:none"><label>Test table</label>
             <select id="s-world-test"><option>basic</option><option>turns</option><option>loop</option><option>long</option><option>lanes</option><option>deco</option></select></div>
@@ -1142,7 +1142,7 @@
   function collectWorld() {
     const w = val('s-world');
     const text = val('s-world-spec').trim();
-    // Right-hand traffic needs a guided highway, suburban or test world.
+    // Right-hand traffic needs a guided highway, suburban, urban or test world.
     const hand = val('s-world-hand') === 'right' ? { 'world.hand': 'right' } : {};
     if (w === 'rural') return { 'world.kind': w };
     if (w === 'highway' || w === 'suburban' || w === 'urban') return Object.assign({ 'world.kind': w }, hand);
@@ -1169,7 +1169,7 @@
     const w = val('s-world');
     document.getElementById('s-world-test-row').style.display = w === 'test' ? '' : 'none';
     document.getElementById('s-world-spec-row').style.display = w === 'spec' || w === 'map' ? '' : 'none';
-    document.getElementById('s-world-hand-row').style.display = w === 'highway' || w === 'suburban' || w === 'test' ? '' : 'none';
+    document.getElementById('s-world-hand-row').style.display = w === 'highway' || w === 'suburban' || w === 'urban' || w === 'test' ? '' : 'none';
     document.getElementById('s-world-spec-label').textContent = w === 'map' ? 'Map' : 'Spec';
     document.getElementById('s-world-spec').placeholder = w === 'map'
       ? '<mapId>@<version>, e.g. ingolstadt-01@2027.01'

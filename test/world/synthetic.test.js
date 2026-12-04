@@ -192,22 +192,22 @@ test('rural and test worlds have no generator', () => {
 // --- suburban (WP18) ---------------------------------------------------------------
 
 const SUBURB_GOLDEN = [
-  'e8c0e925073d7bf720d112403d63c565f6e31ec63642e23a841a85fdc515757f',
-  'e02e5ef826fdbaf576d6cef47fbdb4cb1e45c6ca947a699028a1fb509592d83c',
-  '31c36cd1fa6d046890986965cbdaeb8b4494f4f1361376acb764ebd79327033e',
-  '62c655b372a831f9f89e83e4e39d8cced7c0d64f298e794aface1b8fcd8e45e7',
+  '09ad4cc56718aa7190e101b73dd89cbf8652de5d3abffe979bd71a5db7649f50',
+  'ac0dcc56846f9f5daef576cfad5b19b13c373e8ca1299b173929bbeef53305d2',
+  '7e3acda78d1e6033d9c3ecfcc14a3c8b99fc381095a85e16f3489ec5a6c8acec',
+  'c9bc7dfc34babd599dd3c3b4bf0ea046f3f7d48c452e10c089a134b7a9c8d6bf',
 ];
 
 const plan = () => import(pathToFileURL(path.join(repo, 'packages/world-plan/src/suburb/plan.js')).href);
 
 /**
- * Live nodes of the suburban road of `seed` as the engine makes them, from
- * `origin` (node 0's pose): { i, p, a, n, w, prev }, the fields the facade
- * reads.
+ * Live nodes of the suburban (or `kind`) road of `seed` as the engine makes
+ * them, from `origin` (node 0's pose): { i, p, a, n, w, prev }, the fields
+ * the facade reads.
  */
-async function liveNodes(seed, origin, count) {
+async function liveNodes(seed, origin, count, kind) {
   const { createSynthCorridor, runCorridor } = await pkg();
-  const poses = runCorridor(origin, createSynthCorridor('suburban', seed).corridor.steerAt, count);
+  const poses = runCorridor(origin, createSynthCorridor(kind || 'suburban', seed).corridor.steerAt, count);
   const out = [];
   for (let i = 0; i <= count; i++) {
     const q = poses[i];
@@ -256,7 +256,7 @@ test('?world=suburban lays out a curvy collector with a two-lane street kit', as
   const st = host(WR.scenery.state());
   assert.equal(st.active, true);
   assert.equal(st.map.kind, 'suburb');
-  assert.equal(st.map.version, 1);
+  assert.equal(st.map.version, 2);
   assert.equal(st.map.seed, '3b2f86cd');
   assert.equal(st.map.aligned, null, 'placed from the first live node');
   assert.equal(st.violations, 0);
@@ -299,7 +299,7 @@ test('a suburban world plans its houses as the engine creates its nodes, on the 
   assert.equal(WR._pavedAt(bx + 500, bz + 500), false);
   // The same plan, wherever the road lies: the hashes are the package's.
   const h = host(WR.scenery.hashes(0, 3));
-  assert.deepEqual(h, { ok: true, seed, version: 1, chunkNodes: 16, from: 0, to: 3, hashes: SUBURB_GOLDEN });
+  assert.deepEqual(h, { ok: true, kind: 'suburb', seed, version: 2, chunkNodes: 16, from: 0, to: 3, hashes: SUBURB_GOLDEN });
   assert.deepEqual(host(WR.scenery.hashes(20, 23)).hashes, [20, 21, 22, 23].map((c) => pk.hash(c)));
 });
 
@@ -359,17 +359,101 @@ test('a retried road moves the houses; the car leaves them behind', async () => 
   assert.equal(WR.live().builtCells, 0);
 });
 
-test('only a suburban world plans houses and paves cul-de-sacs', () => {
+test('only a suburban or urban world plans buildings from the seed and paves its streets', () => {
   for (const search of ['', '?world=highway', '?world=test:basic']) {
     const { WR } = load({ search });
     assert.equal(WR._paves(), false, search);
     assert.equal(WR._pavedAt(0, 0), false, search);
     assert.equal(WR.scenery.hashes(0, 3).code, 'no_suburb', search);
   }
-  const { WR } = load({ search: '?world=suburban' });
-  for (const [a, b] of [[3, 1], [-1, 2], [0, 256], ['x', 3]]) assert.equal(WR.scenery.hashes(a, b).code, 'bad_range', `${a}..${b}`);
-  assert.equal(WR.scenery.hashes(0, 255).hashes.length, 256);
-  assert.equal(WR._pavedAt(0, 0), false, 'nothing is placed before the road starts');
+  for (const search of ['?world=suburban', '?world=urban']) {
+    const { WR } = load({ search });
+    for (const [a, b] of [[3, 1], [-1, 2], [0, 256], ['x', 3]]) assert.equal(WR.scenery.hashes(a, b).code, 'bad_range', `${search} ${a}..${b}`);
+    assert.equal(WR.scenery.hashes(0, 255).hashes.length, 256);
+    assert.equal(WR._pavedAt(0, 0), false, 'nothing is placed before the road starts');
+  }
+});
+
+// --- urban (WP19) ------------------------------------------------------------------
+
+const URBAN_GOLDEN = [
+  '633bb7d182c872effeea4698149119bf315eb8e95f6140a192edeef1b3ae51b0',
+  'c896c0307eae08790b84a7ba63312ab487b0ba7daf6cde46cb10391af22a1890',
+  '164039a6f16a0190c5b6fea19949e2063bd14a96c54fbb309d06c5a2cfb3a4a8',
+  'cf90d888b2c0cacd30644975ee8930d47db9e8a593d4096249c4b2912e01d847',
+];
+
+const urbanPlan = () => import(pathToFileURL(path.join(repo, 'packages/world-plan/src/urban/plan.js')).href);
+
+test('?world=urban walks a lattice of blocks on level ground with a two-lane street kit', async () => {
+  const { createSynthCorridor } = await pkg();
+  const { WR, storage, warnings } = load({ search: '?world=urban', storage: makeStorage({ seed: '3b2f86cd' }) });
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(JSON.parse(storage.getItem('pd-world-config')), { kind: 'urban' });
+  const a = host(WR.active());
+  assert.match(a.label, /^Urban/);
+  delete a.label;
+  assert.deepEqual(a, {
+    id: 'urban', kind: 'urban', spec: 'urban', guided: true, hand: 'left', nodes: null, pose0: null, suffix: '_world-urban', terrain: 'flat', lanes: true, deco: true,
+  });
+  assert.equal(host(WR.synth()).kind, 'urban');
+  assertSameSteers(WR, createSynthCorridor('urban', '3b2f86cd').corridor, 20000, 'urban');
+  assert.deepEqual(host(WR.lanes()), [[1, { forward: 1, backward: 1, width: 3.25, vmax: 13.9 }]]);
+  const st = host(WR._stamp(500));
+  assert.deepEqual([st.laneTotal, st.laneWidth, st.w, st.vmax], [2, 3.25, 3.25, 13.9]);
+  assert.deepEqual(host(WR.deco()), [[1, 'urban']]);
+  assert.equal(host(WR.decoAt(777)).name, 'urban');
+  assert.equal(WR._paves(), true);
+  const sc = host(WR.scenery.state());
+  assert.equal(sc.active, true);
+  assert.equal(sc.map.kind, 'urban');
+  assert.equal(sc.map.version, 1);
+  assert.equal(sc.map.seed, '3b2f86cd');
+  assert.equal(sc.map.aligned, null, 'placed from the first live node');
+  // Right-hand traffic is allowed, with its own progress key.
+  const rh = host(WR.check('urban;hand:right'));
+  assert.equal(rh.ok, true);
+  assert.equal(rh.suffix, '_world-urban-rh');
+});
+
+test('an urban world plans its street wall as the engine creates its nodes, on the live road', async () => {
+  const { createUrbanPlan } = await urbanPlan();
+  const { createSynthCorridor } = await pkg();
+  const seed = '3b2f86cd';
+  const { WR } = load({ search: '?world=urban', storage: makeStorage({ seed }) });
+  const origin = { x: -321.5, z: 456.75, a: Math.PI / 2 - 0.4 };
+  WR._engineBegin({ seed, initial: 0 });
+  for (const node of await liveNodes(seed, origin, 400, 'urban')) WR._decoNode(node);
+  const m = host(WR.scenery.state()).map;
+  assert.equal(m.aligned.node, 0);
+  assert.ok(Math.abs(m.aligned.theta + 0.4) < 1e-12);
+  assert.deepEqual(m.planned, { from: 0, to: 25 });
+  assert.equal(m.totals.violations, 0);
+  assert.ok(m.totals.buildings > 26 * 25 && m.totals.streets > 5, JSON.stringify(m.totals));
+  assert.equal(m.totals.houses, 0);
+  // Every building of chunk 5 stands where the package plan puts it on this road.
+  const pk = createUrbanPlan({ seed, steerAt: createSynthCorridor('urban', seed).corridor.steerAt, widthAt: () => 3.25, outerAt: () => 2.35 });
+  const ch = pk.chunk(5);
+  assert.ok(ch.buildings.length > 20);
+  for (const b of ch.buildings) {
+    const [x, z] = onRoad(origin, ...centroid(b.outer));
+    assert.equal(WR._builtAt(x, z), true, b.id);
+    assert.equal(WR._clearAt(x, z), true, b.id);
+  }
+  // A cross street is paved from the road to its far end: no grass on it.
+  let cap = null;
+  for (let c = 0; c < 25 && !cap; c++) cap = pk.chunk(c).paves[0] || null;
+  assert.ok(cap, 'seed 3b2f86cd has a cross street in its first 25 chunks');
+  const [px, pz] = onRoad(origin, (cap.px + cap.qx) / 2, (cap.pz + cap.qz) / 2);
+  assert.equal(WR._pavedAt(px, pz), true);
+  assert.equal(WR._pavedAt(px + 900, pz + 900), false);
+  // The same plan wherever the road lies, and after a reload: the package's hashes.
+  assert.deepEqual(host(WR.scenery.hashes(0, 3)), { ok: true, kind: 'urban', seed, version: 1, chunkNodes: 16, from: 0, to: 3, hashes: URBAN_GOLDEN });
+  assert.deepEqual(host(WR.scenery.hashes(20, 23)).hashes, [20, 21, 22, 23].map((c) => pk.hash(c)));
+  const again = load({ storage: makeStorage({ seed, 'pd-world-config': JSON.stringify({ kind: 'urban' }) }) });
+  assert.equal(again.WR.active().id, 'urban');
+  again.WR._engineBegin({ seed, initial: 0 });
+  assert.deepEqual(host(again.WR.scenery.hashes(0, 3)).hashes, URBAN_GOLDEN);
 });
 
 test('the highway takes no table, lanes, decoration or pose', () => {

@@ -167,15 +167,25 @@ integration map are in
   40-200 m, one lane each way at 50 km/h, with kerbs and sidewalks. Detached houses stand on
   20 m lots along it, most with gabled roofs, one or two storeys, some with a garage, and
   about every other 160 m a cul-de-sac with a turning circle and houses of its own leaves
-  the road (scenery only: the car cannot turn into it). Trees and grass keep off the houses
+  the road at rounded kerbs (scenery only: the car cannot turn into it). Trees and grass keep off the houses
   and the paving. The same seed always gives the same streets and houses, chunk for chunk
-  (`WorldRoads.scenery.hashes()`). The highway, the suburb and the test worlds can also run
+  (`WorldRoads.scenery.hashes()`). The **city** (`?world=urban`) is an endless walk through
+  a lattice of blocks laid out from the scene seed, on flat ground: it runs north and turns
+  east or west at about every other cross street, then back north, and never heads south,
+  so it never meets itself. One lane each way at 50 km/h between kerbs and 2.2 m sidewalks,
+  paved up to an unbroken street wall of 3-6 storey blocks (about one in eight an office),
+  with a cut-off corner building at every turn. Cross streets leave the road at rounded kerbs
+  for one block, joining it again further on or ending at closing buildings (scenery only). Every turn is a
+  tight 25 m corner, which the autopilot takes at the limit. At night about half of the
+  windows are lit, in a fixed pattern that changes from floor to floor; the facades glow,
+  and no light is added. The same seed always gives the same city, chunk for chunk. The
+  highway, the suburb, the city and the test worlds can also run
   **right-hand traffic** (`?world=highway;hand:right`, or **Traffic** in the world section):
   the ego, the autopilot, traffic, the lane markings, warning signs and the highway kit are
   mirrored, on the same road. The rural road stays left-hand traffic. A **map world**
   (`?map=ingolstadt-01@2026.12`) follows a real route through an OpenStreetMap extract
   (see [OpenStreetMap world packs](#openstreetmap-world-packs)). The **world** section of the settings
-  sidebar shows the world running now and loads another one (the highway, the suburb, a test table,
+  sidebar shows the world running now and loads another one (the highway, the suburb, the city, a test table,
   a map or a custom spec) or goes back to the rural road; agents use `PromptDrive.world.*` and the
   `world.*` config keys ([`API.md`](API.md#worlds--world)).
 - **Width range** — very wide carriageways (≳18 m) forced onto hilly terrain bank steeply

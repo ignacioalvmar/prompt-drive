@@ -116,8 +116,8 @@ native target, `WR_cruiseTop` / `WR_VMAX_HOLD` let it cruise at that limit.
 **Traffic hand** (worlds-plan WP11, Appendix N): node normal `n` is the
 driver's right, and the lane stamps (`laneDivRatio`, `laneEgoRatio`, traffic
 `lat`) measure + toward the ego's side, which is −n in left-hand traffic (the
-engine's own) and +n in a right-hand world (`;hand:right`, highway, suburban
-and test only). Keep stamps in that frame and multiply by the hand sign H (+1 / −1)
+engine's own) and +n in a right-hand world (`;hand:right`, highway, suburban,
+urban and test only). Keep stamps in that frame and multiply by the hand sign H (+1 / −1)
 only where a frame value becomes a physical position: `WR_hand()` in the
 engine patches (autopilot `adSide`, reset pose, `_egoTarget`, metrics
 `_moff`, shader uniform `uHand`, warning-sign side and `WR_mirrorSign`),
@@ -127,16 +127,17 @@ kit about the midline. `stamps.js`, `LaneRoads` intent and the steer table
 do not change with the hand. A right-hand world gets id `/rh` and progress
 suffix `-rh`; a left-hand world keeps its old id, so the rural path and
 `synth-town-01` stay untouched.
-A synthetic kind (`highway`, `suburban`) has no table: `WorldRoads` builds its steers
+A synthetic kind (`highway`, `suburban`, `urban`) has no table: `WorldRoads` builds its steers
 from the scene seed with `packages/world-plan/src/synth/` (seeded integer
-PRNG, curvature profile, highway or suburban rules) and `corridor/steer.js` (quantised
+PRNG, curvature profile, highway, suburban or urban rules) and `corridor/steer.js` (quantised
 steers in memoised 1,024-node chunks, a pure function of the node index). The
 engine names its seed when it starts a road: the `WR_begin` seam in
 `reset(e, t)` calls `WorldRoads._engineBegin({ seed, initial })` (`initial`:
 the car's start node) before the first steer, and a new seed rebuilds the
 corridor. A change to a generator's output needs a new `HIGHWAY_VERSION` /
-`SUBURBAN_VERSION` (and stream name), and the golden hashes in
-`packages/world-plan/test/synth.test.js` / `suburban.test.js` change with it.
+`SUBURBAN_VERSION` / `URBAN_VERSION` (and stream name), and the golden hashes in
+`packages/world-plan/test/synth.test.js` / `suburban.test.js` / `urban.test.js`
+change with it.
 **Suburban worlds** (WP18, worlds-plan Appendix U): beside the collector
 (`synth/suburban.js`, which replays every curve on the engine's nodes and
 redraws it if it comes back near the road) stand detached houses and
@@ -153,23 +154,54 @@ the WP16 map layer (`build-buildings.js` reads any source through
 `wanted` / `items` / `findBuilding`). `WorldRoads.scenery.hashes(from, to)`
 gives the chunk hashes: bump `SUBURB_PLAN_VERSION` and update the golden
 hashes in `suburb-plan.test.js` and `test/world/synthetic.test.js` when a
-seed's chunks change. `packages/world-plan/` holds the pure math
+seed's chunks change.
+**Kerb returns** (worlds-plan Appendix V.9) round the corners of a side
+street's mouth: `mkKerbReturn` in `mapkit/plan.js` fits an arc tangent to
+the road's kerb line and the street's edge, and gives a fill (road
+material) and a paved corner (a sidewalk), both marked `corner: true`; the
+kerb kit's gap ends on a road sample (`kS`). `mkPlanMap`'s `kerbReturn`
+option (a radius) adds them to every mouth: the suburb's stubs use 6 m, the
+urban plan calls `mkKerbReturn` itself for its cross streets (4 m, gap 7 m
+either side of the axis), and map worlds pass none, so their square gaps
+and `MK_PLAN_VERSION` are unchanged.
+**Urban worlds** (WP19, worlds-plan Appendix V): `synth/urban.js` walks a
+lattice of blocks (columns and rows on a 10 m phase) that never heads south,
+so it avoids itself by construction; every turn is the same four-node corner
+(`URBAN_CORNER`, 25 m along and 25 m across). `packages/world-plan/src/urban/
+plan.js` lines the legs with a street wall, chamfered corner buildings, cross
+streets one block long (through or closed; scenery, not drivable) and paving
+up to the facades, in 16-node chunks built on the corridor's own walk and
+moved by the live road's drift at each item's anchor node.
+`src/world/scenery/source-urban.js` hands that plan to the suburb source
+(`source-suburb.js` takes any plan with the same interface and its `kind`),
+so it streams and rasterises like a suburb; `scenery.hashes()` names the
+`kind`. Bump `URBAN_PLAN_VERSION` and update the golden hashes in
+`urban-plan.test.js` and `test/world/synthetic.test.js` when a seed's chunks
+change. Windows at night come from `MK_WINDOWS` in `mapkit/mesh.js` (each
+atlas band's panes and which are lit) and `mkStoreyShift`: the atlas painter
+(`scenery/atlas.js`) draws exactly those panes, so change the table and the
+atlas together (`mapkit.test.js` checks the panes against the bands).
+`packages/world-plan/` holds the pure math
 (recurrence, WGS84 projection, terrain profiles, lane stamps, decoration
 profiles and raster, street and highway kits, synthetic generators, steer
 corridors and the self-proximity check) shared by tools and tests: plain ES
 modules, no dependencies, no I/O. `scripts/build-world.js` also bundles
 `packages/world-plan/src/terrain.js`, `stamps.js`, `deco.js`, `kits.js`,
 `hwkit.js`, `synth/rng.js`, `synth/profile.js`, `synth/highway.js`,
-`synth/suburban.js`, `corridor/steer.js`, `pack/hash.js`, `pack/pack.js`,
-`projection.js`, `mapkit/plan.js`, `mapkit/mesh.js` and `suburb/plan.js`
-into `world.js`, in one scope with `src/world/`, so keep those files free of
-imports (except of each other: `pack/pack.js` imports `pack/hash.js`,
-`suburb/plan.js` imports `mapkit/plan.js`, `synth/rng.js` and `pack/hash.js`,
-and the build strips every import) and their top-level names distinct
+`synth/suburban.js`, `synth/urban.js`, `corridor/steer.js`, `pack/hash.js`,
+`pack/pack.js`, `projection.js`, `mapkit/plan.js`, `mapkit/mesh.js`,
+`suburb/plan.js` and `urban/plan.js` into `world.js`, in one scope with
+`src/world/`, so keep those files free of imports (except of each other:
+`pack/pack.js` imports `pack/hash.js`, `suburb/plan.js` imports
+`mapkit/plan.js`, `synth/rng.js` and `pack/hash.js`, `synth/urban.js` imports
+`synth/rng.js`, `urban/plan.js` imports `mapkit/plan.js`, `synth/rng.js`,
+`synth/urban.js` and `pack/hash.js`, and the build strips every import) and
+their top-level names distinct
 (`src/world/WorldPanel.js`, the settings-sidebar section, prefixes its names
 `WP_` / `wp`; the scenery files use `SC_` / `sc`, `source-suburb.js`
 `SC_SUBURB_` / `scSuburb`; `hwkit.js` uses `HK_` / `hk`; `synth/suburban.js`
-uses `SU_` / `su`; `suburb/plan.js` uses `SB_` / `sb`; `pack/` uses `pk` /
+uses `SU_` / `su`; `suburb/plan.js` uses `SB_` / `sb`; `synth/urban.js` uses
+`UR_` / `ur`; `urban/plan.js` uses `UB_` / `ub`; `pack/` uses `pk` /
 `PK_`; `mapkit/` uses `MK_` / `mk`; `src/world/loader.js` uses `LD_` / `ld`). The API side
 (`world.*` config keys, `PromptDrive.world.*`, world events) delegates to the
 facade: validation lives in `src/world/registry.js` (`WorldRoads.check`), not

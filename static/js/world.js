@@ -2309,6 +2309,329 @@ function suburbanFeatureSource(rng, rules) {
 }
 
 
+/* --- urban.js --- */
+// Urban layout rules (worlds-plan.md §4.10, WP19): an endless walk through a
+// lattice of city blocks, drawn from a seed.
+//
+// The lattice: columns x = X(i) for every integer i, X(0) = 0, 60-150 m apart
+// in steps of 10 m (so x ≡ 0 mod 10), and rows z = Z(j) for j >= 0, the first
+// 85-145 m north of node 0 and then 80-150 m apart (z ≡ 5 mod 10). The road
+// starts at node 0 on column 0 heading north (+z) and walks the lattice:
+// heading north it meets each row and goes straight on or turns east or west;
+// heading east or west it meets each column and goes straight on or turns
+// north. It never heads south, so it meets every row once (crossing it, or
+// running along it), and two legs on different rows are at least 80 m apart:
+// the road never comes back near itself.
+//
+// Every turn is the same four-node corner, headings 0, θ1, 45°, 90° - θ1, 90°
+// with cos θ1 + sin θ1 = 2 - √2 / 2 (θ1 = 21.09°; steers 0.795, 0.901,
+// 0.901, 0.795). The engine moves a node 5 m along its old heading and 5 m
+// along its new one (recurrence.js), so the corner advances exactly 25 m and
+// moves exactly 25 m sideways: it starts 25 m before the crossing it turns at
+// and ends 25 m past it, on the new line. Every node of a leg therefore lies
+// on the lattice's 10 m phase (north legs at z ≡ 0, east and west legs at
+// x ≡ 5 mod 10), and a crossing falls halfway between two nodes. The scenery
+// plan (urban/plan.js) lays its blocks out on the lattice.
+//
+// The corridor quantises steers like any synthetic world's (corridor/steer.js),
+// so the live road drifts off the lattice by about 2e-5 m per metre of east or
+// west travel (a heading of ±90° is not a whole number of steer quanta) and by
+// a fraction of a millimetre per corner. The plan follows the road, not the
+// lattice, where that matters.
+//
+// Draws: the lattice's spacing comes from a hash of a key that is the first
+// thing drawn, so looking a column or row up ahead of the walk never shifts
+// the walk's own draws. After that the walk draws one number per decision
+// (straight on or turn) and one more for the side of a turn off a north leg,
+// always in that order. A turn off a north leg prefers the side back toward
+// column 0, more so the farther the road has strayed.
+//
+// URBAN_LANES and URBAN_DECO are what the facade stamps on every node: one
+// 3.25 m lane each way at 50 km/h, and the urban street kit (kerb, 2.2 m
+// sidewalk) with the street wall and cross streets of urban/plan.js.
+//
+// This file is bundled into static/js/world.js (its 
+
+/** Bump when the layout a seed produces changes. */
+const URBAN_VERSION = 1;
+
+/** Random stream of the urban layout. */
+const URBAN_STREAM = 'urban/layout/v1';
+const URBAN_RULES = Object.freeze({
+  // Metres between neighbouring columns (multiples of 10).
+  columns: Object.freeze({ min: 60, max: 150 }),
+  // Metres from node 0 to the first row (≡ 5 mod 10), then between rows (multiples of 10).
+  rows: Object.freeze({ first: Object.freeze([85, 145]), min: 80, max: 150 }),
+  // Heading north: chance to turn at a row. Heading east or west: chance to turn north at a column.
+  turn: 0.55,
+  north: 0.45,
+  // Metres east or west of column 0 at which a turn off a north leg heads back 90 % of the time.
+  drift: 500,
+});
+
+const UR_HALF_PI = Math.PI / 2;
+const UR_THETA1 = Math.asin(Math.SQRT2 - 0.5) - Math.PI / 4;
+
+/**
+ * The corner: heading changes of its four steps (rad, before the sign of the
+ * turn), the metres it runs before and after the crossing (`reach`), and its
+ * five nodes in the frame of its first one ([along, sideways toward the turn]).
+ */
+const URBAN_CORNER = Object.freeze({
+  theta1: UR_THETA1,
+  deltas: Object.freeze([UR_THETA1, Math.PI / 4 - UR_THETA1, Math.PI / 4 - UR_THETA1, UR_THETA1]),
+  nodes: 4,
+  reach: 25,
+  points: Object.freeze(urCornerPoints()),
+});
+
+function urCornerPoints() {
+  const h = [0, UR_THETA1, Math.PI / 4, UR_HALF_PI - UR_THETA1, UR_HALF_PI];
+  const out = [Object.freeze([0, 0])];
+  let a = 0;
+  let b = 0;
+  for (let i = 0; i < 4; i++) {
+    a += 5 * Math.cos(h[i]) + 5 * Math.cos(h[i + 1]);
+    b += 5 * Math.sin(h[i]) + 5 * Math.sin(h[i + 1]);
+    out.push(Object.freeze([a, b]));
+  }
+  return out;
+}
+
+/**
+ * Lanes of the urban street: one 3.25 m lane each way at 50 km/h (13.9 m/s).
+ */
+const URBAN_LANES = Object.freeze([[1, Object.freeze({ forward: 1, backward: 1, width: 3.25, vmax: 13.9 })]]);
+
+/** Roadside of the urban street: the urban profile (and street kit) everywhere. */
+const URBAN_DECO = Object.freeze([[1, 'urban']]);
+
+/** Unit vector of a heading ('N' +z, 'E' +x, 'W' -x). */
+const UR_DIRS = Object.freeze({ N: Object.freeze([0, 1]), E: Object.freeze([1, 0]), W: Object.freeze([-1, 0]) });
+
+/** Engine heading a of a direction (node 0 heads a = π / 2). */
+const UR_HEADING = Object.freeze({ N: UR_HALF_PI, E: 0, W: Math.PI });
+
+/**
+ * Sign of a turn: +1 left (the engine's positive steer), -1 right. Seen from
+ * above with +x east and +z north, the driver's right is the node normal
+ * (-tz, tx), so north to east is a left turn.
+ */
+function urbanTurnSign(from, to) {
+  if (from === 'N') return to === 'E' ? 1 : -1;
+  if (from === 'E') return -1;
+  return 1;
+}
+
+/**
+ * Walk through the lattice (see header) on a createSynthRng of the
+ * URBAN_STREAM of the seed. It grows as far as it is asked for; everything it
+ * returns is a pure function of the seed and the index asked for.
+ *
+ *   colX(i), rowZ(j)   lattice lines (m)
+ *   ensureNode(k)      decide far enough to place node k
+ *   ensureRow(j)       decide every row up to j (the road has left row j)
+ *   pieces()           the decisions so far, in order (see piece below)
+ *   pieceAt(k)         the piece holding node k (its last node shared with the next)
+ *   site(i, j)         what the road does at lattice point (i, j): { n, kind:
+ *                      'cross' | 'corner', axis: 'NS' | 'EW' (cross), from, to
+ *                      (corner) } or null; only for rows already decided
+ *   idealAt(k)         { x, z, a } of node k on the lattice (no quantisation)
+ *   stats()            counts
+ *
+ * A piece: { n, dir, line, at, turn, k0, kc, k1, kEnd, from, x, z }: the
+ * road heading `dir` along line `line` (a column index for 'N', a row index
+ * for 'E' / 'W') from node k0 at along-coordinate `from` (z for 'N', x for
+ * 'E' / 'W') meets lattice line `at` at the lattice point (x, z), level with
+ * fractional node kc (halfway between two nodes). With `turn` null it goes
+ * straight on and the piece ends 25 m past the point at node kEnd = k1. With
+ * a turn ('E' or 'W' off a north leg, 'N' off the others) the corner's first
+ * node k1 is 25 m before the point, and the corner ends at kEnd = k1 + 4,
+ * 25 m past it on the new line.
+ */
+function createUrbanWalk(rng, rules) {
+  const R = rules || URBAN_RULES;
+  const key = 'urban/' + rng.uint32() + '/' + rng.uint32();
+  const gapOf = (tag, i, lo, hi) => lo + 10 * (synthHash(key + '/' + tag + '/' + i)[0] % ((hi - lo) / 10 + 1));
+  const east = [0];
+  const west = [0];
+  const rows = [];
+
+  function colX(i) {
+    if (!Number.isInteger(i)) return NaN;
+    if (i >= 0) {
+      while (east.length <= i) east.push(east[east.length - 1] + gapOf('c', east.length - 1, R.columns.min, R.columns.max));
+      return east[i];
+    }
+    // Column -m sits gap(-m) west of column -m + 1.
+    while (west.length <= -i) west.push(west[west.length - 1] - gapOf('c', -west.length, R.columns.min, R.columns.max));
+    return west[-i];
+  }
+
+  function rowZ(j) {
+    if (!Number.isInteger(j) || j < 0) return NaN;
+    if (!rows.length) rows.push(gapOf('r', 0, R.rows.first[0], R.rows.first[1]));
+    while (rows.length <= j) rows.push(rows[rows.length - 1] + gapOf('r', rows.length, R.rows.min, R.rows.max));
+    return rows[j];
+  }
+
+  const list = [];
+  const sites = new Map();
+  const siteKey = (i, j) => (i + 1048576) * 2097152 + j;
+  const stats = { pieces: 0, turns: 0, crossings: 0, minColumn: 0, maxColumn: 0 };
+  // Frontier: heading, line, the next lattice line it meets, node and along-coordinate.
+  let st = { dir: 'N', line: 0, next: 0, k: 0, from: 0 };
+
+  function decide() {
+    const n = list.length;
+    const d = st.dir;
+    const north = d === 'N';
+    // The lattice point met and its along-coordinate.
+    const x = north ? colX(st.line) : colX(st.next);
+    const z = north ? rowZ(st.next) : rowZ(st.line);
+    const meet = north ? z : x;
+    const sg = d === 'W' ? -1 : 1;
+    const u = rng.next();
+    let turn = null;
+    if (north) {
+      if (u < R.turn) {
+        // Prefer the side back toward column 0.
+        const lean = Math.max(-1, Math.min(1, x / R.drift));
+        turn = rng.next() < 0.5 + 0.4 * lean ? 'W' : 'E';
+      }
+    } else if (u < R.north) {
+      turn = 'N';
+    }
+    const p = { n, dir: d, line: st.line, at: st.next, turn, k0: st.k, from: st.from, x, z, k1: 0, kEnd: 0 };
+    if (turn) {
+      p.k1 = st.k + Math.round((sg * (meet - st.from) - 25) / 10);
+      p.kEnd = p.k1 + 4;
+      stats.turns += 1;
+      if (north) {
+        st = { dir: turn, line: st.next, next: st.line + (turn === 'E' ? 1 : -1), k: p.kEnd, from: x + (turn === 'E' ? 25 : -25) };
+        sites.set(siteKey(p.line, p.at), { n, kind: 'corner', from: d, to: turn });
+      } else {
+        st = { dir: 'N', line: st.next, next: st.line + 1, k: p.kEnd, from: z + 25 };
+        sites.set(siteKey(p.at, p.line), { n, kind: 'corner', from: d, to: 'N' });
+      }
+    } else {
+      p.k1 = st.k + Math.round((sg * (meet - st.from) + 25) / 10);
+      p.kEnd = p.k1;
+      stats.crossings += 1;
+      st = { dir: d, line: st.line, next: north ? st.next + 1 : st.next + sg, k: p.kEnd, from: meet + sg * 25 };
+      if (north) sites.set(siteKey(p.line, p.at), { n, kind: 'cross', axis: 'NS' });
+      else sites.set(siteKey(p.at, p.line), { n, kind: 'cross', axis: 'EW' });
+    }
+    // Fractional node of the crossing (straight on) or of the lattice point's
+    // projection on the incoming leg (a turn): halfway between two nodes.
+    p.kc = p.k0 + (sg * (meet - p.from)) / 10;
+    const col = north ? p.line : p.at;
+    if (col < stats.minColumn) stats.minColumn = col;
+    if (col > stats.maxColumn) stats.maxColumn = col;
+    list.push(Object.freeze(p));
+    stats.pieces += 1;
+    return p;
+  }
+
+  function ensureNode(k) {
+    while (!list.length || list[list.length - 1].kEnd < k) decide();
+  }
+
+  /** The road has left row j: every lattice point of rows <= j is decided. */
+  function ensureRow(j) {
+    while (!(st.dir === 'N' ? st.next > j : st.line > j)) decide();
+  }
+
+  function pieceAt(k) {
+    const kk = Math.max(0, k);
+    ensureNode(kk);
+    let lo = 0;
+    let hi = list.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (list[mid].kEnd < kk) lo = mid + 1;
+      else hi = mid;
+    }
+    return list[lo];
+  }
+
+  function site(i, j) {
+    return sites.get(siteKey(i, j)) || null;
+  }
+
+  function idealAt(k) {
+    const p = pieceAt(k);
+    const d = UR_DIRS[p.dir];
+    const kk = Math.max(0, k);
+    if (kk <= p.k1) {
+      const s = p.from + (p.dir === 'W' ? -1 : 1) * 10 * (kk - p.k0);
+      return p.dir === 'N' ? { x: p.x, z: s, a: UR_HEADING.N } : { x: s, z: p.z, a: UR_HEADING[p.dir] };
+    }
+    // In the corner: its points from the first node, sideways toward the turn.
+    const t = UR_DIRS[p.turn];
+    const sx = p.dir === 'N' ? p.x : p.x - 25 * d[0];
+    const sz = p.dir === 'N' ? p.z - 25 : p.z;
+    const m = Math.min(4, Math.max(0, kk - p.k1));
+    const i = Math.floor(m);
+    const f = m - i;
+    const P = URBAN_CORNER.points;
+    const q0 = P[i];
+    const q1 = P[Math.min(4, i + 1)];
+    const al = q0[0] + f * (q1[0] - q0[0]);
+    const sd = q0[1] + f * (q1[1] - q0[1]);
+    const sign = urbanTurnSign(p.dir, p.turn);
+    let heading = UR_HEADING[p.dir];
+    for (let s = 0; s < i; s++) heading -= sign * URBAN_CORNER.deltas[s];
+    return { x: sx + al * d[0] + sd * t[0], z: sz + al * d[1] + sd * t[1], a: heading };
+  }
+
+  return {
+    rules: R,
+    colX,
+    rowZ,
+    ensureNode,
+    ensureRow,
+    pieces: () => list,
+    pieceAt,
+    site,
+    idealAt,
+    stats: () => Object.assign({}, stats, { nodes: list.length ? list[list.length - 1].kEnd : 0, rows: rows.length }),
+  };
+}
+
+/**
+ * Feature source of the urban walk: each call returns one feature { len, k0,
+ * k1, kind } of a curvature profile (profile.js) in the walk's order, a
+ * straight to the next corner (or past the next crossing) and the corner's
+ * four 10 m steps of constant curvature, so the profile's heading at every
+ * node is the corner's exactly. `next.walk` is the walk (createUrbanWalk on
+ * the same rng); `next.stats()` its counts.
+ */
+function urbanFeatureSource(rng, rules) {
+  const walk = createUrbanWalk(rng, rules);
+  const queue = [];
+  let n = 0;
+  function urbanNext() {
+    if (queue.length) return queue.shift();
+    walk.ensureNode(n === 0 ? 0 : walk.pieces()[n - 1].kEnd + 1);
+    const p = walk.pieces()[n];
+    n += 1;
+    const straight = { len: 10 * (p.k1 - p.k0), k0: 0, k1: 0, kind: 'straight' };
+    if (p.turn) {
+      const sign = urbanTurnSign(p.dir, p.turn);
+      for (const d of URBAN_CORNER.deltas) {
+        const k = (sign * d) / 10;
+        queue.push({ len: 10, k0: k, k1: k, kind: 'corner' });
+      }
+    }
+    return straight;
+  }
+  urbanNext.walk = walk;
+  urbanNext.stats = () => walk.stats();
+  return urbanNext;
+}
+
+
 /* --- steer.js --- */
 // Steer tables of synthetic worlds, served in chunks (worlds-plan.md §4.6,
 // §4.10, WP9).
@@ -3056,6 +3379,8 @@ const MK_LIMITS = Object.freeze({
   sideKerb: 0.1,
   // Samples of the road per node (the spline between nodes is a quadratic Bezier).
   samples: 5,
+  // Longest step along a kerb return's arc (m; mkKerbReturn).
+  returnStep: 0.5,
   // Grid cells (m): fine, for clearance and cuts; coarse, for ranges.
   fineCell: 8,
   fineReach: 14,
@@ -3937,13 +4262,349 @@ function mkPlanStreet(cor, cand, onStreet, stats) {
   return st;
 }
 
+// --- kerb returns -------------------------------------------------------------------
+//
+// Where a side street leaves a kerbed road, the kerb turns the corner on an
+// arc (a kerb return) instead of stopping square: an arc of radius R tangent
+// to the road's kerb line (the carriageway edge) at T1 and to the street's
+// edge at T2. Between the old square corner and the arc lies asphalt (the
+// fill, reaching MK_LIMITS.mouthOverlap onto the carriageway like a mouth's
+// ribbon); between the arc and the outer edges of the road's pavement and the
+// street's sidewalk, a paved corner with the kerb face on the arc. The road's
+// kerb kit stops at the road sample beyond T1 (kS), the fill and the corner
+// running on along the kerb line to it, so the kit's gap ends on a sample.
+
+/** Root of f in [a, b], f(a) and f(b) of opposite signs (Illinois regula falsi). */
+function mkSolve(f, a, b, fa, fb) {
+  let last = 0;
+  for (let it = 0; it < 60; it++) {
+    const c = (a * fb - b * fa) / (fb - fa);
+    const fc = f(c);
+    if (!(fc === fc)) return NaN;
+    if (Math.abs(fc) < 1e-9 || Math.abs(b - a) < 1e-9) return c;
+    if (fc * fb > 0) {
+      b = c;
+      fb = fc;
+      if (last < 0) fa /= 2;
+      last = -1;
+    } else {
+      a = c;
+      fa = fc;
+      if (last > 0) fb /= 2;
+      last = 1;
+    }
+  }
+  return (a + b) / 2;
+}
+
+/** Point of the road at fractional node k, `off` metres beyond the carriageway edge on `side`, and the road there. */
+function mkKerbPoint(cor, k, side, off) {
+  const m = k * MK_LIMITS.samples;
+  let i = Math.floor(m);
+  if (i < 0) i = 0;
+  if (i > cor.samples - 2) i = cor.samples - 2;
+  const t = Math.max(0, Math.min(1, m - i));
+  const x = cor.sx[i] + t * (cor.sx[i + 1] - cor.sx[i]);
+  const z = cor.sz[i] + t * (cor.sz[i + 1] - cor.sz[i]);
+  let nx = cor.snx[i] + t * (cor.snx[i + 1] - cor.snx[i]);
+  let nz = cor.snz[i] + t * (cor.snz[i + 1] - cor.snz[i]);
+  const l = Math.hypot(nx, nz) || 1;
+  nx /= l;
+  nz /= l;
+  const r = mkRoadAt(cor, k);
+  const d = r.w + off;
+  return { x: x + side * nx * d, z: z + side * nz * d, road: r };
+}
+
+/**
+ * Kerb return of one corner of a side street's mouth (see above). o: {
+ *   ex, ez    a point on the street's edge line
+ *   dx, dz    unit direction of that edge, away from the road
+ *   nx, nz    unit normal of the edge, away from the street (into the corner)
+ *   side      the road side (-1 / +1) the street leaves from
+ *   radius    R (m), more than the road's pavement and the street's sidewalk
+ *   walk      the street's sidewalk width (m)
+ *   overlap   how far the fill reaches onto the carriageway (m)
+ * }
+ * Returns null when no arc fits, else { kT, kS, x1, z1, x2, z2, cx, cz,
+ * fill: { left, right }, walk: { side: -1, left, right, corner: true } }: kT the
+ * fractional node of T1, kS the road sample where the kerb kit stops, T1 and
+ * T2 the tangent points, C the arc's centre. The fill is a ribbon whose left
+ * edge runs along the kerb line from kS to T1 and round the arc to T2; the
+ * walk's right edge (the kerb face, side -1) is the same line, its left edge
+ * the pavement's and the sidewalk's outer edges. Points are [x, z, v], v the
+ * distance along the kerb.
+ */
+function mkKerbReturn(cor, o) {
+  const R = o.radius;
+  const side = o.side;
+  const ov = o.overlap;
+  // Distance beyond the carriageway edge on the street's side (negative on it).
+  const marginAt = (x, z) => {
+    const near = mkNearest(cor, x, z);
+    if (!near) return NaN;
+    return near.side === side ? near.d - near.w : -near.d - near.w;
+  };
+  const latAt = (x, z) => (x - o.ex) * o.nx + (z - o.ez) * o.nz;
+  // The centre: R from the street's edge, R beyond the carriageway edge.
+  const centre = (t) => [o.ex + o.dx * t + o.nx * R, o.ez + o.dz * t + o.nz * R];
+  const fC = (t) => {
+    const c = centre(t);
+    return marginAt(c[0], c[1]) - R;
+  };
+  let t0 = -2;
+  let f0 = fC(t0);
+  if (!(f0 < 0)) return null;
+  let t1 = t0;
+  let f1 = f0;
+  while (f1 < 0 && t1 < 40) {
+    t0 = t1;
+    f0 = f1;
+    t1 += 0.5;
+    f1 = fC(t1);
+    if (!(f1 === f1)) return null;
+  }
+  if (!(f1 >= 0)) return null;
+  const tc = f1 === 0 ? t1 : mkSolve(fC, t0, t1, f0, f1);
+  if (!(tc === tc)) return null;
+  const [cx, cz] = centre(tc);
+  const nearC = mkNearest(cor, cx, cz);
+  if (!nearC || nearC.side !== side) return null;
+  const dC = Math.hypot(cx - nearC.qx, cz - nearC.qz) || 1;
+  const x1 = cx + ((nearC.qx - cx) * R) / dC;
+  const z1 = cz + ((nearC.qz - cz) * R) / dC;
+  const x2 = cx - o.nx * R;
+  const z2 = cz - o.nz * R;
+  const kT = nearC.k;
+  const outerW = nearC.outer;
+  if (!(R > outerW) || !(R > o.walk)) return null;
+  // The kit stops at the road sample beyond T1, away from the street: the
+  // corner lies toward +k when the edge's normal runs with the road.
+  const S = MK_LIMITS.samples;
+  const iq = Math.max(0, Math.min(cor.samples - 1, Math.round(kT * S)));
+  const dirK = o.nx * cor.snz[iq] - o.nz * cor.snx[iq] > 0 ? 1 : -1;
+  const vS = kT * S;
+  const rS = Math.round(vS);
+  const kS = (Math.abs(vS - rS) < 1e-3 ? rS : dirK > 0 ? Math.ceil(vS) : Math.floor(vS)) / S;
+  // One ray from C through the arc point at angle phi: its point A, how far
+  // beyond A the fill reaches (to the carriageway overlap or the street's
+  // edge, whichever comes first) and how far toward C the corner's paving
+  // reaches (out of the pavement and out of the sidewalk, whichever is later).
+  const ray = (phi) => {
+    const ux = Math.cos(phi);
+    const uz = Math.sin(phi);
+    const ax = cx + R * ux;
+    const az = cz + R * uz;
+    const lat = latAt(ax, az);
+    const un = ux * o.nx + uz * o.nz;
+    const se = un < -1e-9 ? Math.max(0, -lat / un) : Infinity;
+    const top = Math.min(se, R + ov + 2);
+    const g = (s) => marginAt(ax + s * ux, az + s * uz) + ov;
+    const g0 = g(0);
+    const gt = g(top);
+    let sm = Infinity;
+    if (g0 <= 0) sm = 0;
+    else if (gt <= 0) sm = mkSolve(g, 0, top, g0, gt);
+    const fillS = Math.min(se, sm);
+    const h = (s) => marginAt(ax - s * ux, az - s * uz) - outerW;
+    const h0 = h(0);
+    const hR = h(R);
+    const sk = h0 >= 0 ? 0 : hR > 0 ? mkSolve(h, 0, R, h0, hR) : R;
+    const sw = lat >= o.walk ? 0 : -un > 1e-9 ? (o.walk - lat) / -un : R;
+    const walkS = Math.min(R, Math.max(sk, sw));
+    return { ax, az, ux, uz, fillS: fillS === Infinity ? 0 : fillS, walkS, fillE: se <= sm, walkK: sk >= sw };
+  };
+  const a1 = Math.atan2(z1 - cz, x1 - cx);
+  let da = Math.atan2(z2 - cz, x2 - cx) - a1;
+  if (da > Math.PI) da -= Math.PI * 2;
+  if (da < -Math.PI) da += Math.PI * 2;
+  const n = Math.max(6, Math.ceil((Math.abs(da) * R) / MK_LIMITS.returnStep));
+  const phis = [];
+  for (let i = 0; i <= n; i++) phis.push(a1 + (da * i) / n);
+  let rays = phis.map(ray);
+  if (rays.some((r) => !(r.fillS === r.fillS) || !(r.walkS === r.walkS))) return null;
+  // Where the outer edges turn a corner between two rays, a ray through it.
+  const extra = [];
+  for (let i = 0; i < n; i++) {
+    for (const key of ['fillE', 'walkK']) {
+      if (rays[i][key] === rays[i + 1][key]) continue;
+      let lo = phis[i];
+      let hi = phis[i + 1];
+      for (let it = 0; it < 40; it++) {
+        const mid = (lo + hi) / 2;
+        if (ray(mid)[key] === rays[i][key]) lo = mid;
+        else hi = mid;
+      }
+      extra.push((lo + hi) / 2);
+    }
+  }
+  if (extra.length) {
+    const all = phis.concat(extra);
+    all.sort((p, q) => (da > 0 ? p - q : q - p));
+    rays = all.map(ray);
+  }
+  const fl = [];
+  const fr = [];
+  const wl = [];
+  const wr = [];
+  let v = 0;
+  let px = null;
+  let pz = null;
+  const add = (ix, iz, fx, fz, wx, wz) => {
+    if (px !== null) v += Math.hypot(ix - px, iz - pz);
+    px = ix;
+    pz = iz;
+    fl.push(ix, iz, v);
+    fr.push(fx, fz, v);
+    wr.push(ix, iz, v);
+    wl.push(wx, wz, v);
+  };
+  // Along the kerb from the kit's end to T1 (none when T1 is on a sample).
+  if (Math.abs(kS - kT) > 1e-6) {
+    const k = mkKerbPoint(cor, kS, side, 0);
+    const f = mkKerbPoint(cor, kS, side, -ov);
+    const w = mkKerbPoint(cor, kS, side, k.road.outer);
+    add(k.x, k.z, f.x, f.z, w.x, w.z);
+  }
+  for (const r of rays) {
+    add(r.ax, r.az, r.ax + r.fillS * r.ux, r.az + r.fillS * r.uz, r.ax - r.walkS * r.ux, r.az - r.walkS * r.uz);
+  }
+  return {
+    kT,
+    kS,
+    x1,
+    z1,
+    x2,
+    z2,
+    cx,
+    cz,
+    fill: { left: fl, right: fr },
+    walk: { side: -1, left: wl, right: wr, corner: true },
+  };
+}
+
+/** Polyline [x, z, v, ...] without its points before the line through (x, z) across unit d, near it; null if it never crosses. */
+function mkClipStart(list, x, z, dx, dz, reach) {
+  const n = list.length / 3;
+  const ahead = (i) => (list[3 * i] - x) * dx + (list[3 * i + 1] - z) * dz;
+  const near = (i) => Math.hypot(list[3 * i] - x, list[3 * i + 1] - z) < reach;
+  let i0 = 0;
+  while (i0 < n && near(i0) && ahead(i0) < 0) i0++;
+  if (i0 === 0) return list.slice();
+  if (i0 >= n) return null;
+  const a = ahead(i0 - 1);
+  const b = ahead(i0);
+  const t = a === b ? 0 : a / (a - b);
+  const p = 3 * (i0 - 1);
+  const q = 3 * i0;
+  const out = [list[p] + t * (list[q] - list[p]), list[p + 1] + t * (list[q + 1] - list[p + 1]), list[p + 2] + t * (list[q + 2] - list[p + 2])];
+  return out.concat(list.slice(q));
+}
+
+/** The same at the polyline's end. */
+function mkClipEnd(list, x, z, dx, dz, reach) {
+  const rev = [];
+  for (let i = list.length - 3; i >= 0; i -= 3) rev.push(list[i], list[i + 1], list[i + 2]);
+  const c = mkClipStart(rev, x, z, dx, dz, reach);
+  if (!c) return null;
+  const out = [];
+  for (let i = c.length - 3; i >= 0; i -= 3) out.push(c[i], c[i + 1], c[i + 2]);
+  return out;
+}
+
+/**
+ * Kerb returns at every mouth of street st (mkPlanStreet's), radius R: the
+ * mouth's gap runs from one corner's kS to the other's, the fills join the
+ * street's pieces (marked corner: true) and the corners its walks, and its
+ * sidewalks start at T2. A mouth whose corners do not both fit keeps its
+ * square gap. Returns the number of corners added.
+ */
+function mkStreetReturns(cor, st, R) {
+  const L = MK_LIMITS;
+  let added = 0;
+  const reach = R + L.sideWalk + 8;
+  const fills = [];
+  const corners = [];
+  for (const p of st.pieces) {
+    for (const m of p.mouths) {
+      const head = m.end === 'head';
+      const pick = (list, j) => {
+        const n = list.length / 3;
+        const i = head ? Math.min(j, n - 1) : Math.max(0, n - 1 - j);
+        return [list[3 * i], list[3 * i + 1]];
+      };
+      // Each edge's end on the carriageway, and its direction away from the road.
+      const el = pick(p.left, 0);
+      const er = pick(p.right, 0);
+      const dirOf = (list, e) => {
+        for (let j = 1; j < list.length / 3; j++) {
+          const q = pick(list, j);
+          const l = Math.hypot(q[0] - e[0], q[1] - e[1]);
+          if (l >= 4) return [(q[0] - e[0]) / l, (q[1] - e[1]) / l];
+        }
+        return null;
+      };
+      const dl = dirOf(p.left, el);
+      const dr = dirOf(p.right, er);
+      if (!dl || !dr) continue;
+      let dx = dl[0] + dr[0];
+      let dz = dl[1] + dr[1];
+      const dlen = Math.hypot(dx, dz) || 1;
+      dx /= dlen;
+      dz /= dlen;
+      // Normal of the left edge away from the street: from the right edge, across d.
+      let nx = el[0] - er[0];
+      let nz = el[1] - er[1];
+      const along = nx * dx + nz * dz;
+      nx -= along * dx;
+      nz -= along * dz;
+      const nlen = Math.hypot(nx, nz);
+      if (!(nlen > 1e-6)) continue;
+      nx /= nlen;
+      nz /= nlen;
+      const base = { dx, dz, side: m.side, radius: R, walk: L.sideWalk, overlap: L.mouthOverlap };
+      const rl = mkKerbReturn(cor, Object.assign({ ex: el[0], ez: el[1], nx, nz }, base));
+      const rr = mkKerbReturn(cor, Object.assign({ ex: er[0], ez: er[1], nx: -nx, nz: -nz }, base));
+      if (!rl || !rr) continue;
+      // The street's sidewalks start at T2 (walk side -1 is on the street's left).
+      const clipped = [];
+      let ok = true;
+      for (const w of st.walks) {
+        const r = w.side < 0 ? rl : rr;
+        const clip = head ? mkClipStart : mkClipEnd;
+        const left = clip(w.left, r.x2, r.z2, dx, dz, reach);
+        const right = clip(w.right, r.x2, r.z2, dx, dz, reach);
+        if (!left || !right || left.length !== right.length) {
+          ok = false;
+          break;
+        }
+        clipped.push({ side: w.side, left, right });
+      }
+      if (!ok) continue;
+      st.walks = clipped;
+      m.k0 = Math.min(rl.kS, rr.kS);
+      m.k1 = Math.max(rl.kS, rr.kS);
+      for (const r of [rl, rr]) {
+        fills.push({ left: r.fill.left, right: r.fill.right, mouths: [], corner: true });
+        corners.push(r.walk);
+        added += 1;
+      }
+    }
+  }
+  for (const f of fills) st.pieces.push(f);
+  for (const w of corners) st.walks.push(w);
+  return added;
+}
+
 // --- the plan ---------------------------------------------------------------------
 
 /**
  * Plan the map scenery of a decoded world pack (pack.js decodeWorldPack's
  * `world`) along corridor `cor` (mkCorridor).
  *
- * opts: { skipEdges: Set or array of edge ids the road follows, chunkNodes }
+ * opts: { skipEdges: Set or array of edge ids the road follows, chunkNodes,
+ * kerbReturn: radius (m) of kerb returns at the mouths (mkKerbReturn; absent
+ * or 0, square gaps, as map worlds have; stats.returns counts the corners) }
  * Returns { version, buildings, streets, gaps: { left: [[k0, k1]], right },
  * chunks: Map(c -> { buildings: [index], streets: [index], k1 }), chunkNodes,
  * dropped, stats }. Buildings and streets carry k (nearest node), k0 and k1
@@ -3966,9 +4627,12 @@ function mkPlanMap(world, cor, opts) {
     if (cand) cands.push(cand);
   }
   const onStreet = mkStreetGrid(cands);
+  const R = typeof o.kerbReturn === 'number' && o.kerbReturn > 0 ? o.kerbReturn : 0;
+  if (R) stats.returns = 0;
   for (const cand of cands) {
     const st = mkPlanStreet(cor, cand, onStreet, stats);
     if (!st) continue;
+    if (R) stats.returns += mkStreetReturns(cor, st, R);
     streets.push(st);
     stats.pieces += st.pieces.length;
     stats.walks += st.walks.length;
@@ -4076,6 +4740,56 @@ const MK_ATLAS = Object.freeze({
     garage: 13,
   }),
 });
+
+/**
+ * Windows of the atlas bands that have any (WP19): the panes of one repeat
+ * as [x, y, w, h] in canvas px (x from the atlas's left edge, y from the
+ * band's top), which of them are lit at night (1), and the step in bays by
+ * which a storey's facade may be shifted (2 where shutters or windows repeat
+ * every other bay). The painter (atlas.js) draws exactly these panes and lit
+ * windows; mkBuildingArrays counts the panes a facade shows and the lit ones.
+ * Every storey is shifted by whole bays (mkStoreyShift), so a lit pattern
+ * does not repeat floor after floor and windows stay one above another.
+ */
+const MK_WINDOWS = Object.freeze(mkWindowSpec());
+
+function mkWindowSpec() {
+  const B = MK_ATLAS.bands;
+  const bay = MK_ATLAS.width / MK_ATLAS.bays;
+  const per = (f) => {
+    const out = [];
+    for (let b = 0; b < MK_ATLAS.bays; b++) for (const p of f(b)) out.push(Object.freeze(p));
+    return out;
+  };
+  const spec = (panes, lit, step) => Object.freeze({ panes: Object.freeze(panes), lit: Object.freeze(lit), step });
+  const out = {};
+  out[B.plasterA] = spec(per((b) => [[b * bay + 40, 14, 48, 32]]), [1, 1, 0, 0], 1);
+  out[B.plasterB] = spec(per((b) => [[b * bay + 18, 14, 34, 32], [b * bay + 76, 14, 34, 32]]), [1, 1, 0, 1, 0, 0, 1, 0], 1);
+  out[B.oldTown] = spec(per((b) => [[b * bay + 46, 10, 36, 40]]), [0, 1, 1, 0], 2);
+  out[B.brick] = spec(per((b) => [[b * bay + 40, 14, 48, 32]]), [1, 0, 1, 0], 1);
+  out[B.shop] = spec(per((b) => [[b * bay + 8, 18, 112, 40]]), [1, 1, 0, 1], 1);
+  const office = [];
+  for (let i = 0; i < MK_ATLAS.bays * 4; i++) office.push(Object.freeze([i * 32 + 2, 16, 28, 30]));
+  out[B.office] = spec(office, [1, 1, 1, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 0, 0], 1);
+  out[B.industrial] = spec([0, 2].map((b) => Object.freeze([b * bay + 40, 10, 64, 14])), [1, 0], 2);
+  out[B.house] = spec(per((b) => [[b * bay + 46, 16, 36, 28]]), [1, 0, 0, 1], 2);
+  out[B.door] = spec([0, 2, 3].map((b) => Object.freeze([b * bay + 40, 16, 48, 30])), [1, 0, 1], 1);
+  out[B.church] = spec(per((b) => [[b * bay + 48, 14, 32, 40]]), [0, 1, 0, 0], 1);
+  return out;
+}
+
+/**
+ * Whole bays (0 .. bays - 1, a multiple of `step`) by which storey `s` of the
+ * building with hash `h` shifts its facade: a fixed function of both.
+ */
+function mkStoreyShift(h, s, step) {
+  let x = ((h >>> 0) ^ Math.imul(s + 1, 0x9e3779b1)) >>> 0;
+  x = Math.imul(x ^ (x >>> 16), 0x85ebca6b) >>> 0;
+  x = (x ^ (x >>> 13)) >>> 0;
+  const st = Math.max(1, step || 1);
+  const n = Math.max(1, Math.floor(MK_ATLAS.bays / st));
+  return (x % n) * st;
+}
 
 /** v range [bottom, top] of atlas band `i` (three.js flips canvas rows: v = 1 is row 0). */
 function mkBandV(i) {
@@ -4204,10 +4918,31 @@ function mkRingArea2(r) {
 // --- buildings ----------------------------------------------------------------------
 
 /**
- * Walls of one ring. `facing` +1 for an outer ring (walls face away from
- * its inside), -1 for a courtyard (walls face into it).
+ * Panes of band spec `w` whose centres a wall shows between u = ua and ub
+ * (repeats): { panes, lit }.
  */
-function mkWalls(out, ring, facing, bands, ox, oz, u0, colour) {
+function mkCountPanes(w, ua, ub) {
+  let panes = 0;
+  let lit = 0;
+  for (let i = 0; i < w.panes.length; i++) {
+    const p = w.panes[i];
+    const uc = (p[0] + p[2] / 2) / MK_ATLAS.width;
+    // Centres at uc + n for every integer n in [ua, ub).
+    const n = Math.ceil(ub - uc) - Math.ceil(ua - uc);
+    if (n > 0) {
+      panes += n;
+      if (w.lit[i]) lit += n;
+    }
+  }
+  return { panes, lit };
+}
+
+/**
+ * Walls of one ring. `facing` +1 for an outer ring (walls face away from
+ * its inside), -1 for a courtyard (walls face into it). Each band may shift
+ * its u (`band.shift`, repeats) and count its windows into `windows`.
+ */
+function mkWalls(out, ring, facing, bands, ox, oz, u0, colour, windows) {
   const n = ring.length >> 1;
   const away = mkRingArea2(ring) < 0 ? 1 : -1;
   let s = u0 * MK_ATLAS.repeat;
@@ -4229,11 +4964,18 @@ function mkWalls(out, ring, facing, bands, ox, oz, u0, colour) {
     for (const band of bands) {
       const v = mkBandV(band.band);
       const c = mkGain(band.colour || colour);
-      const a0 = mkVert(out, ax, band.y0, az, nrm, c, ua, v[0]);
-      const b0 = mkVert(out, bx, band.y0, bz, nrm, c, ub, v[0]);
-      const b1 = mkVert(out, bx, band.y1, bz, nrm, c, ub, v[1]);
-      const a1 = mkVert(out, ax, band.y1, az, nrm, c, ua, v[1]);
+      const sh = band.shift || 0;
+      const a0 = mkVert(out, ax, band.y0, az, nrm, c, ua + sh, v[0]);
+      const b0 = mkVert(out, bx, band.y0, bz, nrm, c, ub + sh, v[0]);
+      const b1 = mkVert(out, bx, band.y1, bz, nrm, c, ub + sh, v[1]);
+      const a1 = mkVert(out, ax, band.y1, az, nrm, c, ua + sh, v[1]);
       mkQuad(out, a0, b0, b1, a1, nrm);
+      const w = windows && MK_WINDOWS[band.band];
+      if (w && band.windows !== false) {
+        const n = mkCountPanes(w, ua + sh, ub + sh);
+        windows.panes += n.panes;
+        windows.lit += n.lit;
+      }
     }
     s += len;
   }
@@ -4349,13 +5091,16 @@ function mkPitchedRoof(out, b, kind, eave, ox, oz, style, gableColour) {
 /**
  * Append one building to `out`.
  * b: a plan building (plan.js); ground: { base, low } — the ground under its
- * footprint (highest and lowest point, m); opts: { originX, originZ }.
- * Returns the number of triangles added.
+ * footprint (highest and lowest point, m); opts: { originX, originZ,
+ * windows } with `windows` an optional { panes, lit } the building's window
+ * panes are added to (MK_WINDOWS: every pane its facades show, and the ones
+ * lit at night). Returns the number of triangles added.
  */
 function mkBuildingArrays(out, b, ground, opts) {
   const o = opts || {};
   const ox = o.originX || 0;
   const oz = o.originZ || 0;
+  const windows = o.windows && typeof o.windows === 'object' ? o.windows : null;
   const tri0 = out.indices.length;
   const style = mkBuildingStyle(b);
   const base = ground.base;
@@ -4366,10 +5111,14 @@ function mkBuildingArrays(out, b, ground, opts) {
   const fh = (top - plinthTop) / storeys;
   const bands = [{ band: MK_ATLAS.bands.plain, y0: low - 0.6, y1: plinthTop, colour: MK_COLOURS.plinth }];
   for (let s = 0; s < storeys; s++) {
-    bands.push({ band: s === 0 ? style.ground : style.upper, y0: plinthTop + s * fh, y1: plinthTop + (s + 1) * fh });
+    const band = s === 0 ? style.ground : style.upper;
+    const w = MK_WINDOWS[band];
+    // Whole bays, so windows stay one above another (MK_WINDOWS).
+    const shift = w ? mkStoreyShift(b.form.hash >>> 0, s, w.step) / MK_ATLAS.bays : 0;
+    bands.push({ band, y0: plinthTop + s * fh, y1: plinthTop + (s + 1) * fh, shift });
   }
-  mkWalls(out, b.outer, 1, bands, ox, oz, style.u0, style.colour);
-  for (const h of b.holes || []) mkWalls(out, h, -1, bands, ox, oz, style.u0, style.colour);
+  mkWalls(out, b.outer, 1, bands, ox, oz, style.u0, style.colour, windows);
+  for (const h of b.holes || []) mkWalls(out, h, -1, bands, ox, oz, style.u0, style.colour, windows);
   let pitched = false;
   if (b.form.roof === 'gabled' || b.form.roof === 'hipped') {
     pitched = mkPitchedRoof(out, b, b.form.roof, top, ox, oz, style, style.colour);
@@ -4589,7 +5338,8 @@ function mkWalkQuad(out, a, b, c, d, n) {
 //
 // A stub's street and sidewalks are planned by mkPlanMap (mapkit/plan.js) as
 // a side street, so its mouth is cut into the collector's kerb exactly like a
-// map world's junction (gapAt); the turning circle is a fan of the same
+// map world's junction (gapAt), with kerb returns of 6 m radius at its two
+// corners (mkPlanMap's kerbReturn); the turning circle is a fan of the same
 // ribbon, and its sidewalk a ring.
 //
 // Frame: node 0 at x = z = 0, heading a = π / 2 (the corridor's own frame;
@@ -4603,8 +5353,8 @@ function mkWalkQuad(out, a, b, c, d, n) {
 
 
 
-/** Bump when a seed's chunks change. */
-const SUBURB_PLAN_VERSION = 1;
+/** Bump when a seed's chunks change (2: kerb returns at the stubs' mouths). */
+const SUBURB_PLAN_VERSION = 2;
 
 /** Nodes per chunk. */
 const SUBURB_CHUNK = 16;
@@ -4651,6 +5401,8 @@ const SUBURB_RULES = Object.freeze({
     halfWidth: 3,
     bulb: 9,
     walk: 2,
+    // Radius of the kerb returns at the mouth (m; mkKerbReturn).
+    returnRadius: 6,
     // Same-side and any-side spacing of junctions (nodes); metres between
     // two stubs' axes.
     spacing: 8,
@@ -5024,10 +5776,13 @@ function createSuburbPlan(opts) {
       }
       if (!g) return null;
       const edge = { id: 'sb' + c, cls: 'residential', geom: [g.px * 10, g.pz * 10, g.cx * 10, g.cz * 10], lanesF: 1, lanesB: 1, laneW: S.halfWidth * 10 };
-      const planned = mkPlanMap({ areas: { buildings: [] }, network: { edges: [edge] } }, cor, { chunkNodes: CN });
+      const planned = mkPlanMap({ areas: { buildings: [] }, network: { edges: [edge] } }, cor, { chunkNodes: CN, kerbReturn: S.returnRadius });
       const st = planned.streets[0];
-      // One ribbon from the road to the circle, its mouth at the road end.
-      if (!st || st.pieces.length !== 1 || st.pieces[0].mouths.length !== 1 || st.pieces[0].mouths[0].end !== 'head') return null;
+      const ribbons = st ? st.pieces.filter((p) => !p.corner) : [];
+      const corners = st ? st.pieces.filter((p) => p.corner) : [];
+      // One ribbon from the road to the circle, its mouth at the road end,
+      // with a kerb return either side.
+      if (!st || ribbons.length !== 1 || ribbons[0].mouths.length !== 1 || ribbons[0].mouths[0].end !== 'head' || corners.length !== 2) return null;
       const bulb = bulbParts(g);
       const shift = (list) => list.map((iv) => [iv[0] + cor.k0, iv[1] + cor.k0]);
       const street = {
@@ -5038,7 +5793,7 @@ function createSuburbPlan(opts) {
         lanes: st.lanes,
         oneway: false,
         marked: false,
-        pieces: [st.pieces[0], bulb.piece],
+        pieces: [ribbons[0], bulb.piece].concat(corners.map((p) => ({ left: p.left, right: p.right, mouths: [], corner: true }))),
         walks: st.walks.concat([bulb.walk]),
         k: r.k,
         k0: st.k0 + cor.k0,
@@ -5420,6 +6175,1078 @@ function createSuburbPlan(opts) {
 }
 
 
+/* --- plan.js --- */
+// Urban plan (worlds-plan.md §4.10, WP19): the street wall, cross streets and
+// corner plazas of an urban world, chunk by chunk, as a pure function of the
+// seed.
+//
+// The road (synth/urban.js) walks a lattice of blocks, and its four-node
+// corners land it back on the lattice, so the plan lays everything out on the
+// lattice and then moves each piece by the live road's drift off the lattice
+// at the piece's anchor node (D, under a millimetre per node and about a metre
+// per 100 km, all of it from quantised steers). Everything is axis-aligned
+// except the corners. What lines the road:
+//
+//   street wall   on both sides of every leg, buildings 10-24 m wide, 12-18 m
+//                 deep and 3-6 storeys, abutting, their fronts F = w + kit
+//                 outer + 0.4 m from the centre line (the clearance rule asks
+//                 for w + outer + 0.3). A leg's wall runs from corner to corner
+//                 and stops 5 m (a cross street's half-width and sidewalk)
+//                 either side of a cross street's axis; the buildings beside a
+//                 cross street are 18 m deep, so its own wall starts behind
+//                 them.
+//   corners       the inside of a turn gets one building 24 m deep with its
+//                 street corner chamfered (u - v <= 31 m in the corner's
+//                 frame: u toward the turn, v along the incoming leg, origin
+//                 the lattice point) to clear the corner's fillet; on the
+//                 outside the incoming leg's wall runs on, its last building
+//                 18 m deep, to meet the outgoing leg's
+//   paving        between the street kit's pavement (w + outer) and the
+//                 facades, both sides, except at cross streets: a 0.4 m strip
+//                 along the legs, and the corner plazas the fillet leaves
+//   cross streets where the road goes straight over a lattice line, a 6 m
+//                 street with 2 m sidewalks one block long to each side, cut
+//                 into the kit's kerb (gapAt) like a map world's side street.
+//                 Its corners are kerb returns of 4 m radius (mkKerbReturn):
+//                 the kerb turns the corner on an arc, asphalt fills the old
+//                 square corner and a paved corner joins the road's pavement
+//                 to the street's sidewalk; the kit's gap runs 7 m either
+//                 side of the street's axis, which lands on road samples.
+//                 Each lattice edge is drawn once, by the earlier crossing. An
+//                 edge whose far end is another straight crossing joins the
+//                 two; one whose far end is a corner of the road is not drawn;
+//                 any other ends at a sidewalk across it and a closing
+//                 building (a dead end, claimed by the first edge to reach
+//                 it). A cross street's own wall lines both its sides.
+//
+// The lattice's spacing keeps all of this apart by construction: columns are
+// at least 60 m apart and rows 80 m, and nothing reaches more than 24 m from
+// the axis of the street it lines (tests check it over long roads). Every
+// footprint is also checked against the live road by the clearance rule
+// (mkClearance; stats.violations).
+//
+// Chunks: a building belongs to the chunk of its anchor node (the road node
+// level with it; a cross street's items to its crossing), and a chunk's
+// paving to its own nodes. Which cross streets exist is decided crossing by
+// crossing in the road's order, once, so chunk c is the same whichever chunk
+// is asked for first, on every load; hash(c) is the acceptance check.
+//
+// Frame: node 0 at x = z = 0 heading +z (the corridor's own frame; the
+// runtime moves the chunks onto the live road). Node normals point to the
+// driver's right; side +1 is that side, -1 the left.
+//
+// Bundled into static/js/world.js (its imports are stripped there): top-level
+// names other than the exports carry the UB_ / ub prefix.
+
+
+
+
+
+
+/** Bump when a seed's chunks change. */
+const URBAN_PLAN_VERSION = 1;
+
+/** Nodes per chunk. */
+const URBAN_CHUNK = 16;
+const URBAN_PLAN_RULES = Object.freeze({
+  // Road nodes replayed either side of a chunk (its corridor window).
+  window: 64,
+  // Facades beyond the pavement's outer edge (m).
+  facadeGap: 0.4,
+  wall: Object.freeze({
+    width: Object.freeze([10, 24]),
+    depth: Object.freeze([12, 18]),
+    storeys: Object.freeze([3, 6]),
+    // Share of office buildings (glass upper floors), and of pitched roofs.
+    office: 0.12,
+    gabled: 0.25,
+  }),
+  // Depth of the buildings beside a cross street's mouth.
+  mouthDepth: 18,
+  // The inside-corner building and its chamfer; the outside corner's last building.
+  inside: Object.freeze({ depth: 24, chamfer: 31 }),
+  outside: Object.freeze({ depth: 18 }),
+  // Cross streets: half-width, sidewalk, centre-line step, kerb return
+  // radius (m; halfWidth + radius is an odd number of metres, so the kit's
+  // gap ends on a road sample: crossings fall halfway between nodes), and the
+  // most road nodes between the two crossings a cross street joins.
+  cross: Object.freeze({ halfWidth: 3, walk: 2, step: 5, radius: 4, reach: 100 }),
+  // A dead end's closing buildings.
+  closing: Object.freeze({ depth: Object.freeze([12, 16]), storeys: Object.freeze([4, 6]) }),
+  // The first leg's wall starts this far behind node 0 (m).
+  start: -20,
+  // Top of the paving above the ground the map layer lifts it from (with the
+  // layer's 0.03 m lift, the street kit's 0.12 m pavement height).
+  paveKerb: 0.09,
+});
+
+// The engine recurrence (recurrence.js), restated: no imports of it here.
+const UB_RL = 0.463;
+const UB_LEG = 5;
+// Pose cache stride (nodes) and cache sizes (chunks, legs).
+const UB_POSE_STRIDE = 64;
+const UB_KEEP = 48;
+const UB_DIR = Object.freeze({ N: Object.freeze([0, 1]), E: Object.freeze([1, 0]), W: Object.freeze([-1, 0]) });
+
+function ubWrap(a) {
+  if (a < -Math.PI) return a + Math.PI * 2;
+  if (a > Math.PI) return a - Math.PI * 2;
+  return a;
+}
+
+/** A small least-recently-used cache. */
+function ubCache(limit) {
+  const map = new Map();
+  return {
+    get(key, make) {
+      if (map.has(key)) {
+        const v = map.get(key);
+        map.delete(key);
+        map.set(key, v);
+        return v;
+      }
+      const v = make();
+      map.set(key, v);
+      if (map.size > limit) map.delete(map.keys().next().value);
+      return v;
+    },
+    size: () => map.size,
+  };
+}
+
+/** Widths of the buildings filling a run of `len` metres (all within [lo, hi] when len >= lo). */
+function ubFill(len, lo, hi, rng) {
+  const out = [];
+  let left = len;
+  while (left > 1e-6) {
+    if (left <= hi) {
+      if (left >= lo || !out.length) {
+        out.push(left);
+      } else {
+        // Too short for a building: share it with the one before.
+        const sum = out.pop() + left;
+        if (sum <= hi) out.push(sum);
+        else out.push(sum / 2, sum / 2);
+      }
+      break;
+    }
+    const w = Math.round((lo + rng.next() * (hi - lo)) * 2) / 2;
+    if (left - w < lo) {
+      out.push(left / 2, left / 2);
+      break;
+    }
+    out.push(w);
+    left -= w;
+  }
+  return out;
+}
+
+/** Two triangles per quad, a fan otherwise (convex rings), as mkBuildingArrays reads them. */
+function ubTris(ring) {
+  const out = [];
+  const n = ring.length >> 1;
+  for (let i = 1; i + 1 < n; i++) out.push(ring[0], ring[1], ring[2 * i], ring[2 * i + 1], ring[2 * i + 2], ring[2 * i + 3]);
+  return out;
+}
+
+function ubArea(ring) {
+  const n = ring.length >> 1;
+  let s = 0;
+  for (let i = 0; i < n; i++) {
+    const j = i + 1 === n ? 0 : i + 1;
+    s += ring[2 * i] * ring[2 * j + 1] - ring[2 * j] * ring[2 * i + 1];
+  }
+  return Math.abs(s) / 2;
+}
+
+// --- the plan ---------------------------------------------------------------------------
+
+/**
+ * Urban plan of a seed. opts: {
+ *   seed        the scene seed (string)
+ *   steerAt(k)  steer that creates node k + 1 (the urban corridor's)
+ *   widthAt(k)  carriageway half-width at integer node k (m)
+ *   outerAt(k)  street kit pavement beyond it at node k (m)
+ *   walk        the urban walk of the seed (createUrbanWalk; made here if absent)
+ * }
+ * Returns { version, seed, chunkNodes, reach, rules, walk, poseAt(k),
+ * driftAt(k), chunk(c), gapAt(side, k), hash(c), stats() } (`reach`: no
+ * chunk's k1 lies more nodes past its first node). chunk(c) is { c, k0, k1, buildings,
+ * streets, gaps: { left, right }, paves, stats } with buildings and streets in
+ * mkPlanMap's shapes (mesh.js builds both), or null for c < 0. `paves` are
+ * the cross streets' paving as segments { px, pz, qx, qz, r } (the runtime
+ * keeps grass off them).
+ */
+function createUrbanPlan(opts) {
+  const R = URBAN_PLAN_RULES;
+  const CN = URBAN_CHUNK;
+  const seed = String(opts.seed);
+  const steerAt = opts.steerAt;
+  const walk = opts.walk || createUrbanWalk(createSynthRng(seed, URBAN_STREAM));
+  const widthAt = (k) => {
+    const w = opts.widthAt ? opts.widthAt(k) : null;
+    return typeof w === 'number' && isFinite(w) && w > 0 ? w : 3.25;
+  };
+  const outerAt = (k) => {
+    const o = opts.outerAt ? opts.outerAt(k) : null;
+    return typeof o === 'number' && isFinite(o) && o > 0 ? o : 0;
+  };
+  const C = R.cross;
+  const Fc = C.halfWidth + C.walk;
+  // The kit's gap at a cross street's mouth, either side of its axis (nodes).
+  const G = (C.halfWidth + C.radius) / 10;
+  const totals = { chunks: 0, ms: 0, corridors: 0, returns: 0, failed: 0 };
+
+  // --- the live road: poses and the drift D = live - lattice ---
+  const starts = [{ x: 0, z: 0, a: Math.PI / 2 }];
+  function step(p, k) {
+    let bT = steerAt(k);
+    if (typeof bT !== 'number' || !isFinite(bT)) bT = 0;
+    // stepNode, operation for operation.
+    const na = ubWrap(p.a - bT * UB_RL);
+    const cx = Math.cos(p.a) * UB_LEG + p.x;
+    const cz = Math.sin(p.a) * UB_LEG + p.z;
+    return { x: Math.cos(na) * UB_LEG + cx, z: Math.sin(na) * UB_LEG + cz, a: na };
+  }
+  function poseAt(k) {
+    const kk = Math.max(0, Math.floor(k));
+    const s = Math.floor(kk / UB_POSE_STRIDE);
+    while (starts.length <= s) {
+      let p = starts[starts.length - 1];
+      const k0 = (starts.length - 1) * UB_POSE_STRIDE;
+      for (let j = 0; j < UB_POSE_STRIDE; j++) p = step(p, k0 + j);
+      starts.push(p);
+    }
+    let p = starts[s];
+    for (let j = s * UB_POSE_STRIDE; j < kk; j++) p = step(p, j);
+    return { i: kk, x: p.x, z: p.z, a: p.a };
+  }
+  const drifts = ubCache(1024);
+  /** Drift of the live road off the lattice at node k (rounded to a whole node). */
+  function driftAt(k) {
+    const kk = Math.max(0, Math.round(k));
+    return drifts.get(kk, () => {
+      const p = poseAt(kk);
+      const q = walk.idealAt(kk);
+      return [p.x - q.x, p.z - q.z];
+    });
+  }
+
+  // --- cross streets: decided crossing by crossing, in order ---
+  const pieces = walk.pieces();
+  const piece = (n) => {
+    while (pieces.length <= n) walk.ensureNode(pieces.length ? pieces[pieces.length - 1].kEnd + 1 : 0);
+    return pieces[n];
+  };
+  const edges = new Map();
+  const claims = new Set();
+  // Per straight piece: { l, r } the edges on the driver's left and right (or null).
+  const sides = [];
+  const nodeKey = (i, j) => (i + 1048576) * 2097152 + (j + 1);
+  const counts = { through: 0, dead: 0, corner: 0, claimed: 0 };
+
+  function edgeFor(p, side, fi, fj, axis) {
+    if (fj < 0) return null;
+    const north = p.dir === 'N';
+    const ai = north ? p.line : p.at;
+    const aj = north ? p.at : p.line;
+    const key = axis + ':' + Math.min(nodeKey(ai, aj), nodeKey(fi, fj)) + ':' + Math.max(nodeKey(ai, aj), nodeKey(fi, fj));
+    const old = edges.get(key);
+    if (old) return old;
+    walk.ensureRow(fj);
+    const s = walk.site(fi, fj);
+    let far;
+    if (s) {
+      if (s.kind === 'cross' && s.axis === (axis === 'col' ? 'EW' : 'NS') && Math.abs(piece(s.n).kc - p.kc) <= C.reach) far = 'through';
+      else {
+        // A corner of the road, a crossing the other way, or one so far on
+        // the road that the street would be out of the layer's range there.
+        counts.corner += 1;
+        return null;
+      }
+    } else {
+      const ck = nodeKey(fi, fj);
+      if (claims.has(ck)) {
+        counts.claimed += 1;
+        return null;
+      }
+      claims.add(ck);
+      far = 'dead';
+    }
+    const bx = walk.colX(fi);
+    const bz = walk.rowZ(fj);
+    const L = Math.hypot(bx - p.x, bz - p.z);
+    const edge = {
+      id: 'ux' + p.n + (side < 0 ? 'l' : 'r'),
+      n: p.n,
+      side,
+      ax: p.x,
+      az: p.z,
+      bx,
+      bz,
+      ex: (bx - p.x) / L,
+      ez: (bz - p.z) / L,
+      L,
+      far,
+      kA: p.kc,
+      farPiece: s ? s.n : null,
+    };
+    counts[far] += 1;
+    edges.set(key, edge);
+    return edge;
+  }
+
+  let passed = 0;
+  /** Decide the cross streets of every piece up to n. */
+  function passTo(n) {
+    while (passed <= n) {
+      const p = piece(passed);
+      if (p.turn) sides.push(null);
+      else if (p.dir === 'N') {
+        // Heading north the driver's right is west.
+        sides.push({ r: edgeFor(p, 1, p.line - 1, p.at, 'row'), l: edgeFor(p, -1, p.line + 1, p.at, 'row') });
+      } else {
+        // Heading east the right is north; heading west, south.
+        const rj = p.dir === 'E' ? p.line + 1 : p.line - 1;
+        const lj = p.dir === 'E' ? p.line - 1 : p.line + 1;
+        sides.push({ r: edgeFor(p, 1, p.at, rj, 'col'), l: edgeFor(p, -1, p.at, lj, 'col') });
+      }
+      passed += 1;
+    }
+  }
+  const sideOf = (n) => {
+    passTo(n);
+    return sides[n];
+  };
+
+  // --- legs: from one corner (or node 0) to the next ---
+  // legFirst[n]: index of the first piece of the leg holding piece n.
+  const legFirst = [];
+  function legStartOf(n) {
+    while (legFirst.length <= n) {
+      const m = legFirst.length;
+      legFirst.push(m === 0 || piece(m - 1).turn ? m : legFirst[m - 1]);
+    }
+    return legFirst[n];
+  }
+  /** The leg whose first piece is n0: its pieces, frame and corners. */
+  function legAt(n0) {
+    let n1 = n0;
+    while (!piece(n1).turn) n1 += 1;
+    const p0 = piece(n0);
+    const d = UB_DIR[p0.dir];
+    // Along-coordinate t (increasing with travel) and the line's point at t.
+    const tOf = (x, z) => x * d[0] + z * d[1];
+    const lineX = p0.dir === 'N' ? p0.x : 0;
+    const lineZ = p0.dir === 'N' ? 0 : p0.z;
+    const at = (t) => (p0.dir === 'N' ? [lineX, t] : [t * d[0], lineZ]);
+    const prev = n0 > 0 ? piece(n0 - 1) : null;
+    const end = piece(n1);
+    return {
+      n0,
+      n1,
+      dir: p0.dir,
+      d,
+      // Driver's right.
+      nx: -d[1],
+      nz: d[0],
+      tOf,
+      at,
+      k0: p0.k0,
+      t0: tOf(p0.dir === 'N' ? p0.x : p0.from, p0.dir === 'N' ? p0.from : p0.z),
+      kLast: end.k1,
+      prev,
+      end,
+    };
+  }
+
+  /** Building record (mkPlanMap's shape) of a footprint, its anchor node and form. */
+  function building(id, ring, k, side, storeys, cls, roof) {
+    const h0 = mkHash(id);
+    return {
+      id,
+      kind: cls === 'office' ? 'office' : 'apartments',
+      cls,
+      outer: ring,
+      holes: [],
+      tris: ubTris(ring),
+      area: ubArea(ring),
+      k,
+      k0: k,
+      k1: k,
+      d: 0,
+      side,
+      profile: 'urban',
+      form: { cls, storeys, height: storeys * 3 + 0.5, source: 'synthetic', roof, hash: h0 },
+      clip: 'none',
+    };
+  }
+
+  function drawForm(rng, storeysRange) {
+    const s = storeysRange[0] + Math.floor(rng.next() * (storeysRange[1] - storeysRange[0] + 1));
+    const office = rng.next() < R.wall.office;
+    const gabled = rng.next() < R.wall.gabled;
+    return { storeys: s, cls: office ? 'office' : 'block', roof: gabled && !office ? 'gabled' : 'flat' };
+  }
+
+  // Street wall of one side of a leg: { buildings, F } (footprints in the lattice frame).
+  const walls = ubCache(UB_KEEP * 2);
+  function wallOf(n0, side) {
+    return walls.get(n0 * 2 + (side > 0 ? 1 : 0), () => {
+      const leg = legAt(n0);
+      passTo(leg.n1);
+      const w = widthAt(leg.k0);
+      const F = w + outerAt(leg.k0) + R.facadeGap;
+      const lx = side * leg.nx;
+      const lz = side * leg.nz;
+      // Stops: the corner before (or the start) and the corner after.
+      let t0;
+      if (!leg.prev) t0 = R.start;
+      else {
+        const a = UB_DIR[leg.prev.dir];
+        const ts = leg.tOf(leg.prev.x, leg.prev.z);
+        // Inside of the corner before: toward the reverse of its incoming heading.
+        t0 = -(lx * a[0] + lz * a[1]) > 0 ? ts + F + R.inside.depth : ts - F;
+      }
+      const b = UB_DIR[leg.end.turn];
+      const te = leg.tOf(leg.end.x, leg.end.z);
+      const insideEnd = lx * b[0] + lz * b[1] > 0;
+      const t1 = insideEnd ? te - F - R.inside.depth : te + F + R.outside.depth;
+      // Mouths of the cross streets on this side.
+      const cuts = [];
+      for (let n = leg.n0; n < leg.n1; n++) {
+        const s = sideOf(n);
+        const e = s && (side < 0 ? s.l : s.r);
+        if (e) cuts.push(leg.tOf(piece(n).x, piece(n).z));
+      }
+      const runs = [];
+      let a = t0;
+      for (const tc of cuts) {
+        runs.push([a, tc - Fc, false, true]);
+        a = tc + Fc;
+      }
+      runs.push([a, t1, cuts.length > 0, !insideEnd]);
+      // A run starts after a mouth when it is not the first.
+      for (let i = 1; i < runs.length; i++) runs[i][2] = true;
+      const rng = createSynthRng(seed, 'urban/wall/v1/' + n0 + '/' + side);
+      const out = [];
+      let idx = 0;
+      for (const [ra, rb, mouthBefore, deepAfter] of runs) {
+        if (!(rb - ra > 1)) continue;
+        const widths = ubFill(rb - ra, R.wall.width[0], R.wall.width[1], rng);
+        let t = ra;
+        widths.forEach((wd, i) => {
+          const f = drawForm(rng, R.wall.storeys);
+          let dep = R.wall.depth[0] + Math.round(rng.next() * (R.wall.depth[1] - R.wall.depth[0]) * 2) / 2;
+          if (i === 0 && mouthBefore) dep = R.mouthDepth;
+          if (i === widths.length - 1 && deepAfter) dep = rb === t1 && !insideEnd ? R.outside.depth : R.mouthDepth;
+          const a0 = t;
+          const a1 = t + wd;
+          t = a1;
+          const p0 = leg.at(a0);
+          const p1 = leg.at(a1);
+          const ring = [
+            p0[0] + lx * F, p0[1] + lz * F,
+            p1[0] + lx * F, p1[1] + lz * F,
+            p1[0] + lx * (F + dep), p1[1] + lz * (F + dep),
+            p0[0] + lx * (F + dep), p0[1] + lz * (F + dep),
+          ];
+          // Anchor: the leg's node level with the building's middle.
+          const k = Math.min(leg.kLast, Math.max(leg.k0, leg.k0 + ((a0 + a1) / 2 - leg.t0) / 10));
+          out.push({ ring, k, side, storeys: f.storeys, cls: f.cls, roof: f.roof, id: 'uw' + n0 + (side < 0 ? 'l' : 'r') + idx++ });
+        });
+      }
+      return { buildings: out, F };
+    });
+  }
+
+  /** The inside-corner building of turn piece n (lattice frame). */
+  function cornerOf(n) {
+    const p = piece(n);
+    const a = UB_DIR[p.dir];
+    const b = UB_DIR[p.turn];
+    const w = widthAt(p.k1);
+    const F = w + outerAt(p.k1) + R.facadeGap;
+    const D = R.inside.depth;
+    const c = R.inside.chamfer;
+    const uv = [[F, -F - D], [F, F - c], [c - F, -F], [F + D, -F], [F + D, -F - D]];
+    const ring = [];
+    for (const [u, v] of uv) ring.push(p.x + u * b[0] + v * a[0], p.z + u * b[1] + v * a[1]);
+    const rng = createSynthRng(seed, 'urban/corner/v1/' + n);
+    const f = drawForm(rng, [4, 6]);
+    // The turn's inside: the driver's right (+1) for a right turn, a x b > 0
+    // (the driver's right is -x heading north).
+    const side = a[0] * b[1] - a[1] * b[0] > 0 ? 1 : -1;
+    return { ring, k: p.k1 + 2, side, storeys: f.storeys, cls: 'block', roof: 'flat', id: 'uc' + n };
+  }
+
+  /** Items of a cross street (lattice frame): its street record parts and its buildings. */
+  function crossOf(e) {
+    const p = piece(e.n);
+    const wA = widthAt(Math.floor(p.kc));
+    const oA = outerAt(Math.floor(p.kc));
+    const FA = wA + oA + R.facadeGap;
+    let wB = wA;
+    let oB = oA;
+    let FB = FA;
+    let kB = null;
+    if (e.far === 'through') {
+      const q = piece(e.farPiece);
+      kB = q.kc;
+      wB = widthAt(Math.floor(q.kc));
+      oB = outerAt(Math.floor(q.kc));
+      FB = wB + oB + R.facadeGap;
+    }
+    const hw = C.halfWidth;
+    // Right of the street's direction e.
+    const rx = -e.ez;
+    const rz = e.ex;
+    const P = (t, q) => [e.ax + e.ex * t + rx * q, e.az + e.ez * t + rz * q];
+    const dead = e.far === 'dead';
+    // The ribbon: from just inside the road's carriageway edge to the far end.
+    const t0 = wA - MK_LIMITS.mouthOverlap;
+    const t1 = dead ? e.L : e.L - wB + MK_LIMITS.mouthOverlap;
+    const ribbon = (tA, tB, q0, q1) => {
+      const n = Math.max(1, Math.ceil((tB - tA) / C.step));
+      const left = [];
+      const right = [];
+      for (let i = 0; i <= n; i++) {
+        const t = tA + ((tB - tA) * i) / n;
+        const l = P(t, q0);
+        const r = P(t, q1);
+        left.push(l[0], l[1], t - tA);
+        right.push(r[0], r[1], t - tA);
+      }
+      return { left, right };
+    };
+    const main = ribbon(t0, t1, -hw, hw);
+    const mouths = [{ end: 'head', side: e.side, k0: e.kA - G, k1: e.kA + G }];
+    if (!dead) {
+      const q = piece(e.farPiece);
+      const fs = sideOf(e.farPiece);
+      mouths.push({ end: 'tail', side: fs && fs.l === e ? -1 : 1, k0: q.kc - G, k1: q.kc + G });
+    }
+    const pieceRec = { left: main.left, right: main.right, mouths };
+    // Sidewalks from the kerb returns' ends (T2) to the far end (side -1 on
+    // the street's left).
+    const w0 = wA + Math.max(oA, C.radius);
+    const w1 = dead ? e.L : e.L - wB - Math.max(oB, C.radius);
+    const walks = [];
+    for (const s of [-1, 1]) {
+      const r = s < 0 ? ribbon(w0, w1, -hw - C.walk, -hw) : ribbon(w0, w1, hw, hw + C.walk);
+      walks.push({ side: s, left: r.left, right: r.right });
+    }
+    if (dead) {
+      // Across the end: the street lies on this walk's right.
+      const left = [];
+      const right = [];
+      const n = Math.max(1, Math.ceil((2 * Fc) / C.step));
+      for (let i = 0; i <= n; i++) {
+        const q = -Fc + (2 * Fc * i) / n;
+        const far = P(e.L + C.walk, q);
+        const near = P(e.L, q);
+        left.push(far[0], far[1], 0);
+        right.push(near[0], near[1], 0);
+      }
+      walks.push({ side: -1, left, right });
+    }
+    // Its wall: behind the road's mouth buildings, to the far road's or the closing buildings.
+    const out = [];
+    const ta = FA + R.mouthDepth;
+    const tb = dead ? e.L + C.walk : e.L - FB - R.mouthDepth;
+    for (const s of [-1, 1]) {
+      const rng = createSynthRng(seed, 'urban/cross/v1/' + e.id + '/' + s);
+      const widths = tb - ta > 1 ? ubFill(tb - ta, R.wall.width[0], R.wall.width[1], rng) : [];
+      let t = ta;
+      widths.forEach((wd, i) => {
+        const f = drawForm(rng, R.wall.storeys);
+        const dep = R.wall.depth[0] + Math.round(rng.next() * (R.wall.depth[1] - R.wall.depth[0]) * 2) / 2;
+        const q0 = s * Fc;
+        const q1 = s * (Fc + dep);
+        const a = P(t, q0);
+        const b = P(t + wd, q0);
+        const c = P(t + wd, q1);
+        const d = P(t, q1);
+        t += wd;
+        out.push({ ring: [a[0], a[1], b[0], b[1], c[0], c[1], d[0], d[1]], storeys: f.storeys, cls: f.cls, roof: f.roof, id: e.id + (s < 0 ? 'l' : 'r') + i });
+      });
+    }
+    if (dead) {
+      const rng = createSynthRng(seed, 'urban/closing/v1/' + e.id);
+      const span = Fc + R.mouthDepth;
+      const widths = ubFill(2 * span, 12, 24, rng);
+      let q = -span;
+      widths.forEach((wd, i) => {
+        const dep = R.closing.depth[0] + Math.round(rng.next() * (R.closing.depth[1] - R.closing.depth[0]) * 2) / 2;
+        const f = drawForm(rng, R.closing.storeys);
+        const ta2 = e.L + C.walk;
+        const a = P(ta2, q);
+        const b = P(ta2, q + wd);
+        const c = P(ta2 + dep, q + wd);
+        const d = P(ta2 + dep, q);
+        q += wd;
+        out.push({ ring: [a[0], a[1], b[0], b[1], c[0], c[1], d[0], d[1]], storeys: f.storeys, cls: f.cls, roof: f.roof, id: e.id + 'z' + i });
+      });
+    }
+    // Paving for the runtime: the street and its sidewalks, the end cap included.
+    const ps = P(wA, 0);
+    const pe = P(dead ? e.L + C.walk : e.L - wB, 0);
+    const street = {
+      id: e.id,
+      cls: 'residential',
+      name: null,
+      hw,
+      lanes: 2,
+      oneway: false,
+      marked: false,
+      pieces: [pieceRec],
+      walks,
+      k: e.kA,
+      k0: e.kA,
+      k1: kB === null ? e.kA : Math.max(e.kA, kB),
+    };
+    return { street, buildings: out, pave: { px: ps[0], pz: ps[1], qx: pe[0], qz: pe[1], r: Fc }, kB };
+  }
+
+  /**
+   * Kerb returns of cross street e, on the live road: two corners at the
+   * road it leaves and two at the road it joins (a through street). Returns
+   * { pieces, walks, ks } (the fills, the paved corners, and where each
+   * corner's kerb kit stops, in nodes).
+   */
+  function returnsOf(e) {
+    const out = { pieces: [], walks: [], ks: [] };
+    const hw = C.halfWidth;
+    const rx = -e.ez;
+    const rz = e.ex;
+    const ends = [{ k: e.kA, x: e.ax, z: e.az, dx: e.ex, dz: e.ez, side: e.side }];
+    if (e.far === 'through') {
+      const fs = sideOf(e.farPiece);
+      ends.push({ k: piece(e.farPiece).kc, x: e.bx, z: e.bz, dx: -e.ex, dz: -e.ez, side: fs && fs.l === e ? -1 : 1 });
+    }
+    for (const end of ends) {
+      const cor = windowOf(Math.floor(end.k / CN));
+      const D = driftAt(end.k);
+      for (const s of [-1, 1]) {
+        const r = mkKerbReturn(cor, {
+          ex: end.x + D[0] + s * hw * rx,
+          ez: end.z + D[1] + s * hw * rz,
+          dx: end.dx,
+          dz: end.dz,
+          nx: s * rx,
+          nz: s * rz,
+          side: end.side,
+          radius: C.radius,
+          walk: C.walk,
+          overlap: MK_LIMITS.mouthOverlap,
+        });
+        if (!r) {
+          totals.failed += 1;
+          continue;
+        }
+        totals.returns += 1;
+        out.pieces.push({ left: r.fill.left, right: r.fill.right, mouths: [], corner: true });
+        out.walks.push(r.walk);
+        out.ks.push(r.kS + cor.k0);
+      }
+    }
+    return out;
+  }
+
+  // --- corridor windows (the live road) ---
+  const corridors = ubCache(UB_KEEP);
+  function windowOf(c) {
+    return corridors.get(c, () => {
+      const k0 = Math.max(0, c * CN - R.window);
+      const k1 = (c + 1) * CN + R.window;
+      totals.corridors += 1;
+      const cor = mkCorridor({
+        pose0: poseAt(k0),
+        steerAt: (j) => steerAt(k0 + j),
+        widthAt: (j) => widthAt(k0 + j),
+        outerAt: (j) => outerAt(k0 + j),
+        profileAt: () => 'urban',
+        nodes: k1 - k0 + 1,
+      });
+      cor.k0 = k0;
+      return cor;
+    });
+  }
+
+  /** Point and unit normal (driver's right) at fractional node k of a window. */
+  function frameAt(cor, k) {
+    const S = (cor.samples - 1) / (cor.nodes - 1);
+    let m = (k - cor.k0) * S;
+    if (m < 0) m = 0;
+    if (m > cor.samples - 1) m = cor.samples - 1;
+    let i = Math.floor(m);
+    if (i > cor.samples - 2) i = cor.samples - 2;
+    const t = m - i;
+    const x = cor.sx[i] + t * (cor.sx[i + 1] - cor.sx[i]);
+    const z = cor.sz[i] + t * (cor.sz[i + 1] - cor.sz[i]);
+    let nx = cor.snx[i] + t * (cor.snx[i + 1] - cor.snx[i]);
+    let nz = cor.snz[i] + t * (cor.snz[i + 1] - cor.snz[i]);
+    const l = Math.hypot(nx, nz) || 1;
+    nx /= l;
+    nz /= l;
+    return { x, z, nx, nz };
+  }
+
+  /**
+   * Where the ray from road point s (unit direction m) meets the facades of
+   * the turn piece q's corner (lattice point moved by D): { t, seg } with t
+   * the distance and seg the facade (inside: 0 the incoming leg's, 1 the
+   * chamfer, 2 the outgoing leg's; outside: 3 the incoming leg's, 4 the
+   * outgoing leg's, meeting at (-F, F)), or null.
+   */
+  function facadeHit(q, D, F, sx, sz, mx, mz) {
+    const a = UB_DIR[q.dir];
+    const b = UB_DIR[q.turn];
+    const ix = q.x + D[0];
+    const iz = q.z + D[1];
+    const su = (sx - ix) * b[0] + (sz - iz) * b[1];
+    const sv = (sx - ix) * a[0] + (sz - iz) * a[1];
+    const mu = mx * b[0] + mz * b[1];
+    const mv = mx * a[0] + mz * a[1];
+    const c = R.inside.chamfer;
+    const inside = mu - mv > 0;
+    let best = Infinity;
+    let seg = -1;
+    const take = (t, ok, s) => {
+      if (t > 1 && t < best && ok) {
+        best = t;
+        seg = s;
+      }
+    };
+    const eps = 1e-6;
+    if (inside) {
+      if (Math.abs(mu) > eps) {
+        const t = (F - su) / mu;
+        take(t, sv + t * mv <= F - c + eps, 0);
+      }
+      if (Math.abs(mu - mv) > eps) {
+        const t = (c - (su - sv)) / (mu - mv);
+        const u = su + t * mu;
+        take(t, u >= F - eps && u <= c - F + eps, 1);
+      }
+      if (Math.abs(mv) > eps) {
+        const t = (-F - sv) / mv;
+        take(t, su + t * mu >= c - F - eps, 2);
+      }
+    } else {
+      if (Math.abs(mu) > eps) {
+        const t = (-F - su) / mu;
+        take(t, sv + t * mv <= F + eps, 3);
+      }
+      if (Math.abs(mv) > eps) {
+        const t = (F - sv) / mv;
+        take(t, su + t * mu >= -F - eps, 4);
+      }
+    }
+    return best < Infinity ? { t: best, seg } : null;
+  }
+
+  /** Paving between the kit's pavement and the facades along chunk c's nodes: walks. */
+  function pavingOf(c, cor) {
+    const k0 = c * CN;
+    const k1 = (c + 1) * CN;
+    walk.ensureNode(k1 + 1);
+    const nA = walk.pieceAt(k0).n;
+    const nB = walk.pieceAt(k1).n;
+    // The corners that shape the chunk's facades: the last one before it and
+    // every one up to the first that starts after it.
+    const turns = [];
+    for (let m = nA - 1; m >= 0; m--) {
+      if (piece(m).turn) {
+        turns.push(piece(m));
+        break;
+      }
+    }
+    for (let m = nA; ; m++) {
+      const p = piece(m);
+      if (p.turn) {
+        turns.push(p);
+        if (p.k1 >= k1) break;
+      }
+    }
+    // Cross street mouths in the chunk.
+    const mouths = [];
+    for (let m = Math.max(0, nA - 1); m <= nB + 1; m++) {
+      const p = piece(m);
+      if (p.turn) continue;
+      const s = sideOf(m);
+      if (s && s.l) mouths.push({ k: p.kc, side: -1 });
+      if (s && s.r) mouths.push({ k: p.kc, side: 1 });
+    }
+    // Sample nodes: the window's samples in the chunk and the mouths' edges.
+    const S = (cor.samples - 1) / (cor.nodes - 1);
+    const ks = [];
+    for (let m = Math.ceil((k0 - cor.k0) * S); m <= Math.floor((k1 - cor.k0) * S); m++) ks.push(cor.k0 + m / S);
+    const half = Fc / 10;
+    for (const mo of mouths) {
+      for (const kk of [mo.k - half, mo.k + half]) if (kk > k0 && kk < k1 && !ks.some((s) => Math.abs(s - kk) < 1e-6)) ks.push(kk);
+    }
+    ks.sort((a, b) => a - b);
+    /** Facade hit of the ray at fractional node k on `side`: { f, w, o, hit: { t, seg }, q }. */
+    const probe = (k, side) => {
+      const f = frameAt(cor, k);
+      const kn = Math.max(0, Math.round(k));
+      const w = widthAt(kn);
+      const o = outerAt(kn);
+      const F = w + o + R.facadeGap;
+      // The nearest corner gives the facade (F along its legs).
+      let q = null;
+      let best = Infinity;
+      for (const t of turns) {
+        const dk = k < t.k1 ? t.k1 - k : k > t.kEnd ? k - t.kEnd : 0;
+        if (dk < best) {
+          best = dk;
+          q = t;
+        }
+      }
+      const mx = side * f.nx;
+      const mz = side * f.nz;
+      const hit = q ? facadeHit(q, driftAt(q.k1 + 2), F, f.x, f.z, mx, mz) : { t: F, seg: -1 };
+      return { f, w, o, mx, mz, hit, q };
+    };
+    const out = [];
+    for (const side of [-1, 1]) {
+      let run = null;
+      let last = null;
+      const close = () => {
+        if (run && run.left.length >= 6) out.push(run);
+        run = null;
+        last = null;
+      };
+      const push = (P) => {
+        const inner = [P.f.x + P.mx * (P.w + P.o), P.f.z + P.mz * (P.w + P.o)];
+        const outer = [P.f.x + P.mx * P.hit.t, P.f.z + P.mz * P.hit.t];
+        if (!run) run = { side, left: [], right: [] };
+        // The road lies on the walk's right on the driver's left (side -1).
+        const L = side < 0 ? outer : inner;
+        const Rr = side < 0 ? inner : outer;
+        run.left.push(L[0], L[1], 0);
+        run.right.push(Rr[0], Rr[1], 0);
+      };
+      for (const k of ks) {
+        const inMouth = mouths.some((mo) => mo.side === side && Math.abs(k - mo.k) < half - 1e-9);
+        if (inMouth) {
+          close();
+          continue;
+        }
+        const P = probe(k, side);
+        if (!P.hit || P.hit.t <= P.w + P.o + 0.01 || P.hit.t > 40) {
+          close();
+          continue;
+        }
+        // Where the facade turns a corner between two samples, a sample on it.
+        if (last && last.P.q === P.q && last.P.hit.seg !== P.hit.seg && P.hit.seg >= 0 && last.P.hit.seg >= 0) {
+          let lo = last.k;
+          let hi = k;
+          for (let i = 0; i < 30; i++) {
+            const mid = (lo + hi) / 2;
+            const M = probe(mid, side);
+            if (M.hit && M.hit.seg === last.P.hit.seg) lo = mid;
+            else hi = mid;
+          }
+          const V = probe(hi, side);
+          if (V.hit && V.hit.t > V.w + V.o + 0.01) push(V);
+        }
+        push(P);
+        last = { k, P };
+      }
+      close();
+    }
+    return out;
+  }
+
+  // --- chunks ---
+  const chunkCache = ubCache(UB_KEEP);
+  function now() {
+    return typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+  }
+
+  /** Building records of items (lattice frame) moved by the drift at their anchor. */
+  function placed(item, k, cor) {
+    const D = driftAt(k);
+    const ring = item.ring.slice();
+    for (let i = 0; i < ring.length; i += 2) {
+      ring[i] += D[0];
+      ring[i + 1] += D[1];
+    }
+    const b = building(item.id, ring, k, item.side || 0, item.storeys, item.cls, item.roof);
+    let cx = 0;
+    let cz = 0;
+    for (let i = 0; i < ring.length; i += 2) {
+      cx += ring[i];
+      cz += ring[i + 1];
+    }
+    cx /= ring.length / 2;
+    cz /= ring.length / 2;
+    const reach = mkNodeReach(cor, cx, cz, MK_LIMITS.buildingRange);
+    if (reach) {
+      b.k = reach.k + cor.k0;
+      b.k0 = reach.k0 + cor.k0;
+      b.k1 = reach.k1 + cor.k0;
+    }
+    return b;
+  }
+
+  function movedList(list, stride, D) {
+    const out = list.slice();
+    for (let i = 0; i + 1 < out.length; i += stride) {
+      out[i] += D[0];
+      out[i + 1] += D[1];
+    }
+    return out;
+  }
+
+  /** Chunk c (see createUrbanPlan), or null for c < 0. */
+  function chunk(c) {
+    if (!Number.isInteger(c) || c < 0) return null;
+    return chunkCache.get(c, () => {
+      const t0 = now();
+      const k0 = c * CN;
+      const k1 = (c + 1) * CN;
+      walk.ensureNode(k1 + 1);
+      const cor = windowOf(c);
+      const first = walk.pieceAt(k0).n;
+      const last = walk.pieceAt(k1).n;
+      passTo(last + 1);
+      const items = [];
+      const streets = [];
+      const paves = [];
+      const gaps = { left: [], right: [] };
+      let farK = k1;
+      let crossings = 0;
+      // Street wall of every leg touching the chunk: the buildings anchored in it.
+      const legs = new Set();
+      for (let n = Math.max(0, first - 1); n <= last + 1; n++) legs.add(legStartOf(n));
+      for (const n0 of legs) {
+        for (const side of [-1, 1]) {
+          for (const it of wallOf(n0, side).buildings) {
+            if (it.k >= k0 && it.k < k1) items.push([it, it.k]);
+          }
+        }
+      }
+      for (let n = Math.max(0, first - 1); n <= last + 1; n++) {
+        const p = piece(n);
+        if (p.turn) {
+          const ci = cornerOf(n);
+          if (ci.k >= k0 && ci.k < k1) items.push([ci, ci.k]);
+          continue;
+        }
+        if (!(p.kc >= k0 && p.kc < k1)) continue;
+        crossings += 1;
+        const s = sideOf(n);
+        for (const [e, sd] of [[s.l, -1], [s.r, 1]]) {
+          if (!e) continue;
+          (sd < 0 ? gaps.left : gaps.right).push([p.kc - G, p.kc + G]);
+          if (e.n !== n) continue;
+          const x = crossOf(e);
+          const D = driftAt(p.kc);
+          const ret = returnsOf(e);
+          const st = Object.assign({}, x.street, {
+            pieces: x.street.pieces.map((pc) => ({ left: movedList(pc.left, 3, D), right: movedList(pc.right, 3, D), mouths: pc.mouths })).concat(ret.pieces),
+            walks: x.street.walks.map((w) => ({ side: w.side, left: movedList(w.left, 3, D), right: movedList(w.right, 3, D) })).concat(ret.walks),
+            returnKs: ret.ks,
+          });
+          streets.push(st);
+          paves.push({ px: x.pave.px + D[0], pz: x.pave.pz + D[1], qx: x.pave.qx + D[0], qz: x.pave.qz + D[1], r: x.pave.r });
+          if (x.kB !== null) farK = Math.max(farK, x.kB + 16);
+          for (const b of x.buildings) items.push([Object.assign({ side: sd }, b), p.kc]);
+        }
+      }
+      const buildings = [];
+      let violations = 0;
+      let dropped = 0;
+      for (const [it, k] of items) {
+        const b = placed(it, k, cor);
+        if (mkClearance(cor, b.outer).margin < -1e-3) {
+          dropped += 1;
+          continue;
+        }
+        buildings.push(b);
+      }
+      // The independent check, as the other plans: every kept footprint clears the road.
+      for (const b of buildings) if (mkClearance(cor, b.outer).margin < -1e-3) violations += 1;
+      const paving = pavingOf(c, cor);
+      if (paving.length) {
+        streets.push({ id: 'up' + c, cls: 'footway', name: null, hw: 0, lanes: 1, oneway: false, marked: false, kerb: R.paveKerb, pieces: [], walks: paving, k: k0, k0, k1 });
+      }
+      let kTop = Math.max(k1, farK);
+      for (const b of buildings) kTop = Math.max(kTop, b.k1);
+      const ms = now() - t0;
+      totals.chunks += 1;
+      totals.ms += ms;
+      return {
+        c,
+        k0,
+        k1: Math.ceil(kTop),
+        buildings,
+        streets,
+        gaps,
+        paves,
+        stats: { ms: Math.round(ms * 100) / 100, buildings: buildings.length, crossings, streets: streets.length, dropped, violations },
+        hash: null,
+      };
+    });
+  }
+
+  /** SHA-256 of chunk c's content, rounded to centimetres. */
+  function hash(c) {
+    const ch = chunk(c);
+    if (!ch) return null;
+    if (!ch.hash) {
+      const cm = (v) => Math.round(v * 100);
+      const flat = (list) => list.map(cm);
+      const body = {
+        version: URBAN_PLAN_VERSION,
+        c: ch.c,
+        buildings: ch.buildings.map((b) => [b.id, b.cls, b.form.storeys, b.form.roof, b.form.hash, flat(b.outer)]),
+        streets: ch.streets.map((st) => ({
+          pieces: st.pieces.map((p) => [flat(p.left), flat(p.right)]),
+          walks: st.walks.map((w) => [w.side, flat(w.left), flat(w.right)]),
+        })),
+        gaps: { left: ch.gaps.left.map((iv) => iv.map((k) => Math.round(k * 1000))), right: ch.gaps.right.map((iv) => iv.map((k) => Math.round(k * 1000))) },
+      };
+      ch.hash = pkSha256Hex(pkCanonicalJson(body));
+    }
+    return ch.hash;
+  }
+
+  /** True when the kerb on `side` (-1 left, +1 right) has a cross street's mouth at fractional node k. */
+  function gapAt(side, k) {
+    if (!(k >= 0)) return false;
+    const n = walk.pieceAt(k).n;
+    for (let m = Math.max(0, n - 1); m <= n + 1; m++) {
+      const p = piece(m);
+      if (p.turn || Math.abs(k - p.kc) > G) continue;
+      const s = sideOf(m);
+      if (s && (side < 0 ? s.l : s.r)) return true;
+    }
+    return false;
+  }
+
+  return {
+    version: URBAN_PLAN_VERSION,
+    seed,
+    chunkNodes: CN,
+    // The most nodes past its first node a chunk's k1 lies: its window's end,
+    // or a cross street's far crossing (C.reach on) and 16 nodes more.
+    reach: Math.max(CN + R.window, CN + C.reach + 16),
+    rules: R,
+    walk,
+    poseAt,
+    driftAt,
+    chunk,
+    hash,
+    gapAt,
+    stats: () => ({ chunks: totals.chunks, planMs: Math.round(totals.ms * 10) / 10, corridors: totals.corridors, cached: chunkCache.size(), edges: Object.assign({}, counts), pieces: pieces.length, returns: totals.returns, returnsFailed: totals.failed }),
+  };
+}
+
+
 /* --- registry.js --- */
 /**
  * World registry: the kinds of world, which of them this build can load, and
@@ -5463,21 +7290,22 @@ function createSuburbPlan(opts) {
  * engine builds the heightmap from it instead of the scene's topography.
  *
  * A synthetic kind lays out an endless road from the scene seed instead of a
- * table (worlds-plan.md §4.10): { kind: 'highway' } or { kind: 'suburban' },
- * string form 'highway' or 'suburban'. Its steers come from
- * packages/world-plan/src/synth/highway.js or suburban.js through
- * corridor/steer.js; the facade builds them once the engine names the seed.
- * It brings its own lanes and decoration (HIGHWAY_LANES and HIGHWAY_DECO,
- * SUBURBAN_LANES and SUBURBAN_DECO) and takes no table, lanes, deco or pose.
+ * table (worlds-plan.md §4.10): { kind: 'highway' }, { kind: 'suburban' } or
+ * { kind: 'urban' }, string form 'highway', 'suburban' or 'urban'. Its
+ * steers come from packages/world-plan/src/synth/highway.js, suburban.js or
+ * urban.js through corridor/steer.js; the facade builds them once the engine
+ * names the seed. It brings its own lanes and decoration (HIGHWAY_LANES and
+ * HIGHWAY_DECO, SUBURBAN_*, URBAN_*) and takes no table, lanes, deco or pose.
  * A suburban world also plans its houses and cul-de-sacs from the seed
- * (packages/world-plan/src/suburb/plan.js, WP18).
+ * (packages/world-plan/src/suburb/plan.js, WP18), an urban world its street
+ * wall and cross streets (urban/plan.js, WP19).
  *
  * Every guided world drives on one side of the road (its traffic hand,
  * worlds-plan.md WP11): `hand: 'left'` (the default: left-hand traffic, the
  * engine's own) or `hand: 'right'` (right-hand traffic: the ego, the
  * autopilot, traffic, the markings and the highway kit are mirrored). In the
  * string form it follows everything else: 'highway;hand:right',
- * 'suburban;hand:right',
+ * 'suburban;hand:right', 'urban;hand:right',
  * 'test:lanes;hand:right', 'test:seg:300x0;lanes:300x2+1;hand:right'. The
  * rural road is left-hand traffic; a map world will bring its own hand.
  *
@@ -5497,14 +7325,15 @@ function createSuburbPlan(opts) {
 
 
 
+
 /** Every kind the design knows about (worlds-plan.md §4.4). */
 const WORLD_KINDS = ['rural', 'highway', 'suburban', 'urban', 'map', 'test'];
 
 /** Traffic hands: the side of the road traffic keeps to (see header). */
 const WORLD_HANDS = ['left', 'right'];
 
-/** Kinds this build can load. Urban arrives with WP19. */
-const WORLD_AVAILABLE = { rural: true, highway: true, suburban: true, map: true, test: true };
+/** Kinds this build can load (every kind since WP19). */
+const WORLD_AVAILABLE = { rural: true, highway: true, suburban: true, urban: true, map: true, test: true };
 
 /**
  * Synthetic kinds: laid out from the scene seed by a generator, endless, with
@@ -5522,6 +7351,12 @@ const WORLD_SYNTHETIC = {
     label: 'Suburban: endless curvy collector laid out from the scene seed; 1 lane each way at 50 km/h, kerbs and sidewalks, detached houses, cul-de-sacs',
     lanes: SUBURBAN_LANES,
     deco: SUBURBAN_DECO,
+  },
+  urban: {
+    version: URBAN_VERSION,
+    label: 'Urban: endless walk through a lattice of city blocks laid out from the scene seed; 1 lane each way at 50 km/h, street wall, cross streets, lit windows at night',
+    lanes: URBAN_LANES,
+    deco: URBAN_DECO,
   },
 };
 
@@ -5568,12 +7403,13 @@ const WORLD_KIND_LABELS = {
  * water, so every guided kind gets ground with no water and grades under 8%.
  * Map worlds stand on level ground (WP16): OpenStreetMap has no elevation,
  * and their buildings and side streets sit on the ground beside the road.
+ * So do urban worlds (WP19): blocks, corner plazas and cross streets.
  */
 const WORLD_KIND_TERRAIN = {
   rural: null,
   highway: 'gentle',
   suburban: 'gentle',
-  urban: 'gentle',
+  urban: 'flat',
   map: 'flat',
   test: 'gentle',
 };
@@ -5902,7 +7738,7 @@ function normaliseWorld(input) {
     if (cfg.test != null || cfg.segments != null || cfg.lanes != null || cfg.deco != null || cfg.pose != null) {
       return worldError('bad_config', 'the rural world takes no test, segments, lanes, deco or pose');
     }
-    if (right) return worldError('bad_config', 'the rural road is left-hand traffic; right-hand traffic needs a guided world (highway, suburban or test)');
+    if (right) return worldError('bad_config', 'the rural road is left-hand traffic; right-hand traffic needs a guided world (highway, suburban, urban or test)');
     return { ok: true, value: { kind: 'rural' } };
   }
   if (hasOwn(WORLD_SYNTHETIC, kind)) {
@@ -6934,7 +8770,7 @@ class WorldPanel {
   /** Whether the form offers a traffic hand: a synthetic world or a built-in test table. */
   _handShown() {
     const kind = this.kindSel.value;
-    return kind === 'highway' || kind === 'suburban' || (kind === 'test' && this.testSel.value !== WP_CUSTOM);
+    return kind === 'highway' || kind === 'suburban' || kind === 'urban' || (kind === 'test' && this.testSel.value !== WP_CUSTOM);
   }
 
   _load() {
@@ -7013,9 +8849,10 @@ class WorldPanel {
     const notes = [];
     if (bootErr) notes.push('The address bar asked for <b>' + wpEsc(bootErr.spec) + '</b>, which was refused (' + wpEsc(bootErr.code) + ').');
     if (stored !== a.spec) notes.push('Stored for the next load: <b>' + wpEsc(stored) + '</b>.');
-    const synthKind = kind === 'highway' || kind === 'suburban' ? kind : synth ? synth.kind : null;
+    const synthKind = kind === 'highway' || kind === 'suburban' || kind === 'urban' ? kind : synth ? synth.kind : null;
     if (synthKind === 'highway') notes.push('The highway is endless and lays its road out from the seed: the same seed always gives the same highway, another seed (scene menu) another one.');
     if (synthKind === 'suburban') notes.push('The suburb is endless and lays its road, houses and cul-de-sacs out from the seed: the same seed always gives the same streets, another seed (scene menu) another one.');
+    if (synthKind === 'urban') notes.push('The city is endless and lays its blocks, street wall and cross streets out from the seed: the same seed always gives the same streets, another seed (scene menu) another one. Set the time of day to night to see the windows lit.');
     if (kind === 'map' || map) {
       notes.push('A map world follows a pinned route through OpenStreetMap data (map data © OpenStreetMap contributors, ODbL). ' +
         'It loads only when its files match this build exactly; the seed shapes the ground, not the route. Traffic keeps to the side the map drives on.');
@@ -7339,9 +9176,11 @@ function scHighwayPieces(features, start, end) {
 // bands one storey high, each four 3 m bays wide, repeating along u. Walls are
 // painted in light greys so the buildings' vertex colours tint them; glass,
 // frames and shutters keep their own shades. A second canvas of the same
-// layout is the emissive map: black, with some windows lit warm, so windows
-// glow at night when the material's emissive intensity rises (no lights are
-// added). Painting is seeded, so every load looks the same.
+// layout is the emissive map: black, with the lit windows of MK_WINDOWS warm,
+// so windows glow at night when the material's emissive intensity rises (no
+// lights are added). The panes are MK_WINDOWS's (WP19), so the mesh builder
+// counts the windows this atlas shows. Painting is seeded, so every load
+// looks the same.
 //
 // Top-level names carry the SC_ / sc prefix: world.js shares one scope.
 
@@ -7391,8 +9230,8 @@ function scPaintAtlas(doc) {
       g.fillRect(Math.floor(rnd() * A.width), y0 + Math.floor(rnd() * A.band), 2, 2);
     }
   };
-  // A window at (x, y) of size w x h (canvas px, y down), lit with probability p.
-  const pane = (x, y, w, h, p, opts) => {
+  // A window at (x, y) of size w x h (canvas px, y down), lit at night when `on`.
+  const pane = (x, y, w, h, on, opts) => {
     const o = opts || {};
     g.fillStyle = o.frame || '#f2f2f0';
     g.fillRect(x - 2, y - 2, w + 4, h + 4);
@@ -7409,8 +9248,9 @@ function scPaintAtlas(doc) {
       g.fillStyle = 'rgba(0,0,0,0.25)';
       g.fillRect(x - 3, y + h + 2, w + 6, 2);
     }
-    if (rnd() < p) {
-      const warm = 200 + Math.floor(rnd() * 55);
+    // A lit room: warm, a little brighter or dimmer from window to window.
+    const warm = 200 + Math.floor(rnd() * 55);
+    if (on) {
       e.fillStyle = 'rgb(255,' + warm + ',' + Math.floor(warm * 0.55) + ')';
       e.fillRect(x, y, w, h);
     }
@@ -7421,26 +9261,25 @@ function scPaintAtlas(doc) {
     g.fillRect(x + w + 3, y - 1, 9, h + 2);
   };
   const rows = (band) => band * A.band;
-  const lit = 0.35;
+  // Every pane of a band (MK_WINDOWS), lit as listed there.
+  const panes = (band, y0, opts) => {
+    const W = MK_WINDOWS[band];
+    W.panes.forEach((p, i) => pane(p[0], y0 + p[1], p[2], p[3], W.lit[i] === 1, opts));
+  };
 
   // Plaster, one window per bay.
   let y = rows(B.plasterA);
   wall(y, '#ececea');
-  for (let b = 0; b < A.bays; b++) pane(b * bay + 40, y + 14, 48, 32, lit);
+  panes(B.plasterA, y);
   // Plaster, two narrower windows per bay.
   y = rows(B.plasterB);
   wall(y, '#e9e8e4');
-  for (let b = 0; b < A.bays; b++) {
-    pane(b * bay + 18, y + 14, 34, 32, lit);
-    pane(b * bay + 76, y + 14, 34, 32, lit);
-  }
+  panes(B.plasterB, y);
   // Old town: tall windows with shutters.
   y = rows(B.oldTown);
   wall(y, '#efebe2');
-  for (let b = 0; b < A.bays; b++) {
-    pane(b * bay + 46, y + 10, 36, 40, lit);
-    shutters(b * bay + 46, y + 10, 36, 40, b % 2 ? '#5d6e4a' : '#6b5440');
-  }
+  panes(B.oldTown, y);
+  MK_WINDOWS[B.oldTown].panes.forEach((p, b) => shutters(p[0], y + p[1], p[2], p[3], b % 2 ? '#5d6e4a' : '#6b5440'));
   // Brick with windows.
   y = rows(B.brick);
   g.fillStyle = '#b8b2ac';
@@ -7450,43 +9289,38 @@ function scPaintAtlas(doc) {
     g.fillRect(0, y + r, A.width, 1);
     for (let x = (r / 6) % 2 ? 0 : 8; x < A.width; x += 16) g.fillRect(x, y + r, 1, 6);
   }
-  for (let b = 0; b < A.bays; b++) pane(b * bay + 40, y + 14, 48, 32, lit, { frame: '#e8e4dc' });
+  panes(B.brick, y, { frame: '#e8e4dc' });
   // Shop front: a fascia, then glass to the pavement.
   y = rows(B.shop);
   wall(y, '#e6e4e0');
   g.fillStyle = '#3a3f46';
   g.fillRect(0, y + 6, A.width, 8);
-  for (let b = 0; b < A.bays; b++) pane(b * bay + 8, y + 18, 112, 40, 0.65, { mullion: true, sill: false, glass: '#4a5a66', glass2: '#2d3843' });
+  panes(B.shop, y, { mullion: true, sill: false, glass: '#4a5a66', glass2: '#2d3843' });
   // Office: ribbon windows.
   y = rows(B.office);
   wall(y, '#e4e6e8');
-  for (let b = 0; b < A.bays * 4; b++) pane(b * 32 + 2, y + 16, 28, 30, lit, { mullion: false, sill: false, frame: '#9aa3ab', glass: '#506676', glass2: '#34485a' });
+  panes(B.office, y, { mullion: false, sill: false, frame: '#9aa3ab', glass: '#506676', glass2: '#34485a' });
   // Industrial cladding: ribs and a few high windows.
   y = rows(B.industrial);
   wall(y, '#e2e4e6');
   g.fillStyle = 'rgba(0,0,0,0.12)';
   for (let x = 0; x < A.width; x += 8) g.fillRect(x, y, 2, A.band);
-  for (let b = 0; b < A.bays; b += 2) pane(b * bay + 40, y + 10, 64, 14, 0.15, { mullion: false, sill: false });
+  panes(B.industrial, y, { mullion: false, sill: false });
   // House: smaller windows, more wall.
   y = rows(B.house);
   wall(y, '#efeeea');
-  for (let b = 0; b < A.bays; b++) {
-    pane(b * bay + 46, y + 16, 36, 28, lit);
-    if (b % 2 === 0) shutters(b * bay + 46, y + 16, 36, 28, '#7a5a3e');
-  }
-  // Ground floor with a door.
+  panes(B.house, y);
+  MK_WINDOWS[B.house].panes.forEach((p, b) => {
+    if (b % 2 === 0) shutters(p[0], y + p[1], p[2], p[3], '#7a5a3e');
+  });
+  // Ground floor with a door (in the bay MK_WINDOWS leaves without a pane).
   y = rows(B.door);
   wall(y, '#e8e6e1');
-  for (let b = 0; b < A.bays; b++) {
-    if (b === 1) {
-      g.fillStyle = '#5a4130';
-      g.fillRect(b * bay + 44, y + 14, 40, A.band - 18);
-      g.fillStyle = 'rgba(255,255,255,0.15)';
-      g.fillRect(b * bay + 48, y + 18, 32, 14);
-    } else {
-      pane(b * bay + 40, y + 16, 48, 30, lit);
-    }
-  }
+  g.fillStyle = '#5a4130';
+  g.fillRect(bay + 44, y + 14, 40, A.band - 18);
+  g.fillStyle = 'rgba(255,255,255,0.15)';
+  g.fillRect(bay + 48, y + 18, 32, 14);
+  panes(B.door, y);
   // Plain wall (plinths, gables).
   y = rows(B.plain);
   wall(y, '#e6e5e1');
@@ -7507,9 +9341,11 @@ function scPaintAtlas(doc) {
   // Church: stone, tall arched windows.
   y = rows(B.church);
   wall(y, '#e4dfd4');
-  for (let b = 0; b < A.bays; b++) {
-    const x = b * bay + 48;
-    pane(x, y + 14, 32, 40, 0.2, { mullion: false, sill: false, glass: '#3e4c63', glass2: '#2a3448' });
+  const church = MK_WINDOWS[B.church];
+  for (let b = 0; b < church.panes.length; b++) {
+    const p = church.panes[b];
+    const x = p[0];
+    pane(x, y + p[1], p[2], p[3], church.lit[b] === 1, { mullion: false, sill: false, glass: '#3e4c63', glass2: '#2a3448' });
     g.fillStyle = '#e4dfd4';
     g.beginPath();
     g.arc(x + 16, y + 14, 16, Math.PI, 0);
@@ -7810,6 +9646,11 @@ function createMapSource(rt) {
 // round the car (wanted, items), and the kerb kit cuts each cul-de-sac's
 // mouth (gapAt).
 //
+// An urban world (WP19) uses the same source with its own plan
+// (createUrbanSource, source-urban.js): opts.plan is the plan, and a chunk's
+// cross streets come as paving capsules (`paves`) instead of a cul-de-sac's
+// axis.
+//
 // Top-level names carry the SC_ / sc prefix: world.js shares one scope.
 
 
@@ -7835,7 +9676,9 @@ function scSuburbWrap(a) {
  * Suburb source for a seed. opts: { seed, steerAt(k), widthAt(k), outerAt(k)
  * } as createSuburbPlan, plus onChunk(c, chunk) called once per chunk as it
  * is moved into world coordinates (the facade marks its footprints in the
- * clear raster). Returns the source the map layer and the facade read:
+ * clear raster), and optionally plan (another plan with the suburb plan's
+ * chunk / hash / gapAt / poseAt, such as the urban plan) and kind (its name
+ * in state()). Returns the source the map layer and the facade read:
  *
  *   plan               the suburb plan (its own frame)
  *   chunkNodes         nodes per chunk
@@ -7858,8 +9701,13 @@ function scSuburbWrap(a) {
  */
 function createSuburbSource(opts) {
   const o = opts || {};
-  const plan = createSuburbPlan(o);
+  const plan = o.plan || createSuburbPlan(o);
+  const kind = typeof o.kind === 'string' ? o.kind : 'suburb';
+  const version = typeof plan.version === 'number' ? plan.version : SUBURB_PLAN_VERSION;
   const cn = plan.chunkNodes;
+  // A chunk's k1 is at most this many nodes past its first node (the
+  // suburb's: its window's end, 80 nodes on; the urban plan says its own).
+  const reach = typeof plan.reach === 'number' && plan.reach > 0 ? plan.reach : 80;
   const S = SUBURB_RULES.stubs;
   const onChunk = typeof o.onChunk === 'function' ? o.onChunk : null;
   // world = W + R(theta) (local - L)
@@ -7870,7 +9718,7 @@ function createSuburbSource(opts) {
   const pave = new Map();
   let first = null;
   let last = -1;
-  const stats = { aligned: 0, planned: 0, pruned: 0, planMs: 0, maxPlanMs: 0, violations: 0, houses: 0, stubs: 0 };
+  const stats = { aligned: 0, planned: 0, pruned: 0, planMs: 0, maxPlanMs: 0, violations: 0, houses: 0, stubs: 0, buildings: 0, streets: 0 };
 
   const key = (ix, iz) => (ix + 1048576) * 2097152 + (iz + 1048576);
 
@@ -7936,9 +9784,20 @@ function createSuburbSource(opts) {
       buildings: ch.buildings.map(movedBuilding),
       streets: ch.streets.map(movedStreet),
       stub: null,
-      houses: ch.stats.houses,
+      // Urban cross streets as paving capsules (world coordinates).
+      paves: [],
+      houses: ch.stats.houses || 0,
       violations: ch.stats.violations,
     };
+    // Urban cross streets: one capsule each, from the road's edge to the far end.
+    for (const pv of ch.paves || []) {
+      const P = toWorld(pv.px, pv.pz);
+      const Q = toWorld(pv.qx, pv.qz);
+      const shape = { c, px: P[0], pz: P[1], qx: Q[0], qz: Q[1], r1: pv.r, bx: Q[0], bz: Q[1], r2: 0 };
+      rec.paves.push(shape);
+      addPave(shape);
+      stats.streets += 1;
+    }
     if (ch.axis) {
       // The cul-de-sac's paving as two shapes: the street with its sidewalks
       // (from the collector's centre to the turning circle) and the circle.
@@ -7953,6 +9812,7 @@ function createSuburbSource(opts) {
     chunks.set(c, rec);
     stats.planned += 1;
     stats.houses += rec.houses;
+    stats.buildings += rec.buildings.length;
     stats.violations += rec.violations;
     const ms = scSuburbNow() - t0;
     stats.planMs += ms;
@@ -7978,8 +9838,9 @@ function createSuburbSource(opts) {
 
   return {
     plan,
+    kind,
     chunkNodes: cn,
-    version: SUBURB_PLAN_VERSION,
+    version,
     seed: plan.seed,
     align(node) {
       if (T || !node || !node.p || !Number.isInteger(node.i) || node.i < 0) return false;
@@ -8046,10 +9907,10 @@ function createSuburbSource(opts) {
     wanted(k, ahead, behind) {
       if (!T) return [];
       const out = [];
-      // A chunk's k1 is at most its window's end, 80 nodes past its start.
+      // A chunk's k1 is at most `reach` nodes past its start.
       // Chunks before the first planned one were never cleared of trees: left out.
       if (first === null) return out;
-      const c0 = Math.max(first, Math.floor((k - behind - 96) / cn));
+      const c0 = Math.max(first, Math.floor((k - behind - reach - cn) / cn));
       const c1 = Math.floor((k + ahead) / cn);
       for (let c = c0; c <= c1; c++) {
         // Planned already when the engine created its nodes; planned now otherwise.
@@ -8085,8 +9946,8 @@ function createSuburbSource(opts) {
         violations += rec.violations;
       }
       return {
-        kind: 'suburb',
-        version: SUBURB_PLAN_VERSION,
+        kind,
+        version,
         seed: plan.seed,
         chunkNodes: cn,
         aligned: T ? { node: T.node, theta: T.theta } : null,
@@ -8096,7 +9957,7 @@ function createSuburbSource(opts) {
         streets: { streets },
         planMs: Math.round(stats.planMs * 10) / 10,
         maxPlanMs: stats.maxPlanMs,
-        totals: { chunks: stats.planned, houses: stats.houses, stubs: stats.stubs, pruned: stats.pruned, violations: stats.violations },
+        totals: { chunks: stats.planned, buildings: stats.buildings, houses: stats.houses, stubs: stats.stubs, streets: stats.streets, pruned: stats.pruned, violations: stats.violations },
         // Kept footprints closer to the road than the clearance rule, in the chunks held.
         violations,
       };
@@ -8105,10 +9966,43 @@ function createSuburbSource(opts) {
 }
 
 
+/* --- source-urban.js --- */
+// Urban source of the map layer (worlds-plan.md §4.10, WP19): the street
+// wall, corner buildings, cross streets and paving of an urban world.
+//
+// The urban plan (packages/world-plan/src/urban/plan.js) has the suburb
+// plan's shape (chunk, hash, gapAt, poseAt, chunkNodes, seed), so the suburb
+// source (source-suburb.js) serves it: one rigid motion onto the live road
+// from the first node the facade sees, chunks planned as the engine creates
+// their nodes and moved into world coordinates once, their footprints and
+// cross streets marked so no tree or grass stands on them, the kerb cut at
+// every cross street's mouth, and the chunks streamed round the car by the
+// map layer (build-buildings.js). The plan reuses the corridor's own lattice
+// walk (opts.walk), so the road and its blocks come from one set of draws.
+//
+// Top-level names carry the SC_ / sc prefix: world.js shares one scope.
+
+
+
+
+/**
+ * Urban source for a seed. opts: { seed, steerAt(k), widthAt(k), outerAt(k),
+ * onChunk(c, chunk), walk } (walk: the urban walk of the corridor's feature
+ * source, or none to draw it again from the seed). Returns the suburb
+ * source's interface over the urban plan (state().kind 'urban').
+ */
+function createUrbanSource(opts) {
+  const o = opts || {};
+  const plan = createUrbanPlan({ seed: o.seed, steerAt: o.steerAt, widthAt: o.widthAt, outerAt: o.outerAt, walk: o.walk || null });
+  return createSuburbSource(Object.assign({}, o, { plan, kind: 'urban' }));
+}
+
+
 /* --- build-buildings.js --- */
 // Map layer of the scenery (worlds-plan.md §4.8, WP16): the buildings, side
 // streets and side-street sidewalks of a map world, streamed along the road;
-// and a suburban world's houses and cul-de-sacs (WP18).
+// a suburban world's houses and cul-de-sacs (WP18); and an urban world's
+// street wall, cross streets and paving (WP19).
 //
 // A source sorts everything into chunks of 16 nodes and records for each the
 // last node any of it is within range of (k1): a map world's plan
@@ -8180,7 +10074,8 @@ function scNightOf(sun) {
 
 class ScMapLayer {
   /**
-   * source: createMapSource's or createSuburbSource's result: { chunkNodes,
+   * source: createMapSource's or createSuburbSource's result (suburban and
+   * urban): { chunkNodes,
    * wanted(k, ahead, behind) -> [c], items(c) -> { buildings, streets, k1 }
    * or null, findBuilding(id) -> { b, c } or null, state() }.
    */
@@ -8294,16 +10189,22 @@ class ScMapLayer {
       st.pieces.forEach((p, j) => items.push(['p', st, j, (p.left.length + p.right.length) / 3]));
       st.walks.forEach((w, j) => items.push(['w', st, j, (w.left.length + w.right.length) / 3]));
     }
-    // Origin: the first member's first point, rounded (float precision).
+    // Origin: the first member's first point, rounded (float precision). An
+    // urban chunk's paving is a street of sidewalks only (no pieces).
     let ox = 0;
     let oz = 0;
     if (rec.buildings.length) {
       ox = Math.round(rec.buildings[0].outer[0]);
       oz = Math.round(rec.buildings[0].outer[1]);
-    } else if (rec.streets.length) {
-      const p = rec.streets[0].pieces[0];
-      ox = Math.round(p.left[0]);
-      oz = Math.round(p.left[1]);
+    } else {
+      for (const st of rec.streets) {
+        const e = (st.pieces[0] && st.pieces[0].left) || (st.walks[0] && st.walks[0].left);
+        if (e && e.length >= 2) {
+          ox = Math.round(e[0]);
+          oz = Math.round(e[1]);
+          break;
+        }
+      }
     }
     this.stats.jobs += 1;
     return {
@@ -8312,7 +10213,8 @@ class ScMapLayer {
       pos: 0,
       out: mkArrays(),
       road: mkRoadArrays(),
-      opts: { originX: ox, originZ: oz },
+      // Window panes of the chunk's facades, and the lit ones (MK_WINDOWS).
+      opts: { originX: ox, originZ: oz, windows: { panes: 0, lit: 0 } },
       heightAt: this._heightFn(sc, yRef),
       tris: { buildings: 0, streets: 0, walks: 0 },
       buildings: rec.buildings.length,
@@ -8349,7 +10251,8 @@ class ScMapLayer {
         const st = it;
         const at = (x, z) => job.heightAt(x, z) + SC_STREET_LIFT;
         if (type === 'p') job.tris.streets += mkStreetArrays(job.road, { ...st, pieces: [st.pieces[j]] }, at, job.opts);
-        else job.tris.walks += mkWalkArrays(job.out, { ...st, walks: [st.walks[j]] }, at, job.opts, MK_LIMITS.sideKerb);
+        // A street may set its kerb height (an urban world's paving up to the facades).
+        else job.tris.walks += mkWalkArrays(job.out, { ...st, walks: [st.walks[j]] }, at, job.opts, typeof st.kerb === 'number' ? st.kerb : MK_LIMITS.sideKerb);
       }
       const now = scNowMs();
       const dt = now - ti;
@@ -8378,7 +10281,7 @@ class ScMapLayer {
 
   _finish(sc, job) {
     const T = sc.three.classes;
-    const rec = { c: job.c, meshes: [], geometries: [], triangles: 0, vertices: 0, tris: job.tris, buildings: job.buildings, streets: job.streets };
+    const rec = { c: job.c, meshes: [], geometries: [], triangles: 0, vertices: 0, tris: job.tris, buildings: job.buildings, streets: job.streets, windows: job.opts.windows };
     const out = job.out;
     if (out.indices.length > 0) {
       const g = new T.BufferGeometry();
@@ -8494,12 +10397,18 @@ class ScMapLayer {
     let meshes = 0;
     let buildings = 0;
     let streets = 0;
+    let panes = 0;
+    let lit = 0;
     for (const rec of this.chunks.values()) {
       triangles += rec.triangles;
       vertices += rec.vertices;
       meshes += rec.meshes.length;
       buildings += rec.buildings;
       streets += rec.streets;
+      if (rec.windows) {
+        panes += rec.windows.panes;
+        lit += rec.windows.lit;
+      }
     }
     return Object.assign(this.src.state(), {
       layout: { chunkNodes: this.cn, behind: this.behind, ahead: this.ahead, budgetMs: SC_MAP_BUDGET_MS, warmMs: SC_MAP_WARM_MS },
@@ -8509,6 +10418,8 @@ class ScMapLayer {
       triangles: triangles,
       vertices: vertices,
       inRange: { buildings: buildings, streets: streets },
+      // Window panes on the facades built, and the share lit at night (MK_WINDOWS).
+      windows: { panes: panes, lit: lit, share: panes ? Math.round((lit / panes) * 1000) / 1000 : null },
       building: this.job ? { c: this.job.c, done: this.job.pos, of: this.job.items.length } : null,
       warm: this.warm,
       atlas: !!this.atlas,
@@ -9231,9 +11142,9 @@ function scBoxArrays(size) {
  * facade follows the drive (S7).
  *
  * A test world's steers come from its table. A synthetic world (highway,
- * suburban) has no table: when the engine starts a road it names its seed
- * (_engineBegin), and the steers come from a generator laid out from that
- * seed (packages/world-plan/src/synth/, corridor/steer.js), endlessly.
+ * suburban, urban) has no table: when the engine starts a road it names its
+ * seed (_engineBegin), and the steers come from a generator laid out from
+ * that seed (packages/world-plan/src/synth/, corridor/steer.js), endlessly.
  *
  * Suburban worlds (WP18). Beside the collector stand detached houses and
  * cul-de-sacs, planned from the same seed chunk by chunk
@@ -9245,6 +11156,11 @@ function scBoxArrays(size) {
  * street. A chunk's content does not depend on where the road lies or which
  * chunk was planned first: scenery.hashes(from, to) is the same after a
  * reload and in Node.
+ *
+ * Urban worlds (WP19) work the same way: the road walks a lattice of blocks
+ * (synth/urban.js), and the urban plan (packages/world-plan/src/urban/
+ * plan.js, scenery/source-urban.js) lines it with a street wall, chamfered
+ * corner buildings, cross streets and paving up to the facades.
  *
  * The world is read once per page load. `set()` stores the intent for the next
  * load and `apply()` reloads, the same model as `LaneRoads` and the seed.
@@ -9350,19 +11266,21 @@ function scBoxArrays(size) {
  *                                    highway kit of motorway zones; WP16: a
  *                                    map world's buildings and side streets;
  *                                    WP18: a suburban world's houses and
- *                                    cul-de-sacs; streamed along the road):
- *                                    state() (with `violations` and a `map`
- *                                    section in map and suburban worlds),
+ *                                    cul-de-sacs; WP19: an urban world's
+ *                                    street wall and cross streets; streamed
+ *                                    along the road): state() (with
+ *                                    `violations` and a `map` section in map,
+ *                                    suburban and urban worlds),
  *                                    enabled(on?), features(from, to)
  *                                    (overpasses, gantries and noise walls by
- *                                    node), hashes(from, to) (a suburban
- *                                    world's chunk hashes), testBox({ ahead,
+ *                                    node), hashes(from, to) (a suburban or
+ *                                    urban world's chunk hashes), testBox({ ahead,
  *                                    side, size, offset }), clearTestBox()
  *
  * Query parameters (persisted like ?seed=):
- *   ?world=rural | highway | suburban | test:<name> |
+ *   ?world=rural | highway | suburban | urban | test:<name> |
  *          test:seg:<count>x<steer>,... | map:<id>@<ver>, a highway,
- *          suburban or test spec optionally ending in ;hand:right
+ *          suburban, urban or test spec optionally ending in ;hand:right
  *          (right-hand traffic)
  *   ?map=<id>@<ver>               short for ?world=map:<id>@<ver>
  *   &worldPose=x,z,heading        pose of node 0, test worlds only
@@ -9393,10 +11311,12 @@ function scBoxArrays(size) {
  *                     the clear raster; returns _decoAt(node.i)
  *   _clearAt(x, z)    trees and field walls cleared at world (x, z)
  *   _builtAt(x, z)    a map world's building (or a suburban world's house or
- *                     cul-de-sac) stands in the 10 m cell of world (x, z) or
- *                     next to it: no near tree there either
+ *                     cul-de-sac, an urban world's building or cross street)
+ *                     stands in the 10 m cell of world (x, z) or next to it:
+ *                     no near tree there either
  *   _paves()          boolean, constant for the page: the world has paving
- *                     off the road (a suburban world's cul-de-sacs)
+ *                     off the road (a suburban world's cul-de-sacs, an urban
+ *                     world's cross streets)
  *   _pavedAt(x, z)    world (x, z) lies on, or within a grass blade's reach
  *                     of, that paving: no grass there
  *   _apron(k, w)      metres beyond the engine's verge where the terrain is
@@ -9418,8 +11338,9 @@ function scBoxArrays(size) {
  *   _engineBegin({ seed, initial })  the engine starts a road from this seed
  *                     (each load and live regeneration, before the first
  *                     _steer), with the car at node `initial`; a synthetic
- *                     world lays its road out from the seed, a suburban one
- *                     plans its houses from a little behind `initial`
+ *                     world lays its road out from the seed, a suburban or
+ *                     urban one plans its buildings from a little behind
+ *                     `initial`
  *   _engineAttach(h)  { roadState, ego, sceneConfig, THREE, world } once the
  *                     car is placed (THREE: the engine's three.js module,
  *                     world: its world manager, whose container the scenery
@@ -9428,6 +11349,8 @@ function scBoxArrays(size) {
  *   _engineReset()    the engine is regenerating the road
  *   _engineSteerError(k, detail)  a steer was unusable; the engine went straight
  */
+
+
 
 
 
@@ -9469,13 +11392,18 @@ function readEngineSeed() {
 const WORLD_SYNTH_SOURCES = {
   highway: { stream: HIGHWAY_STREAM, source: highwayFeatureSource, rules: HIGHWAY_RULES },
   suburban: { stream: SUBURBAN_STREAM, source: suburbanFeatureSource, rules: SUBURBAN_RULES },
+  urban: { stream: URBAN_STREAM, source: urbanFeatureSource, rules: URBAN_RULES },
 };
 
-/** Steer source of a synthetic world for a seed (packages/world-plan/src/synth/build.js, inlined). */
+/**
+ * Steer source of a synthetic world for a seed (packages/world-plan/src/synth/build.js, inlined).
+ * `feature` is the feature source (an urban one carries the lattice walk its plan reuses).
+ */
 function buildSynth(generator, seed, source) {
   const def = WORLD_SYNTH_SOURCES[generator.kind];
-  const profile = createCurvatureProfile(def.source(createSynthRng(seed, def.stream)));
-  return { kind: generator.kind, version: generator.version, seed: seed, source: source, profile: profile, corridor: createSteerCorridor(profile), rules: def.rules };
+  const feature = def.source(createSynthRng(seed, def.stream));
+  const profile = createCurvatureProfile(feature);
+  return { kind: generator.kind, version: generator.version, seed: seed, source: source, feature: feature, profile: profile, corridor: createSteerCorridor(profile), rules: def.rules };
 }
 
 function readWorldQuery() {
@@ -9823,25 +11751,40 @@ let worldScenery = null;
 // its chain has loaded; a suburban world's suburb proxy (below), from load.
 let worldMapSource = null;
 
-// --- Suburban worlds (WP18) ---------------------------------------------------
-// The houses and cul-de-sacs are planned from the seed the engine names, in
-// the plan's own frame, and placed on the live road from its first node
-// (source-suburb.js). A chunk is planned as the engine creates its nodes, from
-// a little behind the start node on, so its footprints are in the clear
-// raster before the engine decorates the terrain round them.
-const WORLD_SUBURB = !!(worldActive.generator && worldActive.generator.kind === 'suburban');
+// --- Suburban (WP18) and urban (WP19) worlds -----------------------------------
+// The buildings and side streets are planned from the seed the engine names,
+// in the plan's own frame, and placed on the live road from its first node
+// (source-suburb.js, source-urban.js). A chunk is planned as the engine
+// creates its nodes, from a little behind the start node on, so its
+// footprints are in the clear raster before the engine decorates the terrain
+// round them. (The names say suburb; an urban world takes the same path.)
+const WORLD_URBAN = !!(worldActive.generator && worldActive.generator.kind === 'urban');
+const WORLD_SUBURB = WORLD_URBAN || !!(worldActive.generator && worldActive.generator.kind === 'suburban');
 // Chunks are planned from this many nodes behind the engine's start node.
 const WORLD_SUBURB_BEHIND = 100;
 // The engine's start node (_engineBegin), or 0 until it names it.
 let worldStartNode = 0;
 let worldSuburb = null;
 
-/** Mark a placed chunk's houses and cul-de-sac in the clear raster. */
+/** A capsule (from p to q, radius r) as a box in the clear raster. */
+function markCapsule(px, pz, qx, qz, r, k1) {
+  const dx = qx - px;
+  const dz = qz - pz;
+  const l = Math.hypot(dx, dz) || 1;
+  const nx = (-dz / l) * r;
+  const nz = (dx / l) * r;
+  const ex = (dx / l) * r;
+  const ez = (dz / l) * r;
+  worldBuilt.addRing([px + nx - ex, pz + nz - ez, qx + nx + ex, qz + nz + ez, qx - nx + ex, qz - nz + ez, px - nx - ex, pz - nz - ez], k1, BUILT_PAD);
+}
+
+/** Mark a placed chunk's buildings, cul-de-sac or cross streets in the clear raster. */
 function markSuburbChunk(c, rec) {
   for (const b of rec.buildings) worldBuilt.addRing(b.outer, Math.ceil(b.k1), BUILT_PAD);
+  const k1 = Math.ceil(rec.k1);
+  for (const p of rec.paves || []) markCapsule(p.px, p.pz, p.qx, p.qz, p.r1, k1);
   const s = rec.stub;
   if (!s) return;
-  const k1 = Math.ceil(rec.k1);
   // The street and its sidewalks as a box, the turning circle as a 16-gon.
   const dx = s.qx - s.px;
   const dz = s.qz - s.pz;
@@ -9857,14 +11800,14 @@ function markSuburbChunk(c, rec) {
   worldBuilt.addRing(ring, k1, BUILT_PAD);
 }
 
-/** The suburb source of the seed the road is laid out from (rebuilt when it changes). */
+/** The suburb (or urban) source of the seed the road is laid out from (rebuilt when it changes). */
 function suburbActive() {
   if (!WORLD_SUBURB) return null;
   const syn = synthActive();
   if (!worldSuburb || worldSuburb.seed !== syn.seed) {
     if (worldSuburb) worldBuilt.clear();
     const corridor = syn.corridor;
-    worldSuburb = createSuburbSource({
+    const opts = {
       seed: syn.seed,
       steerAt: (k) => corridor.steerAt(k),
       widthAt: (k) => {
@@ -9876,7 +11819,10 @@ function suburbActive() {
         return kit && kit.kerb ? kitOuter(kit) : 0;
       },
       onChunk: markSuburbChunk,
-    });
+    };
+    // The urban plan walks the corridor's own lattice walk.
+    if (WORLD_URBAN) opts.walk = syn.feature && syn.feature.walk;
+    worldSuburb = WORLD_URBAN ? createUrbanSource(opts) : createSuburbSource(opts);
   }
   return worldSuburb;
 }
@@ -9902,7 +11848,7 @@ function suburbNode(node) {
 // What the map layer and the kerbs read: always the current seed's source.
 const worldSuburbProxy = WORLD_SUBURB
   ? {
-    chunkNodes: SUBURB_CHUNK,
+    chunkNodes: WORLD_URBAN ? URBAN_CHUNK : SUBURB_CHUNK,
     gapAt: (side, k) => suburbActive().gapAt(side, k),
     wanted: (k, ahead, behind) => suburbActive().wanted(k, ahead, behind),
     items: (c) => suburbActive().items(c),
@@ -9912,15 +11858,15 @@ const worldSuburbProxy = WORLD_SUBURB
   : null;
 if (worldSuburbProxy) worldMapSource = worldSuburbProxy;
 
-/** Chunk hashes of a suburban world's plan, chunks from..to (WP18 acceptance). */
+/** Chunk hashes of a suburban or urban world's plan, chunks from..to (WP18, WP19 acceptance). */
 function suburbHashes(from, to) {
   const src = suburbActive();
-  if (!src) return { ok: false, code: 'no_suburb', message: 'only a suburban world plans houses from the seed' };
+  if (!src) return { ok: false, code: 'no_suburb', message: 'only a suburban or urban world plans its buildings from the seed' };
   const a = Math.floor(Number(from));
   const b = Math.floor(Number(to));
   if (!isFinite(a) || !isFinite(b) || a < 0 || b < a) return { ok: false, code: 'bad_range', message: 'from and to must be chunk indices with 0 <= from <= to' };
   if (b - a >= 256) return { ok: false, code: 'bad_range', message: 'at most 256 chunks at a time' };
-  return { ok: true, seed: src.seed, version: src.version, chunkNodes: src.chunkNodes, from: a, to: b, hashes: src.hashes(a, b) };
+  return { ok: true, kind: src.kind, seed: src.seed, version: src.version, chunkNodes: src.chunkNodes, from: a, to: b, hashes: src.hashes(a, b) };
 }
 
 /** Build the scenery layer for the active decoration table or map (once). */
@@ -10127,7 +12073,7 @@ const worldSceneryApi = {
   state: () => sceneryState(),
   /** Overpasses, gantries and noise walls of the highway kit between two nodes. */
   features: (from, to) => sceneryFeatures(from, to),
-  /** A suburban world's chunk hashes (its plan, independent of where the road lies). */
+  /** A suburban or urban world's chunk hashes (its plan, independent of where the road lies). */
   hashes: (from, to) => suburbHashes(from, to),
   /** Show (default) or hide the layer for this page; returns whether it is shown. */
   enabled(on) {
@@ -10248,7 +12194,7 @@ const WorldRoads = {
       try {
         suburbNode(node);
       } catch (e) {
-        console.error('WorldRoads: suburb chunk not planned at node ' + node.i, e);
+        console.error('WorldRoads: ' + (WORLD_URBAN ? 'urban' : 'suburb') + ' chunk not planned at node ' + node.i, e);
       }
     }
     return engineDecoOf(node.i);

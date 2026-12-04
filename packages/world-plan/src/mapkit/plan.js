@@ -59,6 +59,8 @@ export const MK_LIMITS = Object.freeze({
   sideKerb: 0.1,
   // Samples of the road per node (the spline between nodes is a quadratic Bezier).
   samples: 5,
+  // Longest step along a kerb return's arc (m; mkKerbReturn).
+  returnStep: 0.5,
   // Grid cells (m): fine, for clearance and cuts; coarse, for ranges.
   fineCell: 8,
   fineReach: 14,
@@ -940,13 +942,349 @@ function mkPlanStreet(cor, cand, onStreet, stats) {
   return st;
 }
 
+// --- kerb returns -------------------------------------------------------------------
+//
+// Where a side street leaves a kerbed road, the kerb turns the corner on an
+// arc (a kerb return) instead of stopping square: an arc of radius R tangent
+// to the road's kerb line (the carriageway edge) at T1 and to the street's
+// edge at T2. Between the old square corner and the arc lies asphalt (the
+// fill, reaching MK_LIMITS.mouthOverlap onto the carriageway like a mouth's
+// ribbon); between the arc and the outer edges of the road's pavement and the
+// street's sidewalk, a paved corner with the kerb face on the arc. The road's
+// kerb kit stops at the road sample beyond T1 (kS), the fill and the corner
+// running on along the kerb line to it, so the kit's gap ends on a sample.
+
+/** Root of f in [a, b], f(a) and f(b) of opposite signs (Illinois regula falsi). */
+function mkSolve(f, a, b, fa, fb) {
+  let last = 0;
+  for (let it = 0; it < 60; it++) {
+    const c = (a * fb - b * fa) / (fb - fa);
+    const fc = f(c);
+    if (!(fc === fc)) return NaN;
+    if (Math.abs(fc) < 1e-9 || Math.abs(b - a) < 1e-9) return c;
+    if (fc * fb > 0) {
+      b = c;
+      fb = fc;
+      if (last < 0) fa /= 2;
+      last = -1;
+    } else {
+      a = c;
+      fa = fc;
+      if (last > 0) fb /= 2;
+      last = 1;
+    }
+  }
+  return (a + b) / 2;
+}
+
+/** Point of the road at fractional node k, `off` metres beyond the carriageway edge on `side`, and the road there. */
+function mkKerbPoint(cor, k, side, off) {
+  const m = k * MK_LIMITS.samples;
+  let i = Math.floor(m);
+  if (i < 0) i = 0;
+  if (i > cor.samples - 2) i = cor.samples - 2;
+  const t = Math.max(0, Math.min(1, m - i));
+  const x = cor.sx[i] + t * (cor.sx[i + 1] - cor.sx[i]);
+  const z = cor.sz[i] + t * (cor.sz[i + 1] - cor.sz[i]);
+  let nx = cor.snx[i] + t * (cor.snx[i + 1] - cor.snx[i]);
+  let nz = cor.snz[i] + t * (cor.snz[i + 1] - cor.snz[i]);
+  const l = Math.hypot(nx, nz) || 1;
+  nx /= l;
+  nz /= l;
+  const r = mkRoadAt(cor, k);
+  const d = r.w + off;
+  return { x: x + side * nx * d, z: z + side * nz * d, road: r };
+}
+
+/**
+ * Kerb return of one corner of a side street's mouth (see above). o: {
+ *   ex, ez    a point on the street's edge line
+ *   dx, dz    unit direction of that edge, away from the road
+ *   nx, nz    unit normal of the edge, away from the street (into the corner)
+ *   side      the road side (-1 / +1) the street leaves from
+ *   radius    R (m), more than the road's pavement and the street's sidewalk
+ *   walk      the street's sidewalk width (m)
+ *   overlap   how far the fill reaches onto the carriageway (m)
+ * }
+ * Returns null when no arc fits, else { kT, kS, x1, z1, x2, z2, cx, cz,
+ * fill: { left, right }, walk: { side: -1, left, right, corner: true } }: kT the
+ * fractional node of T1, kS the road sample where the kerb kit stops, T1 and
+ * T2 the tangent points, C the arc's centre. The fill is a ribbon whose left
+ * edge runs along the kerb line from kS to T1 and round the arc to T2; the
+ * walk's right edge (the kerb face, side -1) is the same line, its left edge
+ * the pavement's and the sidewalk's outer edges. Points are [x, z, v], v the
+ * distance along the kerb.
+ */
+export function mkKerbReturn(cor, o) {
+  const R = o.radius;
+  const side = o.side;
+  const ov = o.overlap;
+  // Distance beyond the carriageway edge on the street's side (negative on it).
+  const marginAt = (x, z) => {
+    const near = mkNearest(cor, x, z);
+    if (!near) return NaN;
+    return near.side === side ? near.d - near.w : -near.d - near.w;
+  };
+  const latAt = (x, z) => (x - o.ex) * o.nx + (z - o.ez) * o.nz;
+  // The centre: R from the street's edge, R beyond the carriageway edge.
+  const centre = (t) => [o.ex + o.dx * t + o.nx * R, o.ez + o.dz * t + o.nz * R];
+  const fC = (t) => {
+    const c = centre(t);
+    return marginAt(c[0], c[1]) - R;
+  };
+  let t0 = -2;
+  let f0 = fC(t0);
+  if (!(f0 < 0)) return null;
+  let t1 = t0;
+  let f1 = f0;
+  while (f1 < 0 && t1 < 40) {
+    t0 = t1;
+    f0 = f1;
+    t1 += 0.5;
+    f1 = fC(t1);
+    if (!(f1 === f1)) return null;
+  }
+  if (!(f1 >= 0)) return null;
+  const tc = f1 === 0 ? t1 : mkSolve(fC, t0, t1, f0, f1);
+  if (!(tc === tc)) return null;
+  const [cx, cz] = centre(tc);
+  const nearC = mkNearest(cor, cx, cz);
+  if (!nearC || nearC.side !== side) return null;
+  const dC = Math.hypot(cx - nearC.qx, cz - nearC.qz) || 1;
+  const x1 = cx + ((nearC.qx - cx) * R) / dC;
+  const z1 = cz + ((nearC.qz - cz) * R) / dC;
+  const x2 = cx - o.nx * R;
+  const z2 = cz - o.nz * R;
+  const kT = nearC.k;
+  const outerW = nearC.outer;
+  if (!(R > outerW) || !(R > o.walk)) return null;
+  // The kit stops at the road sample beyond T1, away from the street: the
+  // corner lies toward +k when the edge's normal runs with the road.
+  const S = MK_LIMITS.samples;
+  const iq = Math.max(0, Math.min(cor.samples - 1, Math.round(kT * S)));
+  const dirK = o.nx * cor.snz[iq] - o.nz * cor.snx[iq] > 0 ? 1 : -1;
+  const vS = kT * S;
+  const rS = Math.round(vS);
+  const kS = (Math.abs(vS - rS) < 1e-3 ? rS : dirK > 0 ? Math.ceil(vS) : Math.floor(vS)) / S;
+  // One ray from C through the arc point at angle phi: its point A, how far
+  // beyond A the fill reaches (to the carriageway overlap or the street's
+  // edge, whichever comes first) and how far toward C the corner's paving
+  // reaches (out of the pavement and out of the sidewalk, whichever is later).
+  const ray = (phi) => {
+    const ux = Math.cos(phi);
+    const uz = Math.sin(phi);
+    const ax = cx + R * ux;
+    const az = cz + R * uz;
+    const lat = latAt(ax, az);
+    const un = ux * o.nx + uz * o.nz;
+    const se = un < -1e-9 ? Math.max(0, -lat / un) : Infinity;
+    const top = Math.min(se, R + ov + 2);
+    const g = (s) => marginAt(ax + s * ux, az + s * uz) + ov;
+    const g0 = g(0);
+    const gt = g(top);
+    let sm = Infinity;
+    if (g0 <= 0) sm = 0;
+    else if (gt <= 0) sm = mkSolve(g, 0, top, g0, gt);
+    const fillS = Math.min(se, sm);
+    const h = (s) => marginAt(ax - s * ux, az - s * uz) - outerW;
+    const h0 = h(0);
+    const hR = h(R);
+    const sk = h0 >= 0 ? 0 : hR > 0 ? mkSolve(h, 0, R, h0, hR) : R;
+    const sw = lat >= o.walk ? 0 : -un > 1e-9 ? (o.walk - lat) / -un : R;
+    const walkS = Math.min(R, Math.max(sk, sw));
+    return { ax, az, ux, uz, fillS: fillS === Infinity ? 0 : fillS, walkS, fillE: se <= sm, walkK: sk >= sw };
+  };
+  const a1 = Math.atan2(z1 - cz, x1 - cx);
+  let da = Math.atan2(z2 - cz, x2 - cx) - a1;
+  if (da > Math.PI) da -= Math.PI * 2;
+  if (da < -Math.PI) da += Math.PI * 2;
+  const n = Math.max(6, Math.ceil((Math.abs(da) * R) / MK_LIMITS.returnStep));
+  const phis = [];
+  for (let i = 0; i <= n; i++) phis.push(a1 + (da * i) / n);
+  let rays = phis.map(ray);
+  if (rays.some((r) => !(r.fillS === r.fillS) || !(r.walkS === r.walkS))) return null;
+  // Where the outer edges turn a corner between two rays, a ray through it.
+  const extra = [];
+  for (let i = 0; i < n; i++) {
+    for (const key of ['fillE', 'walkK']) {
+      if (rays[i][key] === rays[i + 1][key]) continue;
+      let lo = phis[i];
+      let hi = phis[i + 1];
+      for (let it = 0; it < 40; it++) {
+        const mid = (lo + hi) / 2;
+        if (ray(mid)[key] === rays[i][key]) lo = mid;
+        else hi = mid;
+      }
+      extra.push((lo + hi) / 2);
+    }
+  }
+  if (extra.length) {
+    const all = phis.concat(extra);
+    all.sort((p, q) => (da > 0 ? p - q : q - p));
+    rays = all.map(ray);
+  }
+  const fl = [];
+  const fr = [];
+  const wl = [];
+  const wr = [];
+  let v = 0;
+  let px = null;
+  let pz = null;
+  const add = (ix, iz, fx, fz, wx, wz) => {
+    if (px !== null) v += Math.hypot(ix - px, iz - pz);
+    px = ix;
+    pz = iz;
+    fl.push(ix, iz, v);
+    fr.push(fx, fz, v);
+    wr.push(ix, iz, v);
+    wl.push(wx, wz, v);
+  };
+  // Along the kerb from the kit's end to T1 (none when T1 is on a sample).
+  if (Math.abs(kS - kT) > 1e-6) {
+    const k = mkKerbPoint(cor, kS, side, 0);
+    const f = mkKerbPoint(cor, kS, side, -ov);
+    const w = mkKerbPoint(cor, kS, side, k.road.outer);
+    add(k.x, k.z, f.x, f.z, w.x, w.z);
+  }
+  for (const r of rays) {
+    add(r.ax, r.az, r.ax + r.fillS * r.ux, r.az + r.fillS * r.uz, r.ax - r.walkS * r.ux, r.az - r.walkS * r.uz);
+  }
+  return {
+    kT,
+    kS,
+    x1,
+    z1,
+    x2,
+    z2,
+    cx,
+    cz,
+    fill: { left: fl, right: fr },
+    walk: { side: -1, left: wl, right: wr, corner: true },
+  };
+}
+
+/** Polyline [x, z, v, ...] without its points before the line through (x, z) across unit d, near it; null if it never crosses. */
+function mkClipStart(list, x, z, dx, dz, reach) {
+  const n = list.length / 3;
+  const ahead = (i) => (list[3 * i] - x) * dx + (list[3 * i + 1] - z) * dz;
+  const near = (i) => Math.hypot(list[3 * i] - x, list[3 * i + 1] - z) < reach;
+  let i0 = 0;
+  while (i0 < n && near(i0) && ahead(i0) < 0) i0++;
+  if (i0 === 0) return list.slice();
+  if (i0 >= n) return null;
+  const a = ahead(i0 - 1);
+  const b = ahead(i0);
+  const t = a === b ? 0 : a / (a - b);
+  const p = 3 * (i0 - 1);
+  const q = 3 * i0;
+  const out = [list[p] + t * (list[q] - list[p]), list[p + 1] + t * (list[q + 1] - list[p + 1]), list[p + 2] + t * (list[q + 2] - list[p + 2])];
+  return out.concat(list.slice(q));
+}
+
+/** The same at the polyline's end. */
+function mkClipEnd(list, x, z, dx, dz, reach) {
+  const rev = [];
+  for (let i = list.length - 3; i >= 0; i -= 3) rev.push(list[i], list[i + 1], list[i + 2]);
+  const c = mkClipStart(rev, x, z, dx, dz, reach);
+  if (!c) return null;
+  const out = [];
+  for (let i = c.length - 3; i >= 0; i -= 3) out.push(c[i], c[i + 1], c[i + 2]);
+  return out;
+}
+
+/**
+ * Kerb returns at every mouth of street st (mkPlanStreet's), radius R: the
+ * mouth's gap runs from one corner's kS to the other's, the fills join the
+ * street's pieces (marked corner: true) and the corners its walks, and its
+ * sidewalks start at T2. A mouth whose corners do not both fit keeps its
+ * square gap. Returns the number of corners added.
+ */
+function mkStreetReturns(cor, st, R) {
+  const L = MK_LIMITS;
+  let added = 0;
+  const reach = R + L.sideWalk + 8;
+  const fills = [];
+  const corners = [];
+  for (const p of st.pieces) {
+    for (const m of p.mouths) {
+      const head = m.end === 'head';
+      const pick = (list, j) => {
+        const n = list.length / 3;
+        const i = head ? Math.min(j, n - 1) : Math.max(0, n - 1 - j);
+        return [list[3 * i], list[3 * i + 1]];
+      };
+      // Each edge's end on the carriageway, and its direction away from the road.
+      const el = pick(p.left, 0);
+      const er = pick(p.right, 0);
+      const dirOf = (list, e) => {
+        for (let j = 1; j < list.length / 3; j++) {
+          const q = pick(list, j);
+          const l = Math.hypot(q[0] - e[0], q[1] - e[1]);
+          if (l >= 4) return [(q[0] - e[0]) / l, (q[1] - e[1]) / l];
+        }
+        return null;
+      };
+      const dl = dirOf(p.left, el);
+      const dr = dirOf(p.right, er);
+      if (!dl || !dr) continue;
+      let dx = dl[0] + dr[0];
+      let dz = dl[1] + dr[1];
+      const dlen = Math.hypot(dx, dz) || 1;
+      dx /= dlen;
+      dz /= dlen;
+      // Normal of the left edge away from the street: from the right edge, across d.
+      let nx = el[0] - er[0];
+      let nz = el[1] - er[1];
+      const along = nx * dx + nz * dz;
+      nx -= along * dx;
+      nz -= along * dz;
+      const nlen = Math.hypot(nx, nz);
+      if (!(nlen > 1e-6)) continue;
+      nx /= nlen;
+      nz /= nlen;
+      const base = { dx, dz, side: m.side, radius: R, walk: L.sideWalk, overlap: L.mouthOverlap };
+      const rl = mkKerbReturn(cor, Object.assign({ ex: el[0], ez: el[1], nx, nz }, base));
+      const rr = mkKerbReturn(cor, Object.assign({ ex: er[0], ez: er[1], nx: -nx, nz: -nz }, base));
+      if (!rl || !rr) continue;
+      // The street's sidewalks start at T2 (walk side -1 is on the street's left).
+      const clipped = [];
+      let ok = true;
+      for (const w of st.walks) {
+        const r = w.side < 0 ? rl : rr;
+        const clip = head ? mkClipStart : mkClipEnd;
+        const left = clip(w.left, r.x2, r.z2, dx, dz, reach);
+        const right = clip(w.right, r.x2, r.z2, dx, dz, reach);
+        if (!left || !right || left.length !== right.length) {
+          ok = false;
+          break;
+        }
+        clipped.push({ side: w.side, left, right });
+      }
+      if (!ok) continue;
+      st.walks = clipped;
+      m.k0 = Math.min(rl.kS, rr.kS);
+      m.k1 = Math.max(rl.kS, rr.kS);
+      for (const r of [rl, rr]) {
+        fills.push({ left: r.fill.left, right: r.fill.right, mouths: [], corner: true });
+        corners.push(r.walk);
+        added += 1;
+      }
+    }
+  }
+  for (const f of fills) st.pieces.push(f);
+  for (const w of corners) st.walks.push(w);
+  return added;
+}
+
 // --- the plan ---------------------------------------------------------------------
 
 /**
  * Plan the map scenery of a decoded world pack (pack.js decodeWorldPack's
  * `world`) along corridor `cor` (mkCorridor).
  *
- * opts: { skipEdges: Set or array of edge ids the road follows, chunkNodes }
+ * opts: { skipEdges: Set or array of edge ids the road follows, chunkNodes,
+ * kerbReturn: radius (m) of kerb returns at the mouths (mkKerbReturn; absent
+ * or 0, square gaps, as map worlds have; stats.returns counts the corners) }
  * Returns { version, buildings, streets, gaps: { left: [[k0, k1]], right },
  * chunks: Map(c -> { buildings: [index], streets: [index], k1 }), chunkNodes,
  * dropped, stats }. Buildings and streets carry k (nearest node), k0 and k1
@@ -969,9 +1307,12 @@ export function mkPlanMap(world, cor, opts) {
     if (cand) cands.push(cand);
   }
   const onStreet = mkStreetGrid(cands);
+  const R = typeof o.kerbReturn === 'number' && o.kerbReturn > 0 ? o.kerbReturn : 0;
+  if (R) stats.returns = 0;
   for (const cand of cands) {
     const st = mkPlanStreet(cor, cand, onStreet, stats);
     if (!st) continue;
+    if (R) stats.returns += mkStreetReturns(cor, st, R);
     streets.push(st);
     stats.pieces += st.pieces.length;
     stats.walks += st.walks.length;

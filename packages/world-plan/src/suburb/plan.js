@@ -37,7 +37,8 @@
 //
 // A stub's street and sidewalks are planned by mkPlanMap (mapkit/plan.js) as
 // a side street, so its mouth is cut into the collector's kerb exactly like a
-// map world's junction (gapAt); the turning circle is a fan of the same
+// map world's junction (gapAt), with kerb returns of 6 m radius at its two
+// corners (mkPlanMap's kerbReturn); the turning circle is a fan of the same
 // ribbon, and its sidewalk a ring.
 //
 // Frame: node 0 at x = z = 0, heading a = π / 2 (the corridor's own frame;
@@ -51,8 +52,8 @@ import { MK_LIMITS, mkCorridor, mkNearest, mkNodeReach, mkClearance, mkPlanMap }
 import { createSynthRng } from '../synth/rng.js';
 import { pkSha256Hex, pkCanonicalJson } from '../pack/hash.js';
 
-/** Bump when a seed's chunks change. */
-export const SUBURB_PLAN_VERSION = 1;
+/** Bump when a seed's chunks change (2: kerb returns at the stubs' mouths). */
+export const SUBURB_PLAN_VERSION = 2;
 
 /** Nodes per chunk. */
 export const SUBURB_CHUNK = 16;
@@ -100,6 +101,8 @@ export const SUBURB_RULES = Object.freeze({
     halfWidth: 3,
     bulb: 9,
     walk: 2,
+    // Radius of the kerb returns at the mouth (m; mkKerbReturn).
+    returnRadius: 6,
     // Same-side and any-side spacing of junctions (nodes); metres between
     // two stubs' axes.
     spacing: 8,
@@ -473,10 +476,13 @@ export function createSuburbPlan(opts) {
       }
       if (!g) return null;
       const edge = { id: 'sb' + c, cls: 'residential', geom: [g.px * 10, g.pz * 10, g.cx * 10, g.cz * 10], lanesF: 1, lanesB: 1, laneW: S.halfWidth * 10 };
-      const planned = mkPlanMap({ areas: { buildings: [] }, network: { edges: [edge] } }, cor, { chunkNodes: CN });
+      const planned = mkPlanMap({ areas: { buildings: [] }, network: { edges: [edge] } }, cor, { chunkNodes: CN, kerbReturn: S.returnRadius });
       const st = planned.streets[0];
-      // One ribbon from the road to the circle, its mouth at the road end.
-      if (!st || st.pieces.length !== 1 || st.pieces[0].mouths.length !== 1 || st.pieces[0].mouths[0].end !== 'head') return null;
+      const ribbons = st ? st.pieces.filter((p) => !p.corner) : [];
+      const corners = st ? st.pieces.filter((p) => p.corner) : [];
+      // One ribbon from the road to the circle, its mouth at the road end,
+      // with a kerb return either side.
+      if (!st || ribbons.length !== 1 || ribbons[0].mouths.length !== 1 || ribbons[0].mouths[0].end !== 'head' || corners.length !== 2) return null;
       const bulb = bulbParts(g);
       const shift = (list) => list.map((iv) => [iv[0] + cor.k0, iv[1] + cor.k0]);
       const street = {
@@ -487,7 +493,7 @@ export function createSuburbPlan(opts) {
         lanes: st.lanes,
         oneway: false,
         marked: false,
-        pieces: [st.pieces[0], bulb.piece],
+        pieces: [ribbons[0], bulb.piece].concat(corners.map((p) => ({ left: p.left, right: p.right, mouths: [], corner: true }))),
         walks: st.walks.concat([bulb.walk]),
         k: r.k,
         k0: st.k0 + cor.k0,

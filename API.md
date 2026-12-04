@@ -368,6 +368,7 @@ PromptDrive.config.apply();                       // reloads into test:lanes on 
 PromptDrive.config.set({ 'world.spec': 'test:seg:60x0,40x0.5,200x0' }); // whole spec, alone
 PromptDrive.config.set({ 'world.kind': 'highway', 'world.hand': 'right' }); // right-hand traffic
 PromptDrive.config.set({ 'world.kind': 'suburban' }); // endless suburb laid out from scene.seed
+PromptDrive.config.set({ 'world.kind': 'urban' }); // endless city blocks laid out from scene.seed
 PromptDrive.config.set({ 'world.hand': 'right' }); // alone: the staged (else stored) world, mirrored
 PromptDrive.config.set({ 'world.kind': 'rural' }); // back to the native road
 PromptDrive.config.set({ 'world.map': 'ingolstadt-01@2026.12' }); // the OpenStreetMap route round Ingolstadt
@@ -405,7 +406,7 @@ sim starts, except `position()`.
 | `world.set(spec)` | Stores the world for the next load → `{ ok, value, spec, appliesOn:'reload' }`. |
 | `world.reset()` | Stores the rural road for the next load. |
 | `world.apply()` | Same as `config.apply({ mode:'reload' })`: commits anything staged and reloads. |
-| `world.info()` | `active()` plus the active tables: `segments` (steer; `null` for the highway and the suburb, which are generated), `laneTable`, `decoTable`, `terrainProfile`, `synth` (a synthetic world's generator, seed and progress, below; `null` otherwise), `map` (a map world's load state, below; `null` otherwise), `live`, `error`. |
+| `world.info()` | `active()` plus the active tables: `segments` (steer; `null` for the highway, the suburb and the city, which are generated), `laneTable`, `decoTable`, `terrainProfile`, `synth` (a synthetic world's generator, seed and progress, below; `null` otherwise), `map` (a map world's load state, below; `null` otherwise), `live`, `error`. |
 | `world.position()` | Where the car is along the road (below). `not_ready` until the car is on the road. |
 | `world.toLocal(lat, lon)` | Map worlds: WGS84 degrees → world metres `{ x, z }` (x east, z south; the height is the engine's terrain). Also takes `{ lat, lon }`. |
 | `world.toWgs84(x, z)` | Map worlds: world metres → `{ lat, lon }`. Also takes `{ x, z }`. |
@@ -434,7 +435,7 @@ the car's node and refines it along the local tangent:
   x, y, z, heading,             // engine frame, metres / radians
   lateral: -1.42,               // m from the road midline, + = driver's right
   onRoad: true,
-  routeEndNode: 162,            // last table node (null on rural and the endless highway and suburb)
+  routeEndNode: 162,            // last table node (null on rural and the endless highway, suburb and city)
   onRunout: false,              // s ≥ routeEndNode: the endless straight run-out
   edge: null, lat: null, lon: null  // map worlds: the OSM edge id under the node and the
                                     // car's WGS84 position (edge null on the run-out)
@@ -469,7 +470,7 @@ contributors (ODbL)").
 **Panel.** The in-game settings sidebar has a **world** section: the world
 running now, a kind / test table / map / custom spec picker for the next
 load (kinds this build cannot load are greyed out), a **Traffic** choice
-(left-hand / right-hand, shown for the highway, the suburb and built-in test tables;
+(left-hand / right-hand, shown for the highway, the suburb, the city and built-in test tables;
 a custom spec takes `;hand:right` in its text; a map brings its own),
 **Load world** and **Back to rural**. While a map world loads, the panel says
 so; if it failed, it shows the code and file.
@@ -1115,11 +1116,11 @@ Every field addressable via `get`/`set`, with its class. **S** = static (needs
 | `scene.weatherIndex` | integer | **S+D** | *Advanced.* Raw weather-list index; prefer `scene.timeOfDay` + `scene.weather`. On Hills = `timeIdx*4 + weatherIdx`. |
 | `scene.dayNightCycle` | enum | **S+D** | `0` off, `1`=180 s, `2`=480 s, `3`=900 s |
 | `scene.antialias` | boolean | **S** | renderer init flag |
-| `world.kind` | enum | **S** | `rural`, `highway`, `suburban`, `test`, `map`; `urban` answers `kind_unavailable` until it ships. `highway` and `suburban` are laid out from `scene.seed` and take no other `world.*` key but `world.hand`. See [Worlds](#worlds--world). |
+| `world.kind` | enum | **S** | `rural`, `highway`, `suburban`, `urban`, `test`, `map`. `highway`, `suburban` and `urban` are laid out from `scene.seed` and take no other `world.*` key but `world.hand`. See [Worlds](#worlds--world). |
 | `world.test` | string | **S** | built-in test table (`basic`, `turns`, `loop`, `long`, `lanes`, `deco`); implies `world.kind: 'test'` |
 | `world.map` | string | **S** | `<mapId>@<version>`; implies `world.kind: 'map'`. This build has `ingolstadt-01@2026.12`; another name answers `unknown_map`. A map world takes no other `world.*` key (`bad_config`): its corridor brings the road, lanes, decoration, start pose and hand. |
-| `world.hand` | enum | **S** | `left` (default), `right`: the traffic hand. `right` needs a highway, suburban or test world (`bad_config` on rural). Alone, it re-stages the staged or stored world. See *Traffic hand* under [Guided worlds](#guided-worlds-preview). |
-| `world.spec` | string | **S** | the whole world as a spec string (`rural`, `highway`, `suburban`, `test:<name>`, `test:seg:…[;lanes:…][;deco:…]`, `map:<mapId>@<version>`; a highway, suburban or test spec may end in `;hand:right`); give it alone |
+| `world.hand` | enum | **S** | `left` (default), `right`: the traffic hand. `right` needs a highway, suburban, urban or test world (`bad_config` on rural). Alone, it re-stages the staged or stored world. See *Traffic hand* under [Guided worlds](#guided-worlds-preview). |
+| `world.spec` | string | **S** | the whole world as a spec string (`rural`, `highway`, `suburban`, `urban`, `test:<name>`, `test:seg:…[;lanes:…][;deco:…]`, `map:<mapId>@<version>`; a highway, suburban, urban or test spec may end in `;hand:right`); give it alone |
 | `lanes` | object | **S+D** | `{ forward 1–5, backward 0–5, width 2.4–3.75|null }`; live ±1/direction; `world_controlled` on a guided world with a lane table |
 | `traffic` | object | **S** | `{ enabled, density 0–16, speed 2–45 m/s, oncoming, seed }`; the stopped-vehicle event is live via [`traffic.spawnStopped`](#traffic--traffic) |
 | `wheel` | object | **D** | Steering-wheel rig `{ enabled, deviceId, axes, steering, pedals, pushToTalk, bindings }` — applies live; see [`wheel.*`](#steering-wheel--wheel) |
@@ -1347,14 +1348,15 @@ Default is **off**, so the normal app still shows the splash.
 The road can follow a precomputed layout instead of the native rural generator
 (design: [`worlds-plan.md`](worlds-plan.md)). This build ships the mechanism,
 development steer tables, the endless highway with its roadside kit, the
-endless suburb with its houses and cul-de-sacs, and one OpenStreetMap map
-world with its buildings and side streets (*Map worlds* and *Map scenery*,
-below); urban worlds arrive later.
+endless suburb with its houses and cul-de-sacs, the endless city with its
+street wall and cross streets, and one OpenStreetMap map world with its
+buildings and side streets (*Map worlds* and *Map scenery*, below).
 Agents use [`PromptDrive.world.*`](#worlds--world) and the
 `world.*` config keys; underneath, the facade is `window.WorldRoads`
 (`src/world/` → `static/js/world.js`), described here.
 
-- **Query params:** `?world=rural`, `?world=highway`, `?world=suburban` (below),
+- **Query params:** `?world=rural`, `?world=highway`, `?world=suburban`,
+  `?world=urban` (below),
   `?world=test:<name>` (`basic`, `turns`,
   `loop`, `long`, `lanes`, `deco`) or `?world=test:seg:<count>x<steer>,…`
   (run-length steer table; steer > 0 turns left by `steer × 0.463` rad per
@@ -1362,7 +1364,7 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   `;lanes:<count>x<forward>+<backward>[w<width>][v<vmax>],…` for a lane table
   (see *Lanes and speed limits*) and `;deco:<count>x<profile>,…` for a
   decoration table (see *Roadside decoration*), each at most once, in either
-  order. Any highway, suburban or test spec may end in `;hand:right` for right-hand
+  order. Any highway, suburban, urban or test spec may end in `;hand:right` for right-hand
   traffic (see *Traffic hand*), e.g. `?world=highway;hand:right`.
   `&worldPose=x,z,heading` places node 0. `?world=map:<mapId>@<version>`,
   or `?map=<mapId>@<version>` for short, names a map world
@@ -1384,19 +1386,20 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   next load), `hand()` (`'left'` | `'right'`, the active world's traffic
   hand), `list()` (kinds with their terrain profile, `hands`, terrain
   profiles, decoration profiles, test tables with `lanes` and `deco` flags;
-  `synthetic` marks a kind laid out from the seed), `segments()` (`null` for the highway and the suburb),
+  `synthetic` marks a kind laid out from the seed), `segments()` (`null` for the highway, the suburb and the city),
   `steerAt(k)`, `synth()` (a synthetic world's generator, below; `null` otherwise),
   `lanes()` (the active lane table or `null`), `stampAt(k)`
   (node `k`'s lane stamp or `null`), `stampsLanes(world?)` (does the stored,
   or the given, world stamp lanes), `deco()` (the active decoration table or
   `null`), `decoAt(k)` (node `k`'s profile `{ name, walls, signs, grass,
   trees }` or `null`), `clearAt(x, z)` (are trees and field walls cleared at
-  that world point, also round a map world's buildings and a suburb's houses
-  and cul-de-sacs), `terrain()` (the
+  that world point, also round a map world's buildings, a suburb's houses
+  and cul-de-sacs, and a city's buildings and cross streets), `terrain()` (the
   active profile's heightmap parameters, `roadWidth` and `smoothWindow`;
   `null` on rural), `live()` (`vehicleIndex`, `routeEndNode`, `routeEnded`,
   `steerErrors`, `clearCells`, `builtCells` (10 m cells a map world's
-  buildings, or a suburb's houses and cul-de-sacs, keep clear), `edge`), `error()`,
+  buildings, a suburb's houses and cul-de-sacs, or a city's buildings and
+  cross streets, keep clear), `edge`), `error()`,
   `map()` (a map world's load state, as `world.info().map`; `null`
   otherwise), `roadAt(k)`, `toLocal(lat, lon)` and `toWgs84(x, z)` (map
   worlds; `null` when not loaded or for bad arguments),
@@ -1422,11 +1425,12 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   no table, lanes, decoration, pose or hand (`bad_config`). Its hand is the
   route's (right for Ingolstadt), its terrain `flat`, its progress key
   suffix `_world-map-<mapId>-<ver>` (dots become dashes).
-- **Terrain:** a guided world brings its own ground. The highway, suburban,
-  test and (future) urban kinds use the `gentle` profile: rolling ground
+- **Terrain:** a guided world brings its own ground. The highway, suburban
+  and test kinds use the `gentle` profile: rolling ground
   about 30-70 m high, with no water, sea walls or bridges, and road grades
-  under 8 % (about 4 % typical). Map worlds use `flat`: level ground at 50 m,
-  since OpenStreetMap has no elevation and buildings stand beside the road.
+  under 8 % (about 4 % typical). Map worlds and the city use `flat`: level
+  ground at 50 m, since OpenStreetMap has no elevation and a street wall
+  stands right beside the road.
   The `scene.topography` setting is ignored while a guided world is active.
 - **Highway:** `?world=highway` (or `world.kind: 'highway'`) is an endless
   motorway laid out from `scene.seed`: straights of 0.5-3 km and curves of
@@ -1472,7 +1476,8 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
     one: a 6 m street, 35-75 m long, leaving the road on either side and
     ending in a turning circle of 9 m radius, with a 2 m sidewalk and
     houses along it and round the end. The kerb and sidewalk open at its
-    mouth. Cul-de-sacs are scenery: the car cannot turn into them.
+    mouth, and both corners are rounded with a 6 m radius. Cul-de-sacs are
+    scenery: the car cannot turn into them.
   - **Trees and grass** keep off the houses and the cul-de-sacs.
   - **Same seed, same suburb:** a chunk is a pure function of the seed and
     its index, whichever chunk is planned first, wherever the engine puts
@@ -1483,8 +1488,46 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
     each), from 100 nodes behind the start node, and forgotten 300 nodes
     behind the car. They stream like a map world's scenery (*Map scenery*,
     below), from 160 m behind the car to 800 m ahead.
+- **Urban:** `?world=urban` (or `world.kind: 'urban'`) is an endless walk
+  through a lattice of city blocks laid out from `scene.seed`. Columns run
+  north-south 60-150 m apart and rows east-west 80-150 m apart. Heading
+  north, the road turns east or west at about every other row, leaning back
+  toward its first column; heading east or west, it turns north at about
+  every other column. It never heads south, so it never comes back on itself.
+  Every turn is the same tight corner of four nodes (about 25 m), and the
+  autopilot takes it at the speed limit. One lane each way of 3.25 m at
+  50 km/h (13.9 m/s), the `urban` roadside with its kerbs and 2.2 m
+  sidewalks everywhere, `flat` terrain; it takes no table, lanes, decoration
+  or pose (`bad_config`), only `;hand:right`. `synth()` reports it as for
+  the highway (`kind: 'urban'`, with its own `rules`), and a new seed lays
+  out a new city live.
+  - **Street wall:** both sides of every street are lined with abutting
+    blocks 10-24 m wide, 3-6 storeys tall, their fronts 6 m from the centre
+    line (0.4 m behind the sidewalk, paved up to the wall). About one in eight
+    is an office with glass upper floors; a quarter of the others have a
+    gabled roof. Each corner has a corner building with its street corner
+    cut off.
+  - **Cross streets:** where the road goes straight over a lattice line, a
+    6 m street with 2 m sidewalks leaves it on each side for one block. It
+    joins the road again if the road crosses the block's far end within
+    1 km; otherwise it ends at a sidewalk and closing buildings. The kerb
+    opens at each mouth, and both corners are rounded with a 4 m radius.
+    Cross streets are scenery: the car cannot turn into them.
+  - **Trees and grass** keep off the buildings, the paving and the cross
+    streets.
+  - **Same seed, same city:** as for the suburb, a 16-node chunk is a pure
+    function of the seed and its index; `scenery.hashes(from, to)` returns
+    the chunk hashes, the same after a reload and in Node
+    (`packages/world-plan/src/urban/plan.js`). Chunks are planned, streamed
+    and forgotten as in the suburb.
+  - **Night windows:** in every world with buildings, each facade texture
+    band has a fixed set of window panes and a fixed pattern of those lit at
+    night, shifted by whole bays from storey to storey and building to
+    building. About 56 % of the panes in the city are lit;
+    `scenery.state().map.windows` counts them. Only the facades glow: no light
+    is added.
 - **Traffic hand:** the engine's own roads are left-hand traffic. A highway,
-  suburban or test world may instead be right-hand traffic: `;hand:right` at the end
+  suburban, urban or test world may instead be right-hand traffic: `;hand:right` at the end
   of its spec, `hand: 'right'` in a config object, `world.hand: 'right'`
   through `config.set`, or **Traffic** in the panel. The road and its
   layout stay the same; what drives on it is mirrored:
@@ -1519,7 +1562,7 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   `vehicle.side`, the driver's seat, which a right-hand world does not move.
 - **Behaviour:** a steer table ends in an endless straight run-out;
   `routeEnd` fires once when the car reaches the last table node (never on
-  the highway or the suburb, which have no end). Saved
+  the highway, the suburb or the city, which have no end). Saved
   progress is kept per world (`<seed>_<scene>_<topo>_world-<id>_node`), and
   `config.set({'scene.startNode': n})` stages it for the stored world.
   Fastest-mile records are neither broken nor submitted in a guided world. A
@@ -1571,8 +1614,8 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   stricter zone. `test:deco` is a built-in example (702 nodes: rural 2+2,
   urban 2+2, suburban 1+1, rural 1+1, an 80° turn in 2 nodes in each).
   Urban, suburban and industrial zones get kerbs and sidewalks (next item);
-  map worlds also get their buildings (*Map scenery*) and the suburb its
-  houses (*Suburban*), urban worlds later (worlds-plan.md WP19). In every guided
+  map worlds also get their buildings (*Map scenery*), the suburb its
+  houses (*Suburban*) and the city its street wall (*Urban*). In every guided
   world, drystone walls and their caps stand outside the node's own
   carriageway, and no wall's collision distance is inside it.
 - **Kerbs and sidewalks:** each decoration profile has a street kit, swept
@@ -1623,7 +1666,8 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
     footprints. Height comes from the tagged height, else `building:levels` ×
     3 m, else a default for the building kind and zone. Roofs are flat,
     gabled or hipped. Facades come from a texture painted at runtime;
-    windows glow at night, and no light is added.
+    a fixed share of the windows glows at night (*Night windows* under
+    *Urban*), and no light is added.
   - **Clearance:** a footprint keeps the carriageway half-width plus the
     kit's pavement plus 0.3 m from the road. A footprint that comes closer
     is cut along the road's normal (at most 2.5 m) or dropped.
@@ -1641,11 +1685,11 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
     - `layout` (`{ chunkNodes, behind, ahead, buildsPerPass }`), `range` `{ from, to }` in nodes, `chunks`, `meshes`, `triangles`, `vertices`, `kits` (runs per kit in range), `objects` (overpasses and gantries in range), `paving` (where the paving material came from: `roadController`, or why it fell back to grey);
     - `builds`, `rebuilds`, `disposed`, `resets`, `testBox`, and `env` (the scene's fog and lights);
     - in a highway world, `highway: { version, seed, seedSource, layout }`;
-    - `violations`: kept buildings that come closer to the road than the clearance allows (0 when the plan holds, always 0 outside map and suburban worlds);
-    - in a suburban world, `map` with `kind: 'suburb'`: the plan (`version`, `seed`, `chunkNodes`, `aligned` `{ node, theta }` (the live node the plan was placed from, and its rotation), `planned` `{ from, to }` chunks, `chunks` held, `buildings { kept }`, `streets { streets }`, `planMs`, `maxPlanMs`, `totals { chunks, houses, stubs, pruned, violations }`) and the layer, as in a map world;
-    - in a map world, `map`: the plan (`version`, `planMs`, `corridorNodes`, `chunkNodes`, `chunks`, `buildings { near, kept, shrunk, dropped, droppedCourtyard }`, `streets { streets, pieces, walks, mouths }`, `gaps { left, right }`) and the layer (`layout`, `range`, `built` chunks, `meshes`, `triangles`, `vertices`, `inRange`, `building` (the chunk being built), `warm`, `atlas`, `night`, `sun`, `stats` with frame and item timings). `meshes`, `triangles` and `vertices` at the top include the map layer's.
+    - `violations`: kept buildings that come closer to the road than the clearance allows (0 when the plan holds, always 0 outside map, suburban and urban worlds);
+    - in a suburban world, `map` with `kind: 'suburb'`, and in an urban world with `kind: 'urban'`: the plan (`version`, `seed`, `chunkNodes`, `aligned` `{ node, theta }` (the live node the plan was placed from, and its rotation), `planned` `{ from, to }` chunks, `chunks` held, `buildings { kept }`, `streets { streets }`, `planMs`, `maxPlanMs`, `totals { chunks, buildings, houses, stubs, streets, pruned, violations }`; the city counts `buildings` and cross `streets`, the suburb `houses` and cul-de-sac `stubs`) and the layer, as in a map world;
+    - in a map world, `map`: the plan (`version`, `planMs`, `corridorNodes`, `chunkNodes`, `chunks`, `buildings { near, kept, shrunk, dropped, droppedCourtyard }`, `streets { streets, pieces, walks, mouths }`, `gaps { left, right }`) and the layer (`layout`, `range`, `built` chunks, `meshes`, `triangles`, `vertices`, `inRange`, `windows` `{ panes, lit, share }` (the window panes on the facades built, and how many of them are lit at night), `building` (the chunk being built), `warm`, `atlas`, `night`, `sun`, `stats` with frame and item timings). `meshes`, `triangles` and `vertices` at the top include the map layer's.
   - `features(from, to)` lists the highway kit's pieces between two nodes (at most 100,000 apart): `{ ok, from, to, seed, overpasses: [node], gantries: [{ node, far }], walls: [{ side: 'left' | 'right', from, to }] }`. `far` marks a gantry over the mirrored carriageway. It answers `no_highway` in a world without a motorway zone, and `bad_range` for a bad range.
-  - `hashes(from, to)` gives a suburban world's chunk hashes: `{ ok, seed, version, chunkNodes, from, to, hashes }`, one SHA-256 per chunk of its houses, cul-de-sac and kerb gaps in the plan's own frame (centimetres), at most 256 chunks at a time. It answers `no_suburb` in any other world and `bad_range` for a bad range.
+  - `hashes(from, to)` gives a suburban or urban world's chunk hashes: `{ ok, kind, seed, version, chunkNodes, from, to, hashes }`, with `kind` `'suburb'` or `'urban'`, one SHA-256 per chunk in the plan's own frame (centimetres): of the suburb's houses, cul-de-sac and kerb gaps, or of the city's buildings, cross streets, paving and kerb gaps. At most 256 chunks at a time. It answers `no_suburb` in any other world and `bad_range` for a bad range.
   - `enabled(on?)` hides or shows the layer for this page.
   - `testBox({ ahead, side, size, offset })` puts a grey box of `size` m (default 2) on the road `ahead` m from the car (default 30), `side` m to its right, in the kerb material, to check lighting and fog. `clearTestBox()` removes it.
   - On the rural road, or in a world with no kerbed or highway zone, `state()` is `{ active: false, reason: 'rural' | 'no_kit' }` and `testBox` answers `no_scenery`. Before the car is placed it answers `not_attached`.
@@ -1669,7 +1713,7 @@ All mutating calls return `{ ok, … }`. Failures carry an `error` code:
 | `unavailable` | A dependency (e.g. `LaneRoads`, `localStorage`) is missing. |
 | `world_controlled` | The guided world sets this itself: `lanes` while a world with a lane table is active (or, for `config.set`, stored). Includes `path`, `world` and `message`. See *Guided worlds*. |
 | `unknown_map` | `world.map` / `map:` names a map world this build does not pin (it has `ingolstadt-01@2026.12`). Content maps on the native road load with `content.map.apply`. |
-| `kind_unavailable` | `world.kind` names a kind that arrives later (`urban`). |
+| `kind_unavailable` | `world.kind` names a kind this build does not ship (this build ships every kind). |
 | `unknown_kind`, `unknown_test` | Not a world kind / not a built-in test table. |
 | `bad_spec`, `bad_table`, `bad_lanes`, `bad_deco`, `bad_pose`, `bad_config` | A world spec or config that does not parse or validate; `message` says why (e.g. `world.spec` given with other `world.*` keys, or the highway given a table, lanes, decoration or pose, is `bad_config`). |
 | `not_ready` | `world.position()` before the car is on the road; `world.toLocal` / `toWgs84` / `road` while a map world is still loading its corridor (and `road()` without a node before the car is on the road). |
@@ -1702,8 +1746,8 @@ It is organised into six tabs plus a persistent live-feed footer:
 
 - **① Static config** — grouped to mirror the in-game settings: *Map & world*
   (seed with a **random** button, start node, road complexity, and the
-  **world**: rural, the highway, the suburb, a test table, a custom spec or a
-  map world; urban is listed greyed out until it ships), *Launch*
+  **world**: rural, the highway, the suburb, the city, a test table, a custom
+  spec or a map world), *Launch*
   (**Auto-start / bypass “begin”**, scene, **vehicle type** Roadster / Truck /
   Shuttle, antialias), *General
   settings* (units, road worm, barriers, and the **Hide menu icons**

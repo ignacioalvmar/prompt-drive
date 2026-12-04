@@ -1,6 +1,6 @@
 # Worlds plan — highway, suburban, urban and OpenStreetMap map worlds
 
-**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 (router and corridor) done on 2026-12-04, results in Appendix P. WP14 (Ingolstadt pack) done on 2026-12-04, results in Appendix Q. WP15 (map runtime) done on 2026-12-04, results in Appendix R. WP16 (map scenery, **Milestone B**) done on 2026-12-04, results in Appendix S. WP17 (content integration) done on 2026-12-04, results in Appendix T. WP18 (suburban) done on 2026-12-04, results in Appendix U. WP19 onward not started.
+**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 (router and corridor) done on 2026-12-04, results in Appendix P. WP14 (Ingolstadt pack) done on 2026-12-04, results in Appendix Q. WP15 (map runtime) done on 2026-12-04, results in Appendix R. WP16 (map scenery, **Milestone B**) done on 2026-12-04, results in Appendix S. WP17 (content integration) done on 2026-12-04, results in Appendix T. WP18 (suburban) done on 2026-12-04, results in Appendix U. WP19 (urban, **Milestone C**) done on 2026-12-04, results in Appendix V. Every scheduled WP is done.
 **Audience:** AI coding agents implementing and verifying the work packages in §6. Every claim is anchored to a file (and line where load-bearing). `D` = `src-extracted/deobfuscated.js`. Verify anchors before patching — line numbers drift.
 
 Companion docs: [`AGENTS.md`](AGENTS.md) (build pipeline, extension pattern, engine symbol map), [`API.md`](API.md) (integration API), [`docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md`](docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md) (content packs; names `wgs84` / OSM as the future extension point).
@@ -238,6 +238,8 @@ Each kind is a seeded, index-addressable generator of reference-polyline chunks 
 
 *Suburban as built (WP18, Appendix U):* the collector uses the highway's machinery (curvature profile, steer corridor) with its own rules: straights of 80-300 m, curves turning 15-90° on arcs of R 40-200 m between clothoid transitions of R/3 (20-60 m). ±100° does not keep the road off itself, so every curve is replayed on the engine's own nodes before it is used and redrawn if it comes back within 70 m inside 64 nodes, or within 240 m from 65 to 1,000 nodes back (U.2). There are no junctions on the road itself: cul-de-sacs leave it as scenery, at most one per 16-node chunk, and the houses are planned beside it in the same chunks (U.3).
 
+*Urban as built (WP19, Appendix V):* the lattice has columns 60-150 m apart and rows 80-150 m apart, both in 10 m steps. The road never heads south, so it meets every row once and two legs on different rows are at least 80 m apart: it avoids itself by construction, with nothing to check or redraw. Every turn is the same four-node corner, which advances exactly 25 m and moves exactly 25 m sideways, so the road lands back on the lattice's 10 m phase after each one (V.2). The cross streets are scenery, like the suburb's cul-de-sacs: one block long, joining two crossings of the road or ending in a closed dead end (V.3).
+
 ---
 
 ## 5. Limits and how they are handled
@@ -396,11 +398,12 @@ Sizes are T-shirt sizes. Every WP ends with `npm run build`, the tests, and the 
 - **Acceptance:** same seed gives the same chunk hash after reload; gabled houses visible to 600 m.
 - **As built:** `?world=suburban` (or `world.kind: 'suburban'`, optionally `;hand:right`) is an endless collector laid out from the scene seed: one 3.25 m lane each way at 50 km/h, the suburban street kit, on `gentle` terrain (U.2). Beside it the suburb plan (`suburb/plan.js`) lays out 16-node chunks of detached houses on 20 m lots, about 80% gabled, some with a garage, and a cul-de-sac in about half the chunks, each a pure function of the seed and the chunk index (U.3). The facade plans a chunk when the engine creates its nodes and places it on the live road by one rigid motion from the first live node; the map layer of WP16 streams the chunks, the kerb opens at each cul-de-sac's mouth, and trees and grass keep off the houses and the paving (U.4). In the Browser pane chunks 0-40 hashed the same as in Node on the first load and after a reload from storage, and houses stood on screen up to 772 m from the camera, each of them visible against the sky from 500 m out (U.5). 70 draw calls in all; 0 violations; the rural pin still passes. Not built: street trees, lamp posts and other props; the cul-de-sacs are scenery, not drivable (U.7).
 
-### WP19 — Urban — **M** — *Milestone C*
+### WP19 — Urban — **M** — *Milestone C* — done (V)
 
 - **Goal:** lattice route, street wall, cross streets, night look.
-- **Depends on:** WP18.
+- **Files (new):** `packages/world-plan/src/synth/urban.js`, `packages/world-plan/src/urban/plan.js`, `src/world/scenery/source-urban.js`. **Depends on:** WP18.
 - **Acceptance:** at least 30% of windows lit at night; light count stays 5; a time-of-day switch causes no hitch over 50 ms.
+- **As built:** `?world=urban` (or `world.kind: 'urban'`, optionally `;hand:right`) is an endless walk through a lattice of city blocks laid out from the scene seed. It has one 3.25 m lane each way at 50 km/h, the urban street kit, and `flat` terrain. Every turn is a four-node, 25 m corner that lands the road back on the lattice (V.2). The urban plan (`urban/plan.js`) lines both sides of every leg with an unbroken street wall of 3-6 storey blocks, 12% of them offices. Each corner has a chamfered corner building. Cross streets run one block to the next crossing or to a closed dead end, and paving fills the ground from the sidewalk to the facades. Chunks are 16 nodes long, each a pure function of the seed and the chunk index (V.3). The suburb's runtime source serves the plan, so it streams like a suburb (V.4). Window panes now come from one fixed table (`MK_WINDOWS`), and the mesh builder counts them. In the Browser pane 56.4% of the panes built were lit at night; the scene kept its 5 lights, and no shader recompiled on any time-of-day switch (V.5, V.6). The autopilot took four corners at 13.8 m/s with 0 frames off the road. 0 violations; the rural pin still passes. Not built: props, crossings the car can turn into, and corner slow-down (V.8).
 
 ### Later (not scheduled)
 
@@ -2113,7 +2116,7 @@ WP18 adds the second synthetic kind. `?world=suburban` (or `world.kind: 'suburba
 
   Every house must also clear the road by the clearance rule plus 1 m (`mkClearance` on the window), and every stub's street, sidewalks and turning circle within 4 chunks either way, plus 2 m. The 4-chunk reach (the window's 64 nodes) covers a hairpin; beyond it the far rule keeps the road 240 m away.
 - **Ids.** Lot houses are `ml<lot>` / `mr<lot>` (lot = 8c + index), stub houses `s<c>:<side><metres>`, and a garage adds `:g`.
-- **Hash.** `hash(c)` is the SHA-256 of the canonical JSON of the chunk's content with coordinates in centimetres: plan version, chunk index, each building's id, class, storeys, roof, form hash and outline, the stub's ribbon pieces and sidewalks, and the kerb gaps (in thousandths of a node). Seed `3b2f86cd`, chunks 0-3:
+- **Hash.** `hash(c)` is the SHA-256 of the canonical JSON of the chunk's content with coordinates in centimetres: plan version, chunk index, each building's id, class, storeys, roof, form hash and outline, the stub's ribbon pieces and sidewalks, and the kerb gaps (in thousandths of a node). Seed `3b2f86cd`, chunks 0-3 (plan version 1; version 2's kerb returns change them, V.9):
   - `e8c0e925073d7bf720d112403d63c565f6e31ec63642e23a841a85fdc515757f`
   - `e02e5ef826fdbaf576d6cef47fbdb4cb1e45c6ca947a699028a1fb509592d83c`
   - `31c36cd1fa6d046890986965cbdaeb8b4494f4f1361376acb764ebd79327033e`
@@ -2173,3 +2176,199 @@ Whole-frame spikes under the rAF pump (p99 about 230 ms) are the engine's own ro
 - **Pruning was checked in Node only.** The browser drives were too short to leave a chunk 300 nodes behind (`totals.pruned` 0).
 - **A right-hand suburb** passes the facade tests but was not driven in the browser.
 - **Traffic** was not checked against the stubs: oncoming cars drive the collector only.
+
+## Appendix V — WP19 results (urban, Milestone C)
+
+WP19 adds the third synthetic kind and closes Milestone C. `?world=urban` (or `world.kind: 'urban'`) is an endless walk through a lattice of city blocks laid out from the scene seed. A street wall lines both sides, with cross streets one block long and paving up to the facades. At night the windows light. The walk is a new feature source for WP9's curvature profile and steer corridor. The plan reuses WP16's meshes and clearance rule and WP18's runtime source. No engine patch changed (`scripts/build-main.js` is untouched), so the rural path is byte-identical by construction. With no world, `content.map.check('synth-town-01', '2026.11')` still gives `{ ok: true }`.
+
+### V.1 What changed
+
+| File | Change |
+| --- | --- |
+| `packages/world-plan/src/synth/urban.js` (new) | `URBAN_RULES`, `URBAN_CORNER`, `createUrbanWalk(rng)` (`colX`, `rowZ`, `ensureNode`, `ensureRow`, `pieces`, `pieceAt`, `site`, `idealAt`, `stats`), `urbanFeatureSource(rng)` (with `.walk` and `stats()`), `urbanTurnSign`, `URBAN_LANES`, `URBAN_DECO`, `URBAN_VERSION` 1, `URBAN_STREAM` `urban/layout/v1`. Bundled, import-free, `UR_` / `ur` names |
+| `packages/world-plan/src/urban/plan.js` (new) | `createUrbanPlan({ seed, steerAt, widthAt, outerAt, walk })`: `poseAt(k)`, `driftAt(k)`, `chunk(c)`, `gapAt(side, k)`, `hash(c)`, `stats()`; `URBAN_PLAN_RULES`, `URBAN_CHUNK` 16, `URBAN_PLAN_VERSION` 1. Imports only `mapkit/plan.js`, `synth/rng.js`, `synth/urban.js` and `pack/hash.js`; `UB_` / `ub` names |
+| `packages/world-plan/src/synth/build.js`, `index.js` | `createSynthCorridor('urban', seed)`; `SYNTH_KINDS` is `['highway', 'suburban', 'urban']` |
+| `packages/world-plan/src/mapkit/mesh.js` | `MK_WINDOWS` (each band's panes, which of them are lit at night, and the step a storey may shift by) and `mkStoreyShift(h, s, step)`. `mkBuildingArrays` shifts each storey of a building by whole bays and counts the panes its facades show into `opts.windows` |
+| `packages/world-plan/src/mapkit/plan.js` | `mkKerbReturn(cor, o)` and `mkPlanMap`'s `kerbReturn` option: rounded corners at a side street's mouth (V.9). `MK_LIMITS.returnStep` 0.5 m. Without the option the plan is unchanged |
+| `packages/world-plan/src/suburb/plan.js` | Kerb returns of 6 m at every stub's mouth; `SUBURB_PLAN_VERSION` 2 (V.9) |
+| `src/world/scenery/atlas.js` | Paints exactly the panes and lit windows of `MK_WINDOWS` (they were lit at random) |
+| `src/world/scenery/build-buildings.js` | Counts each chunk's windows; `state().map.windows` is `{ panes, lit, share }`. A street's own `kerb` height; the mesh origin of a street with no ribbon (the paving) comes from its sidewalks |
+| `src/world/scenery/source-suburb.js` | Takes any plan with the suburb plan's interface, and its `kind`; adds a chunk's paving capsules (`paves`) to the paving index; looks back `reach` + one chunk for chunks that reach ahead; totals count buildings and streets |
+| `src/world/scenery/source-urban.js` (new) | `createUrbanSource`: the suburb source over the urban plan |
+| `src/world/WorldRoads.js` | The urban source per seed, sharing the corridor's walk; capsules in the clear raster and the paving index; `scenery.hashes()` names the `kind` |
+| `src/world/registry.js` | `urban` is available and synthetic, with its lanes and decoration, on `flat` terrain; `;hand:right` is allowed. Every kind is now available |
+| `src/world/WorldPanel.js`, `api-test.html` | Urban is selectable, with the traffic hand and a note on the seed and the night |
+| `scripts/build-world.js`, `index.html` | Bundles the three new files; the `world.js` cache key |
+| Tests | `packages/world-plan/test/urban.test.js` (new, 9 tests), `urban-plan.test.js` (new, 9 tests), `mapkit.test.js` (windows; 2 kerb-return tests), `suburb-plan.test.js` (version 2, the corners); `test/world/synthetic.test.js` (2 new tests, 2 extended), `facade.test.js`, `api.test.js`, `suburban.test.js`, `synth.test.js` (no kind is unavailable any more) |
+| `API.md`, `README.md`, `AGENTS.md` | The urban world |
+
+`world.js` grew by about 1,470 lines.
+
+### V.2 The walk
+
+- **Lattice** (`URBAN_RULES`).
+  - Columns run north-south 60-150 m apart, in 10 m steps, with column 0 through node 0 (x ≡ 0 mod 10).
+  - Rows run east-west. The first is 85-145 m north of node 0, then they are 80-150 m apart, also in 10 m steps (z ≡ 5 mod 10).
+  - Each gap is a hash of the line's index and a key drawn first from the seed's `urban/layout/v1` stream. Looking a line up ahead of the walk therefore never shifts the walk's own draws.
+- **Decisions.**
+  - Heading north, the road meets each row and turns there with chance 0.55, east or west.
+  - Heading east or west, it meets each column and turns north there with chance 0.45.
+  - It never heads south, so it meets every row exactly once, and an east or west leg always turns north next.
+  - A turn off a north leg prefers the side back toward column 0: 50% at column 0, rising to 90% at 500 m out.
+  - One draw per decision, plus one for the side of a north leg's turn.
+- **The corner.**
+  - Every turn takes four nodes with headings 0, θ1, 45°, 90° − θ1 and 90°, where cos θ1 + sin θ1 = 2 − √2 / 2 (θ1 = 21.09°). The steers are 0.795, 0.901, 0.901 and 0.795.
+  - The engine moves a node 5 m along its old heading and 5 m along its new one. The corner therefore advances exactly 25 m and moves exactly 25 m sideways: it starts 25 m before the crossing and ends 25 m past it, on the new line.
+  - Every node of a leg lies on the lattice's 10 m phase (north legs at z ≡ 0, east and west legs at x ≡ 5 mod 10), and each crossing falls halfway between two nodes.
+  - The feature source hands the profile a straight, then the corner's four 10 m steps of constant curvature. The profile's heading at every node is the corner's exactly.
+- **Drift.** The corridor quantises steers like any synthetic world, and ±90° is not a whole number of quanta. The live road therefore drifts off the lattice, about 1e-5 m per metre of travel (seed `b4e6eba7`: 0.08 m after 10 km, 1.9 m after 200 km), changing by at most 2.25e-4 m from one node to the next. Its heading stays within 2.25e-5 rad (half a quantum). The plan follows the live road, not the lattice (V.3).
+- **Self-avoidance** comes by construction: no curve is replayed or redrawn. Two legs on different rows are at least 80 m apart, and a leg's own corners are 60 m or more apart.
+- **Lanes and roadside:** one 3.25 m lane each way at 50 km/h (`vmax` 13.9 m/s), and the `urban` decoration profile with its street kit (kerb and 2.2 m sidewalk; grass from 25 m, trees from 120 m) on every node. Terrain is `flat`, like the map worlds'.
+- **Measured** over 100,000 nodes (1,000 km) for three seeds (`3b2f86cd`, `b4e6eba7`, `prompt drive`):
+
+  | | |
+  | --- | --- |
+  | Decisions | 9,144-9,670; 49.2-49.6% turns (4,537-4,745 corners) |
+  | Columns used | −16 to +19 (the road keeps within about 1.5 km of column 0) |
+  | Steers | at most 0.9012; 0 clamped; the first 8 are 0 |
+  | Self-proximity | the hard and cosmetic rules pass with turn-aware windows |
+  | Progress | 473-505 km north |
+  | Time | 90-168 ms to lay out and replay the 100,000 nodes in Node |
+
+### V.3 The urban plan
+
+The plan lays everything out on the lattice, then moves each item by the live road's drift D(k) = live − lattice at the item's anchor node. Everything is axis-aligned except at the corners.
+
+- **Street wall.**
+  - Both sides of every leg are lined with abutting buildings, 10-24 m wide, 12-18 m deep and 3-6 storeys tall.
+  - About 12% are offices with glass upper floors. A quarter of the other blocks have a gabled roof.
+  - The fronts stand at F = w + kit outer + 0.4 m from the centre line (6.0 m on the urban kit), 0.1 m beyond the clearance rule (w + outer + 0.3).
+  - A leg's wall runs from corner to corner. It stops 5 m either side of a cross street's axis (the street's half-width plus its sidewalk). The buildings beside a mouth are 18 m deep, so the cross street's own wall starts behind them.
+  - Widths come from the leg's own seeded stream (`urban/wall/v1/<leg>/<side>`), so a leg's wall is the same whichever chunk asks for it.
+- **Corners.**
+  - On the inside of a turn stands one building 24 m deep. Its street corner is chamfered (u − v ≤ 31 m in the corner's frame) to clear the fillet: a five-cornered footprint.
+  - On the outside, the incoming leg's wall runs on to meet the outgoing leg's, its last building 18 m deep.
+- **Cross streets.**
+  - Where the road goes straight over a lattice line, a cross street leaves it on each side: 6 m wide with 2 m sidewalks, one block long, its mouth cut into the kit's kerb (`gapAt`) 7 m either side of its axis, with kerb returns of 4 m radius at both corners (V.9).
+  - Each lattice edge is drawn once, by the earlier crossing:
+    - **through:** the far end is another straight crossing of the road (within 100 nodes); the street joins the two, with a mouth at each end;
+    - **dead end:** a sidewalk runs across the end and closing buildings (4-6 storeys) stand behind it; the first edge to reach a lattice point claims it;
+    - **none:** the far end is a corner of the road, a crossing too far along the road, or already claimed.
+  - A cross street's own wall lines both its sides.
+- **Paving.** From the kit's pavement (w + outer) out to the facades, on both sides, there is a 0.4 m strip along the legs, plus the corner plazas the fillet leaves. It is one footway record per chunk (`up<c>`), 0.09 m high (0.12 m with the layer's lift, the kit pavement's height). Where the facade line turns, a vertex is inserted by bisection, so the paving meets the wall exactly.
+- **Chunks.** 16 nodes. A chunk holds the buildings anchored in it (the road node level with each; a cross street's items at its crossing) and its own nodes' paving. Which cross streets exist is decided crossing by crossing, in the road's order, once. Chunk c is therefore the same whichever chunk is asked for first, and `hash(c)` is the acceptance check. A chunk's `k1` reaches at most 132 nodes past its first node (`plan.reach`): its 64-node corridor window, or a through street's far crossing plus 16.
+- **Clearance.** Every footprint is checked against the chunk's corridor window by the clearance rule (`mkClearance`). A footprint that failed would be dropped and counted; none does.
+- **Ids.** Wall buildings `uw<leg><l|r><i>`, corner buildings `uc<piece>`, cross streets `ux<piece><l|r>`, their buildings `…<l|r><i>` and closing buildings `…z<i>`.
+- **Hash.** `hash(c)` is the SHA-256 of the canonical JSON of the chunk with coordinates in centimetres: plan version, chunk index, each building's id, class, storeys, roof, form hash and outline, the streets' ribbons and sidewalks, and the kerb gaps (in thousandths of a node). Seed `3b2f86cd`, chunks 0-3:
+  - `633bb7d182c872effeea4698149119bf315eb8e95f6140a192edeef1b3ae51b0`
+  - `c896c0307eae08790b84a7ba63312ab487b0ba7daf6cde46cb10391af22a1890`
+  - `164039a6f16a0190c5b6fea19949e2063bd14a96c54fbb309d06c5a2cfb3a4a8`
+  - `cf90d888b2c0cacd30644975ee8930d47db9e8a593d4096249c4b2912e01d847`
+- **Measured** over 250 chunks (40 km) for the three seeds:
+
+  | | |
+  | --- | --- |
+  | Buildings | 8,351-8,747 (33.4-35.0 per chunk); 11.2-11.9% offices; 24.2-24.6% of the other blocks gabled |
+  | Cross streets | 9-13 through, 264-304 dead ends; 18-23 edges not drawn at a corner, 48-55 at a claimed point |
+  | Clearance | 0 violations, 0 dropped; the nearest facade clears the whole road (not only its window) by 0.096 m beyond the rule |
+  | Overlaps | 0 between footprints; 0 footprints on a street, sidewalk or the paving; 0 paving points on the kit pavement |
+  | Windows | 56.4-56.7% of panes lit at night |
+  | Time | 2.9-3.4 ms per chunk in Node, planned in order |
+
+### V.4 Runtime
+
+- **One source for both kinds.** `createUrbanSource` hands the urban plan to WP18's suburb source. That source aligns the plan to the live road by one rigid motion from the first live node, plans each chunk as `_decoNode` sees its nodes (from 100 nodes behind the start node), places chunks in world coordinates, prunes them 300 nodes behind the car, and serves the map layer's contract. The facade builds the urban plan on the corridor's own walk, so the lattice is decided once.
+- **Cross streets in the rasters.** A chunk's `paves` are capsules from the road's edge to each cross street's far end, with a radius of half-width plus sidewalk. They are marked in the `worldBuilt` clear raster (no trees) and in the paving index (`_pavedAt`: no grass).
+- **Lookback.** The source asks back `reach` + 16 nodes for chunks whose items reach ahead (a through street), so a street planned with an earlier crossing still streams when the car nears its far end.
+- **Facade.** `scenery.state().map` reports `kind: 'urban'`, and `scenery.hashes(from, to)` adds `kind` (`'suburb'` or `'urban'`); `no_suburb` still answers in other worlds. A right-hand urban world (`urban;hand:right`) keeps the progress suffix `-rh`.
+
+### V.5 Night look
+
+- **Fixed windows.** `MK_WINDOWS` lists, for every atlas band that has windows, its panes in canvas pixels and which of them are lit at night:
+
+  | Band | Lit |
+  | --- | --- |
+  | Plaster A / B, old town, brick, industrial, house | 1 in 2 |
+  | Shop | 3 in 4 |
+  | Office | 10 in 16 |
+  | Door (ground floor) | 2 in 3 |
+  | Church | 1 in 4 |
+
+  The painter (`atlas.js`) draws exactly these panes and lights exactly these windows, so the share lit is known without reading pixels.
+- **No repeating floors.** Each storey shifts its band by whole bays: `mkStoreyShift(building hash, storey, step)`, with a step of 2 bays where shutters or windows repeat every other bay. The lit pattern changes floor by floor and building by building, and windows stay one above another.
+- **Counting.** `mkBuildingArrays` counts the pane centres each facade shows (and the lit ones) as it lays out the band's u range. The map layer sums them per chunk into `state().map.windows`.
+- **The glow** is WP16's: an emissive map, intensity 0.9 × the night factor of the sun's intensity, with the wall gain faded at night. No light is added.
+- **Every world with buildings** (map worlds and suburbs too) now lights the same fixed pattern.
+
+### V.6 Acceptance
+
+| Criterion | Result |
+| --- | --- |
+| At least 30% of windows lit at night | **Pass.** In the Browser pane (rAF pump, seed `3b2f86cd`), the chunks built at load showed 27,219 panes, 15,345 of them lit at night: **56.4%**. In Node, 56.4-56.7% over 120 chunks for three seeds (`urban-plan.test.js` asserts at least 30%). A night screenshot shows lit windows along both walls |
+| Light count stays 5 | **Pass.** The scene holds the engine's 5 lights (ambient, hemisphere, the sun, two headlight spots) at midday and at night; nothing in `src/world` creates a light |
+| A time-of-day switch causes no hitch over 50 ms | **Pass for what the switch adds; not measurable as whole frames in the pane.** Over 12 switches between midday, dusk, morning and night in the urban world: the `timeOfDay` call itself took 0.2-10.6 ms; no shader compiled or linked; the map layer uploaded no texture; the world's per-frame update stayed under 1 ms; the first frames after a switch took 2-9 ms of CPU outside GL calls, except one switch to midday (87 and 109 ms) and one to morning (31 ms). Whole frames in the pane are not a fair measure: single GL calls blocked for 120-165 ms (GPU back-pressure), and the unmodified rural world showed CPU frames of 140-580 ms with no switch at all and 41-43 ms after a switch to midday |
+| Rural pin | **Pass.** `?seed=b4e6eba7` with no world: `content.map.check('synth-town-01', '2026.11')` gives `{ ok: true }` |
+| Same seed, same chunks | `synthetic.test.js` plans on a live road at another origin (x −321.5, z 456.75, heading π/2 − 0.4) and gets the golden hashes, and again after a reload from storage; `urban-plan.test.js` plans them forward, backward, scattered and on a shared walk |
+| Clearance | `state().violations` 0 and `totals.violations` 0 in every run (4,382 buildings, 142 cross streets planned at load) |
+| Drive | The autopilot drove nodes 5 to 78 (four corners, two each way, the first two a 20 m jog) at 13.8 m/s under the 13.9 m/s limit: 0 frames off the road, 0 NaN, 0 wrong-way. Lateral offset 1.62-1.63 m on the straights (lane centre 1.625 m) and 1.19-2.02 m in the corners. Saved progress went to `3b2f86cd_Hills_normal_world-urban_node` |
+| Tests | `test:world` 280 tests, all pass (was 257). `test:content` 42 and `test:build` 6 pass. `world:check`: "2 worlds, 2 maps checked, all identical" |
+
+### V.7 Changes from the plan
+
+1. **The road never heads south.** §4.10 asked for "never heads back; no E↔W reversal without a N step". The walk is stricter, so it meets every row once and keeps away from itself by construction, with nothing replayed or redrawn (unlike the suburb).
+2. **Corners are four-node, 25 m fillets**, and the lattice's phase (x ≡ 0 and z ≡ 5 mod 10) is chosen so that every leg's nodes land 10 m apart on it and every crossing falls between two nodes.
+3. **No junctions on the road.** As in the suburb, the engine has one road: cross streets are scenery, one block long, through or closed.
+4. **3-6 storeys**, not §4.9's 3-5 for `street.urban`, and 12% offices.
+5. **Windows are a fixed table**, not lit at random, so the lit share is counted rather than sampled (V.5). This also changes the look of map worlds and suburbs at night, though not their plans or hashes.
+6. **Paving up to the facades.** WP16 left green ground between the sidewalk and the buildings (S.7); urban chunks pave it.
+7. **The plan follows the live road's drift**, about a metre per 100 km of road, item by item.
+8. **Rounded kerbs at every mouth**, added after a first look at the city (V.9). The suburb's cul-de-sacs got them too, so its plan is now version 2.
+
+### V.8 Not verified, known limits
+
+- **No props.** No lamp posts, street trees, traffic lights, crossings or parked cars.
+- **No slow-down at corners.** The autopilot takes a 25 m corner at 13.8 m/s, about 0.75 g sideways. A lower per-node `vmax` round the corners would be more realistic.
+- **Cross streets are scenery.** The car cannot turn into them, and no traffic crosses at them.
+- **The hitch criterion** was checked on what the switch adds, not on whole frames (V.6). A visible browser tab at 60 fps would give a cleaner reading.
+- **Pruning** was checked in Node only; the browser drive covered 730 m.
+- **A right-hand city** passes the facade tests but was not driven in the browser.
+- **Traffic** was not checked in the urban world.
+- **Map worlds keep square mouths.** Their side streets meet the road at any angle and often at junctions close together; kerb returns there are left for later (`mkPlanMap`'s `kerbReturn` is ready for it, but the Ingolstadt plan and its pinned counts would change).
+
+### V.9 Kerb returns
+
+Added after a first look at the city. The kit's kerb ended square at a cross street's mouth, and a strip of ground showed between its end and the cross street's sidewalk. Every mouth of a cross street or a cul-de-sac now has rounded corners.
+
+- **Geometry** (`mkKerbReturn` in `mapkit/plan.js`).
+  - At each corner an arc of radius R is tangent to the road's kerb line (the carriageway's edge) at T1 and to the street's edge at T2.
+  - Its centre C lies R beyond the carriageway's edge and R from the street's edge. It is solved along the edge on the live corridor (Illinois regula falsi), so it holds on curves and at a slant.
+  - The kerb kit stops at the road sample next to T1, away from the street (`kS`). Where T1 falls between samples, the return starts with a short straight along the kerb from `kS`.
+- **What it adds.** Two ribbons per corner, both laid out on rays from C through the arc, and both marked `corner: true`:
+  - a **fill** in the engine's road material, unmarked, from the arc out to 0.6 m over the carriageway's edge or to the street's edge, whichever comes first;
+  - a **paved corner** (a sidewalk with its kerb face on the arc), from the arc toward C until it has left both the kit's pavement and the street's sidewalk.
+
+  Where either outer edge turns a corner between two rays, a ray through that point is added (by bisection), so the pieces meet without slivers.
+- **The gap and the sidewalks.** The kerb gap runs from one corner's `kS` to the other's, with no pad. The street's sidewalks start at T2.
+- **Urban** (R 4 m, `URBAN_PLAN_RULES.cross.radius`).
+  - With the street's 3 m half-width the gap runs 7 m (0.7 node) either side of the axis. Crossings fall halfway between nodes, so the bounds land on samples and no straight lead is needed.
+  - The leg's street wall still stops 5 m either side of the axis; its buildings stand behind the paved corners.
+  - A through street gets two returns at each end. `chunk(c).streets[i].returnKs` lists where the kit stops; `stats()` adds `returns` and `returnsFailed`.
+- **Suburb** (R 6 m, `SUBURB_RULES.stubs.returnRadius`; `SUBURB_PLAN_VERSION` 2). The stub is planned by `mkPlanMap` with `kerbReturn: 6`, and kept only with both corners. The same stubs are kept as in version 1 (117, 128 and 135 in 250 chunks for the three seeds).
+- **Map worlds** pass no `kerbReturn`, so their plans, counts and `MK_PLAN_VERSION` are unchanged (V.8).
+- **Measured** over 250 chunks for the three seeds:
+
+  | | |
+  | --- | --- |
+  | Urban | 580-630 corners: exactly two at every mouth (9-13 through streets, 264-297 dead ends), none that did not fit; 0 violations, 0 dropped |
+  | Suburb | 234-270 corners, two per stub; 0 violations |
+  | Time | urban 3.1-4.7 ms per chunk in Node, planned in order (V.3 measured 2.9-3.4 without returns); suburb 1.9-2.6 ms (version 1 in the same run: 1.6-1.9 ms) |
+  | Browser | Seed `3b2f86cd` in the Browser pane: the city's first crossing (node 12.5, both sides) and the suburb's first cul-de-sac (node 109) show four and two rounded corners, the kit's kerb running into each return with no ground between; `state().violations` 0 in both; no console error from the change |
+  | Ground cover | Sampled every 0.2 m up to 12 m along the road from each mouth's centre and 9 m out (urban: 91 mouths, 528,528 points; suburb: 52 mouths, 302,016 points, the kit band only, since lawn lies beyond it). No point was left uncovered by road, kit, fill, corner, sidewalk, paving or building, and no two paved surfaces overlap |
+
+- **Hashes.** Urban as in V.3. Suburb (version 2), seed `3b2f86cd`, chunks 0-3:
+  - `09ad4cc56718aa7190e101b73dd89cbf8652de5d3abffe979bd71a5db7649f50`
+  - `ac0dcc56846f9f5daef576cfad5b19b13c373e8ca1299b173929bbeef53305d2`
+  - `7e3acda78d1e6033d9c3ecfcc14a3c8b99fc381095a85e16f3489ec5a6c8acec`
+  - `c9bc7dfc34babd599dd3c3b4bf0ea046f3f7d48c452e10c089a134b7a9c8d6bf`
+
+  Chunks 0-40 joined by commas hash to `4958873e12719d985fd57758ee813d1fd65f79eac51daa97e3f693131674ff77`.
