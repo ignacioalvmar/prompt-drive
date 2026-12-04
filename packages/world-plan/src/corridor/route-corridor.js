@@ -228,6 +228,10 @@ function buildingGrid(areas) {
   };
 }
 
+// The same lookups serve the content export (chain/content.js): a slot's zone
+// type comes from the land use and buildings at the slot.
+export { prepareZones as routeZones, zoneAt as routeZoneAt, buildingGrid as routeBuildingCounter, MOTORWAY_CLASSES as ROUTE_MOTORWAY_CLASSES };
+
 /** Decoration profile of a node: road class, then land use, then buildings nearby. */
 export function decoProfileFor(cls, zoneKind, buildings) {
   if (MOTORWAY_CLASSES.indexOf(cls) >= 0) return 'motorway';

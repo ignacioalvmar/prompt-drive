@@ -883,9 +883,23 @@ tool or task works. There is no default pack. Error codes: `bad_session_config`,
 `pack_unavailable`, `pack_mismatch`, `hash_mismatch`, `tools_version_unsupported`,
 `map_mismatch`, `map_not_loaded`, `map_start_offset`, `road_graph_missing`.
 `content.map.apply('synth-town-01')` stages the map's scene config (reload).
-Registry maps are pinned on the native road, so a [guided world](#guided-worlds-preview)
-gives `map_mismatch` (`expected world "rural"`), and `map.apply` switches the
-stored world back to rural before it reloads. The road geometry is recorded
+A content map is pinned on the native road or on one map world:
+`content.map.list()` gives each map's `world` (`'rural'` or
+`'map:ingolstadt-01@2026.12'`), `hand` and `pins`. Any other
+[guided world](#guided-worlds-preview) gives `map_mismatch` (`expected world
+"rural"`), and `map.apply` stores the map's world before it reloads:
+`content.map.apply('ingolstadt-01', '2026.12')` switches to the Ingolstadt map
+world, `map.apply('synth-town-01')` back to the native road. On a map world
+the live check also needs the world loaded with the chain the entry pins (its
+corridor and pack hashes): `content.map.check` answers `map_pending` while it
+loads, `map_load_failed` (with the loader's error as `detail`) if it failed,
+and `map_mismatch` (`detail: { expected, live }`) if the hashes differ. A
+session waits for a loading map world and fails with `map_not_loaded` at once
+if it failed. A map world's `road-graph.json` and `slots.json` are derived
+from its chain (`npm run world:route`); slots carry a `zone_type`
+(`residential`, `commercial`, `highway`, `rural`) from the map's land use,
+and the graph ends at the route end, after which the session follows the
+road the car drives on. The road geometry is recorded
 once per page load: after a live regeneration (a seed or road-complexity
 change in the scene menu) the fingerprint still compares the road from
 before it and answers `map_mismatch`, so reload before checking a map again.

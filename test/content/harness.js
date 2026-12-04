@@ -3,6 +3,8 @@
  * context with a fake engine (road linked list from the committed road graph,
  * ego, scene config, minimal THREE + canvas stubs) and a fake bridge. The
  * localStorage object can be shared between instances to simulate a reload.
+ * A map world (worlds-plan.md WP17) runs on its own committed graph, carried
+ * on straight past its route end as the engine does, with a WorldRoads stub.
  */
 const fs = require('fs');
 const path = require('path');
@@ -25,11 +27,27 @@ function makeStorage() {
   };
 }
 
-function buildRoad(perturb) {
+/**
+ * The fake engine road: the graph's nodes, then `extend` more nodes straight
+ * on from the last (a map world's run-out: steer 0, 10 m per node).
+ */
+function buildRoad(graph, perturb, extend) {
   let prev = null;
   let head = null;
   const byI = new Map();
-  for (const n of GRAPH.nodes) {
+  const nodes = graph.nodes.slice();
+  const last = nodes[nodes.length - 1];
+  for (let k = 1; k <= (extend || 0); k++) {
+    nodes.push({
+      i: last.i + k,
+      x: last.x + 10 * k * Math.cos(last.heading),
+      y: last.y + 10 * k * Math.sin(last.heading),
+      heading: last.heading,
+      half_width: last.half_width,
+      normal: last.normal,
+    });
+  }
+  for (const n of nodes) {
     const node = {
       i: n.i,
       p: { x: n.x + (perturb && perturb(n.i) ? 3 : 0), y: 0, z: n.y },
@@ -73,13 +91,15 @@ const ctx2d = new Proxy({}, {
 });
 
 /**
- * Create a sim instance. opts: { storage, scene, perturb(i)->bool, emitLog }
+ * Create a sim instance. opts: { storage, scene, perturb(i)->bool, emitLog,
+ * graph (default: synth-town-01's), extend (nodes past the graph), worldRoads
+ * (window.WorldRoads stub) }
  * Returns { VC, emitted, road, ego, setVehicle(i, t), tick(), handles }.
  */
 function createSim(opts) {
   const o = opts || {};
   const storage = o.storage || makeStorage();
-  const road = buildRoad(o.perturb);
+  const road = buildRoad(o.graph || GRAPH, o.perturb, o.extend);
   const emitted = [];
   const listeners = {};
   const ego = { position: { x: 0, y: 0, z: 0 }, speed: 0, heading: 0 };
@@ -124,6 +144,7 @@ function createSim(opts) {
   };
   sandbox.window = sandbox;
   sandbox.window.PromptDriveBridge = bridge;
+  if (o.worldRoads) sandbox.window.WorldRoads = o.worldRoads;
   vm.createContext(sandbox);
   vm.runInContext(BUNDLE, sandbox);
   const VC = sandbox.VehicleContent;

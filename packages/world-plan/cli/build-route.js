@@ -10,12 +10,14 @@
  * Reads worlds/<id>/<ver>/ under --root (default: the current directory),
  * finds the route (route/router.js), marches the corridor along it
  * (corridor/route-corridor.js) and writes maps/<mapId>/<ver>/route.json and
- * corridor.json (chain/chain.js), then prints the corridor report. A waypoint
+ * corridor.json (chain/chain.js) and the content layer's road-graph.json and
+ * slots.json (chain/content.js), then prints the corridor report. A waypoint
  * is a vertex (`v11001`, `vertex:11001` or `11001`), a position `lat,lon`, or
  * a local position `xz:<x>,<z>` in metres (x east, z south); positions snap to
  * the nearest vertex the route can use. --request reads `{ waypoints,
- * options?, hand? }` from a file instead. An existing map is left alone
- * unless it is identical or --force is given.
+ * options?, hand? }` from a file instead. An existing map whose route.json or
+ * corridor.json differ is left alone unless --force is given; its content
+ * files are derived from them and always rewritten.
  *
  * Exit code 0 = built, 1 = the route or corridor is rejected (the message
  * says why and where), 2 = usage.
@@ -23,6 +25,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { buildMapChain } from '../src/chain/chain.js';
+import { buildMapContent } from '../src/chain/content.js';
 import { UsageError, parseArgs, parseIdVersion, parseNumbers, loadWorldDir, writeFiles, compareDir, rel, bytes } from './io.js';
 
 const USAGE =
@@ -81,8 +84,11 @@ function main(argv) {
 
   const t0 = Date.now();
   const chain = buildMapChain({ world: pack.world, worldSha256: pack.sha256, map, request });
-  const ms = Date.now() - t0;
   if (!chain.ok) return report(opts, { ok: false, code: chain.code, message: chain.message, where: chain.where });
+  const content = buildMapContent({ world: pack.world, corridorText: chain.files['corridor.json'] });
+  const ms = Date.now() - t0;
+  if (!content.ok) return report(opts, { ok: false, code: content.code, message: 'content files: ' + content.message });
+  const files = Object.assign({}, chain.files, content.files);
 
   const out = path.resolve(root, opts.out || path.join('maps', map.id, map.version));
   let state = 'dry-run';
@@ -91,11 +97,14 @@ function main(argv) {
     if (state === 'different' && !opts.force) {
       return report(opts, { ok: false, code: 'exists', message: rel(root, out) + ' already holds a different chain: pass --force to replace it' });
     }
-    if (state !== 'same') writeFiles(out, chain.files);
-    state = state === 'same' ? 'unchanged' : 'wrote';
+    // The content files follow from the chain: written whenever they differ.
+    const all = compareDir(out, files);
+    if (all !== 'same') writeFiles(out, files);
+    state = all === 'same' ? 'unchanged' : 'wrote';
   }
   const r = chain.route.route;
   const c = chain.corridor;
+  const sl = content.slots;
   return report(opts, {
     ok: true,
     map: map.id + '@' + map.version,
@@ -114,8 +123,9 @@ function main(argv) {
       hand: c.hand,
     },
     report: c.report,
+    content: { graphNodes: content.graph.nodes.length, slots: sl.slots.length, excluded: sl.excluded, zones: sl.zones.counts },
     warnings: chain.warnings,
-    files: Object.fromEntries(Object.keys(chain.files).map((n) => [n, Buffer.byteLength(chain.files[n], 'utf8')])),
+    files: Object.fromEntries(Object.keys(files).map((n) => [n, Buffer.byteLength(files[n], 'utf8')])),
   });
 }
 
@@ -140,6 +150,10 @@ function report(opts, r) {
   console.log('  proximity hard ' + p.selfProximity.hard.violations + '/' + p.selfProximity.hard.checked +
     ', cosmetic ' + p.selfProximity.cosmetic.violations + '/' + p.selfProximity.cosmetic.checked + ' (violations / close pairs checked)');
   console.log('  stamps    ' + r.corridor.lanes + ' lane segments, ' + r.corridor.deco + ' decoration segments, ' + r.corridor.junctions + ' junctions');
+  const ex = r.content.excluded;
+  console.log('  content   road graph ' + r.content.graphNodes + ' nodes, ' + r.content.slots + ' slots (' +
+    Object.entries(r.content.zones).map(([z, n]) => z + ' ' + n).join(', ') + '); left out ' + ex.clearance + ' near junctions, ' +
+    Object.entries(ex.blocked).map(([why, n]) => n + ' at a ' + why).join(', '));
   for (const w of r.warnings) {
     console.log('  warning   ' + w.code + ': ' + (w.message || 'restriction ' + w.id + ' (' + w.type + ') ignored: ' + w.reason));
   }

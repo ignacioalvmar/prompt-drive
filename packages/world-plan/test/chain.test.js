@@ -19,6 +19,7 @@ import { pkCanonicalJson, pkSha256Hex } from '../src/pack/hash.js';
 import {
   buildMapChain, checkMapChain, chainText, MAP_CHAIN_FILES, MAP_ROUTE_FORMAT, MAP_CORRIDOR_FORMAT, WORLD_ROUTE_VERSION,
 } from '../src/chain/chain.js';
+import { buildMapContent, MAP_CONTENT_FILES } from '../src/chain/content.js';
 
 const PKG = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const REPO = path.join(PKG, '..', '..');
@@ -126,12 +127,27 @@ test('the CLIs round-trip offline: import-osm, build-route, check', () => {
     const mapDir = path.join(root, 'maps', 'fixture-town-01', '2026.12');
     const built = build();
     for (const n of MAP_CHAIN_FILES) assert.equal(fs.readFileSync(path.join(mapDir, n), 'utf8'), built.files[n], n + ' as buildMapChain writes it');
+    // With the content layer's files (WP17), derived from the chain.
+    const content = buildMapContent({ world, corridorText: built.files['corridor.json'] });
+    for (const n of MAP_CONTENT_FILES) assert.equal(fs.readFileSync(path.join(mapDir, n), 'utf8'), content.files[n], n + ' as buildMapContent writes it');
+    assert.match(br.stdout, /^ {2}content {3}road graph 245 nodes, 62 slots \(residential 9, commercial 38, highway 0, rural 15\)/m);
 
     let ck = run('check', ['--root', root]);
     assert.equal(ck.status, 0, ck.stdout + ck.stderr);
     assert.match(ck.stdout, /^world fixture-town@2026\.12 +ok {2}re-imported from source\.osm\.json, identical$/m);
-    assert.match(ck.stdout, /^map {3}fixture-town-01@2026\.12 +ok /m);
+    assert.match(ck.stdout, /^map {3}fixture-town-01@2026\.12 +ok .*road-graph\.json and slots\.json identical$/m);
     assert.match(ck.stdout, /^1 world, 1 map checked, all identical$/m);
+    // A stale content file fails the check; build-route rewrites it without --force.
+    const slotsPath = path.join(mapDir, 'slots.json');
+    fs.writeFileSync(slotsPath, content.files['slots.json'].replace('"zone_type":"commercial"', '"zone_type":"rural"'));
+    ck = run('check', ['--root', root]);
+    assert.equal(ck.status, 1);
+    assert.match(ck.stdout, /^map {3}fixture-town-01@2026\.12 +FAIL mismatch: slots\.json differ from a rebuild$/m);
+    const again = run('build-route', ['--root', root, '--world', 'fixture-town@2026.12', '--map', 'fixture-town-01@2026.12'].concat(wps));
+    assert.equal(again.status, 0, again.stdout + again.stderr);
+    assert.match(again.stdout, /^wrote maps\/fixture-town-01\/2026\.12 /m);
+    assert.equal(fs.readFileSync(slotsPath, 'utf8'), content.files['slots.json']);
+    assert.equal(run('check', ['--root', root]).status, 0);
 
     // A rejected route: exit 1, the reason, and nothing written.
     const bad = run('build-route', ['--root', root, '--world', 'fixture-town@2026.12', '--map', 'bad-01@2026.12', '--wp', 'v11001', '--wp', 'v4242']);

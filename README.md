@@ -331,9 +331,13 @@ the same query against the same pack always gives the same answer.
 - **Effects** — call screen + ring-back + voice prompt, message banner,
   now-playing with a placeholder loop, route drawn on the map with ETA and
   arrival, and a roadside sign in the 3D world for every POI.
-- **Map** — `synth-town-01@2026.11` (Hills, seed `b4e6eba7`) has stable
+- **Maps** — `synth-town-01@2026.11` (Hills, seed `b4e6eba7`) has stable
   `road_node_id`s (`n_<i>`), an exported road graph and `slots.json`
-  (`npm run content:slots`) under [`maps/`](maps/).
+  (`npm run content:slots`) under [`maps/`](maps/). `ingolstadt-01@2026.12`
+  runs on the Ingolstadt map world: its road graph and slots are derived from
+  the route (`npm run world:route`), and each slot has a zone type
+  (residential, commercial, highway or rural) from the OpenStreetMap land use.
+  `content.map.apply(id, version)` loads either map.
 - **Logging** — session header, per-call records, effects, task start/end with
   automatic failure labels, transcripts; buffered across reloads and network
   loss, delivered in acknowledged batches.
@@ -416,6 +420,12 @@ out. Side streets are scenery, so the car stays on its route. The ground is
 level, since OpenStreetMap has no elevation. Lamp posts, street furniture and
 paved ground between the pavements and the buildings come later
 ([`worlds-plan.md`](worlds-plan.md) Appendix S).
+
+The route is also a content map (`ingolstadt-01@2026.12`), so a study session
+can place POIs along it ([content layer](#content-layer--vehicle-tools)).
+`world:route` writes its road graph and POI slots with the route, and
+`world:check` rebuilds them. A session on the map fails closed if any other
+road is loaded, or if the map world failed or runs another route.
 
 The tools run in Node, with no dependencies:
 

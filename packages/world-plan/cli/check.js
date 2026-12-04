@@ -14,7 +14,9 @@
  *   maps/<id>/<ver>/    with a route.json: its pinned world must decode with
  *                       the pinned SHA-256, and the chain rebuilt from the
  *                       route.json request must match route.json and
- *                       corridor.json byte for byte (chain/chain.js).
+ *                       corridor.json byte for byte (chain/chain.js), and the
+ *                       content files derived from them, road-graph.json and
+ *                       slots.json, too (chain/content.js).
  * Map directories without a route.json (content-layer maps) are skipped.
  * Nothing here touches the network.
  *
@@ -24,6 +26,7 @@ import path from 'node:path';
 import { importOsm } from '../src/osm/import.js';
 import { encodeWorldPack, WORLD_PACK_FILES } from '../src/pack/pack.js';
 import { checkMapChain, MAP_CHAIN_FILES } from '../src/chain/chain.js';
+import { checkMapContent, MAP_CONTENT_FILES } from '../src/chain/content.js';
 import { UsageError, parseArgs, readDirFiles, loadWorldDir, storedName, subdirs, rel } from './io.js';
 
 const USAGE = 'usage: check.js [--root <dir>] [--json]';
@@ -130,6 +133,12 @@ function main(argv) {
         r.message = res.message;
         continue;
       }
+      const cont = checkMapContent({ files, world: pack.world });
+      if (!cont.ok) {
+        r.code = cont.code;
+        r.message = cont.message;
+        continue;
+      }
       r.ok = true;
     }
   }
@@ -144,7 +153,8 @@ function main(argv) {
       console.log('world ' + (w.id + '@' + w.version).padEnd(28) + (w.ok ? 'ok  ' + (w.reimported ? 're-imported from ' + w.source + ', identical' :'decoded (no source.osm.json to re-import)') : 'FAIL ' + w.code + ': ' + w.message));
     }
     for (const m of results.maps) {
-      console.log('map   ' + (m.id + '@' + m.version).padEnd(28) + (m.ok ? 'ok  rebuilt on ' + m.world + ', ' + MAP_CHAIN_FILES.join(' and ') + ' identical' : 'FAIL ' + m.code + ': ' + m.message));
+      const names = MAP_CHAIN_FILES.concat(MAP_CONTENT_FILES);
+      console.log('map   ' + (m.id + '@' + m.version).padEnd(28) + (m.ok ? 'ok  rebuilt on ' + m.world + ', ' + names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1] + ' identical' : 'FAIL ' + m.code + ': ' + m.message));
     }
     console.log(
       results.worlds.length + ' world' + (results.worlds.length === 1 ? '' : 's') + ', ' +

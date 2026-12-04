@@ -128,6 +128,12 @@ export class RoadGraph {
     const idx = Array.from(this.nodes.keys()).sort((a, b) => a - b);
     this.minI = idx[0];
     this.maxI = idx[idx.length - 1];
+    // Nodes already recorded past the committed extent carry on the chain (a
+    // map world's graph ends at its route end; the car may drive on).
+    for (let i = this.maxI + 1; live.has(i); i++) {
+      this.nodes.set(i, live.get(i));
+      this.maxI = i;
+    }
     this.seeded = { map_id: graph.map_id, map_version: graph.map_version };
     this.mismatches = [];
     // Re-check everything recorded so far against the seed.

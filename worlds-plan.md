@@ -1,6 +1,6 @@
 # Worlds plan — highway, suburban, urban and OpenStreetMap map worlds
 
-**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 (router and corridor) done on 2026-12-04, results in Appendix P. WP14 (Ingolstadt pack) done on 2026-12-04, results in Appendix Q. WP15 (map runtime) done on 2026-12-04, results in Appendix R. WP16 (map scenery, **Milestone B**) done on 2026-12-04, results in Appendix S. WP17 onward not started.
+**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 (router and corridor) done on 2026-12-04, results in Appendix P. WP14 (Ingolstadt pack) done on 2026-12-04, results in Appendix Q. WP15 (map runtime) done on 2026-12-04, results in Appendix R. WP16 (map scenery, **Milestone B**) done on 2026-12-04, results in Appendix S. WP17 (content integration) done on 2026-12-04, results in Appendix T. WP18 onward not started.
 **Audience:** AI coding agents implementing and verifying the work packages in §6. Every claim is anchored to a file (and line where load-bearing). `D` = `src-extracted/deobfuscated.js`. Verify anchors before patching — line numbers drift.
 
 Companion docs: [`AGENTS.md`](AGENTS.md) (build pipeline, extension pattern, engine symbol map), [`API.md`](API.md) (integration API), [`docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md`](docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md) (content packs; names `wgs84` / OSM as the future extension point).
@@ -167,6 +167,7 @@ First-party changes that go with S3: the metrics patch reads `vehicleNode.laneEg
 - *As built (WP14, Q.2):* central Ingolstadt (3 × 3 km) measures 2.52 MB (network 1.43 MB, areas 1.09 MB), 0.36 MB gzipped in transit. A real pack keeps its response gzipped, as `source.osm.json.gz` (6.66 MB → 0.89 MB).
 - *As built (WP15, R.2):* the build pins a map by `corridor.json`'s text hash, `route.json`'s canonical hash and the pack id (`WORLD_MAPS` in `src/world/registry.js`). The runtime fetches `corridor.json`, `route.json`, `manifest.json`, `LICENSE` and `NOTICE.md` (about 15 KB) and checks them as a chain. Any failure blocks the load with a dialog and `worldError` (`kind:'load'`). `network.json` and `areas.json` (2.5 MB) wait for the scenery that needs them (WP16).
 - *As built (WP16, S.2):* the runtime now fetches `network.json` and `areas.json` with the chain and decodes them with `decodeWorldPack` against the pinned pack id; they fail closed like the rest. The corridor carries no building exclusions: the browser replays the corridor and applies the clearance rule itself (§4.8), so `corridor.json` and `WORLD_ROUTE_VERSION` are unchanged.
+- *As built (WP17, T.2):* `road-graph.json` and `slots.json` are derived from the chain, not captured from the sim. `npm run world:route` writes them beside `route.json` and `corridor.json`, and `world:check` rebuilds all four byte for byte. They are not chain files (`MAP_CHAIN_FILES`), so they change no pin. The graph covers nodes 0 to the route end; the content layer appends live nodes past it as the car drives on. Ingolstadt's graph is 55 KB and its slots 8 KB.
 
 ### 4.6 Corridor builder
 
@@ -194,6 +195,7 @@ Fillet at the minimum R = 15 m: a 60° corner sets back 8.7 m and cuts 2.3 m; 90
 - Buildings: height from `height`, else `building:levels × 3 m`, else a kit default with hashed variation. Footprints are simplified and **pre-triangulated by the importer** (holes included), so the browser needs no triangulator.
 - Zones for slots: landuse polygon at the slot → `residential | commercial | highway | rural`.
 - *As built (WP12, O.1):* access is read from the most specific of `motorcar`, `motor_vehicle`, `vehicle`, `access`, and `agricultural`, `forestry`, `emergency` and `military` also block a route. A roundabout's size is the radius of a circle of equal area. Restriction `via` nodes, collapsed roundabouts and mini roundabouts are never merged away. Signals, stop and give-way signs are kept as points. Zones keep a finer kind (`residential`, `commercial`, `industrial`, `rural`, `forest`, `green`, `water`, `other`); WP17 maps them to slot zones. A building without a height gets `h: null`, and its default is picked by the scenery (WP16).
+- *As built (WP17, T.3):* a slot on a motorway or trunk edge (or their links) is `highway`. Otherwise the smallest land-use zone under the slot decides: `residential` → `residential`, `commercial` or `industrial` → `commercial`, `rural`, `forest`, `green` or `water` → `rural`. Where no zone covers the slot (or only `other`), 3 or more buildings within 50 m make it `residential`, else `rural`.
 
 ### 4.8 Scenery
 
@@ -378,11 +380,12 @@ Sizes are T-shirt sizes. Every WP ends with `npm run build`, the tests, and the 
 - **Acceptance:** a pinned Ingolstadt route is drivable end to end; blocks match osm.org at five spot checks and the map is not mirrored; `state().violations` is 0; within +40 draw calls and +80k triangles.
 - **As built:** the Ingolstadt route has its buildings, side streets and junction mouths (S.1). The loader also fetches and checks `network.json` and `areas.json`. The plan (`packages/world-plan/src/mapkit/plan.js`) replays the corridor in 117 ms and keeps 768 of the 774 buildings in range: none needed a cut, 6 were dropped, and there are 0 violations. It also cuts 319 side streets where they meet the road and opens 66 junction mouths (S.2). The map layer streams 16-node chunks of two meshes each, with at most 2 ms of work per frame while driving (S.3). The autopilot drove the whole route, from node 0 past the route end at node 311, with 0 violations and 0 steer errors. Whole frames used 75-115 draw calls and at most 684k triangles, within the 129 / 823k budget. Five buildings match their OpenStreetMap outlines within 6 cm, each on the same side of the road as in reality, so the map is not mirrored (S.5). Windows glow at night, and the facades dim with the sun (S.4). Not built yet: lamp posts and other props (`props.js`), and paving between the sidewalks and the buildings (S.6, S.7).
 
-### WP17 — Content integration — **S-M**
+### WP17 — Content integration — **S-M** — done (T)
 
 - **Goal:** `CONTENT_MAPS` entries with a world identity; offline `road-graph.json` and `slots.json` with zone types.
 - **Files (modified):** `src/content/maps.js`, `scripts/content/export-slots.js`, `test/content/*`. **Depends on:** WP13, WP14.
 - **Acceptance:** a content session on the map world reaches `ready`; a wrong world fails closed.
+- **As built:** `ingolstadt-01@2026.12` is a content map. Its registry entry names the map world and repeats its two pins (corridor and pack, T.1). `world:route` derives `road-graph.json` from the corridor replay and `slots.json` from the pack. The Ingolstadt route has 51 slots: 18 residential, 1 commercial and 32 rural. Slots keep 15 m from the corridor's junctions and stay clear of buildings, side streets and the road (T.2, T.3). `world:check` rebuilds both files byte for byte. In the Browser pane a session on the map world reached `ready`. `search_poi` and `navigate_to` worked, the 40 POI signs stood on their slots, and a 500 m drive kept 0 mismatches. Every wrong world failed closed: the rural road, the rural pack, another corridor, a failed or loading map world (T.5). With no world the rural pin still passes.
 
 ### WP18 — Suburban — **M**
 
@@ -487,7 +490,7 @@ Obtained from `PromptDriveBridge.handles.THREE`. Resolve once and assert by beha
 1. Does WorlDrive still send `INIT` / `PROMPT_ACTIVE` to `src/integration/bridge.js`? If so they are ignored today; it should move to `config.set` / `config.apply`.
 2. The engine splash states CC BY-NC-ND 4.0 (D:21040-21046) while `LICENSE` is MIT. Committed OSM-derived data adds ODbL. The README should state "code MIT, map data ODbL". *WP14:* the README now says so, and the splash credits the map data under the CC line. The CC line itself is unchanged and still open.
 3. The unmerged MapGen branch (extra heightmap presets) is independent of this plan. Decide whether to rebase or drop it; it conflicts with current `main`.
-4. Does WorlDrive tolerate additive keys in `road-graph.json` (`junction`, `edge`, `georef`)?
+4. Does WorlDrive tolerate additive keys in `road-graph.json` (`junction`, `edge`, `georef`)? *WP17:* a map world's graph adds only top-level keys (`world`, `corridor_sha256`, `hand`, `route_end_node`, `georef`) and `scene.world`. Nodes and edges keep the rural graph's fields, and per-node `junction` / `edge` were left out. `slots.json` adds `exported_by`, `hand`, `world`, `options.sign_reach_m`, `excluded.blocked` and `zones`, and `zone_type` is now set. Whether WorlDrive's placer accepts the extra keys is still to be checked on its side.
 5. Each world version adds 2-3 MB to git history. Acceptable, or host packs outside the repo? *WP14 measured it:* `ingolstadt-01@2026.12` adds 3.41 MB (2.52 MB pack + 0.89 MB gzipped source). Keeping the source gzipped was the user's choice (raw it would be 9.2 MB). Whether later versions move outside the repo is still open.
 
 ## Appendix E — WP0 results
@@ -1949,3 +1952,110 @@ WP16 adds the city to the map world. The pack's buildings and side streets now s
 - **Traffic on a map world was not checked** (as in R.7).
 - **Not checked on a deployment**, nor at other view LODs than the default.
 - **Only Ingolstadt and the fixture town were planned.** A pack with dense buildings right at the kerb would cut or drop more; the fixture tests cover cutting.
+
+## Appendix T — WP17 results (content integration)
+
+WP17 makes the map world a content map. `ingolstadt-01@2026.12` is now in `CONTENT_MAPS`, pinned on the map world `map:ingolstadt-01@2026.12`, so a study session with POIs can run on the Ingolstadt route. Its `road-graph.json` and `slots.json` are not captured from the sim. They are derived from the chain, and `world:check` rebuilds them byte for byte. The engine and the world runtime are unchanged: of the bundles only `content.js` changed. With no world, `content.map.check('synth-town-01', '2026.11')` still gives `{ ok: true }`.
+
+### T.1 What changed
+
+| File | Change |
+| --- | --- |
+| `packages/world-plan/src/chain/slots.js` (new) | The slot exporter, moved out of `scripts/content/export-slots.js` so the chain builder can share it. It is unchanged for the rural maps: without a context it writes `synth-town-01`'s `slots.json` byte for byte. A context (`ctx`) adds junction features, header keys and options, a `blockedAt(x, y)` rule with counted reasons, `zoneAt(x, y)` and a summary |
+| `packages/world-plan/src/chain/content.js` (new) | `mapRoadGraph` (the graph from the corridor replay), `mapSlotContext` (the map rules for slots), `buildMapContent` and `checkMapContent`; `slotZoneType`, `MAP_SLOT_OPTIONS`, `MAP_CONTENT_VERSION` 1, `MAP_CONTENT_FILES` |
+| `packages/world-plan/src/corridor/route-corridor.js` | Exports the zone lookup, the building counter and the motorway classes it already used for decoration. Its output is unchanged |
+| `packages/world-plan/cli/build-route.js` | Writes `road-graph.json` and `slots.json` after the chain and prints a `content` line. `--force` guards the chain files only: the content files are rewritten whenever they differ |
+| `packages/world-plan/cli/check.js` | Rebuilds the content files too and compares them byte for byte |
+| `scripts/content/export-slots.js` | Uses `chain/slots.js`. On a map world's graph (one with a `world` pin) it rebuilds the slots from `corridor.json` and the pinned pack instead, refuses rule flags (exit 2), and fails if the committed graph differs from its corridor |
+| `maps/ingolstadt-01/2026.12/`, `maps/fixture-town-01/2026.12/` | `road-graph.json` and `slots.json` (new) |
+| `src/content/maps.js` | The `ingolstadt-01` entry: `world`, `pins` (`world_sha256`, `corridor_sha256`, equal to `WORLD_MAPS`), `hand`, a scene with no seed or topography, and a fingerprint of the graph's own nodes 0-300. `checkLiveMap` checks a pinned map world's state and pins (T.4) |
+| `src/content/ContentService.js` | `map_load_failed` ends the session as `map_not_loaded` at once, without the 90 s wait for a loading map |
+| `src/content/RoadGraph.js` | `seed()` keeps the nodes already recorded past the committed graph's last node, so positions carry on past a map's route end |
+| `src/content/VehicleContent.js` | `map.list()` adds `world`, `hand` and `pins`. `map.apply()` stores the entry's world (a map world, or rural) and stages only the scene fields the entry pins |
+| `index.html` | Cache key of `content.js` |
+| Tests | `packages/world-plan/test/content.test.js` (new, 6 tests); `chain.test.js` (the CLI round trip writes and checks the content files); `test/content/map-world.test.js` (new, 7 tests); `test/content/harness.js` (any graph, a run-out, a `WorldRoads` stub) |
+| `API.md`, `README.md`, `AGENTS.md` | Content maps on map worlds |
+
+`content.js` grew from 188 KB to 192 KB.
+
+### T.2 The road graph
+
+- **Derived, not captured.** WP15 showed the live road equals the corridor's steer table run through the recurrence from its start pose (R.3). `mapRoadGraph` does exactly that offline. Half-widths come from the corridor's lane stamps, at the flat profile's width as the loader uses it.
+- **Format.** The rural graph's format: nodes `n_<i>` with `x`, `y` (map_local, `y` = south), `heading`, `half_width`, `normal` (the driver's right) and `arc_m`, and chain edges with their lengths.
+- **Header.** `scene` is `{ sceneName: 'Hills', world: 'map:<id>@<ver>' }`, and `start_node` is the corridor's spawn node (`n_5`). Added at the top level only:
+  - `world` (the pack pin) and `corridor_sha256`;
+  - `hand`;
+  - `route_end_node`;
+  - `georef`, the origin of the local frame (WGS84, ENU, `x` east, `y` south).
+- **Extent.** Nodes 0 to the route end (Ingolstadt: 312 nodes to `n_311`; the fixture town: 245 to `n_244`). The run-out is left out: it runs straight off the pack's data, so it has no map to place POIs on. The content layer appends the live nodes it has recorded past the graph (T.4), so the vehicle's position stays defined after the route end.
+- **Fingerprint.** The `CONTENT_MAPS` entry pins nodes 0, 50, … 300 of the committed graph at 0.5 m, as for the rural map. The graph is the replay, so the live road matches it exactly (T.5: 0 mismatches over 1,486 recorded nodes).
+
+### T.3 Slots
+
+- **Rules shared with the rural maps.** A slot every 5 nodes on each side, 9 m beyond the carriageway edge. Slots stay clear of bridge ends and bends of more than 0.6 rad over ±3 nodes. The first 300 m are left free, and only nodes from the start node forward are used. Sides stay geometric: `left` is −normal in either traffic hand, and the header names the hand (N.4).
+- **Rules for map worlds** (`MAP_SLOT_OPTIONS`):
+  - **Junctions.** Slots keep 15 m along the road from the corridor's real junctions. The rural maps use 40 m, but a town has a junction every few nodes, and 40 m left almost no slot.
+  - **Sign ground.** A POI sign is a 4.2 m board turned 0.44 rad from the road, so it reaches 1.9 m across and 0.9 m along. A slot needs 2.5 m of free ground round it. It is blocked if a building footprint is within 2.5 m, if it is on another street (the street's half-width plus 2.5 m), or if it is on any pass of the road (half-width plus 2.5 m). `excluded.blocked` counts each reason.
+  - **Zone types** (§4.7). From the road class at the node, then the smallest land-use zone under the slot, then the buildings within 50 m. The rule text is in the header (`zones.rule`), with the counts.
+- **Ingolstadt** (`maps/ingolstadt-01/2026.12/slots.json`):
+
+  | | |
+  | --- | --- |
+  | Candidates | 63 nodes × 2 sides; 2 behind the start, 14 in the first 300 m |
+  | Left out | 34 near junctions; 10 at a building, 15 on a side street, 0 on the road |
+  | Slots | 51: 16 left, 35 right, from `s_60_L` (549 m) to `s_290_R` (2,848 m) |
+  | Zones | 18 residential, 1 commercial, 0 highway, 32 rural |
+
+  Of the 32 rural slots, 26 stand in `forest` zones, 2 in `green` ones and 4 outside any zone with fewer than 3 buildings near. 16 residential slots lie in `residential` zones and 2 outside any zone among buildings; the commercial one is in an `industrial` zone. The route is primary and secondary roads only, so there are no highway slots.
+- **Fixture town:** 62 slots (9 residential, 38 commercial, 15 rural); 18 left out near junctions and 2 at a building.
+- **Time** (Node): loading the Ingolstadt pack takes 92 ms, then building both files 12-43 ms. The fixture town takes about 1 ms.
+
+### T.4 Content sessions on a map world
+
+`checkLiveMap` runs its checks in order:
+1. The scene: only the keys the entry pins, so a map world ignores the seed and topography.
+2. The world id: `map_mismatch` if the active world is not the entry's.
+3. For a pinned map world:
+   - `map_pending` while it loads;
+   - `map_load_failed` if it failed (the loader's code and file in the message, its error as `detail`);
+   - `map_mismatch` if its corridor or pack hash differs from the pins (`detail: { expected, live }`).
+4. The road fingerprint and the recorded nodes.
+
+A session waits for `map_pending` (up to 90 s, as for a road still generating). It fails at once with `map_not_loaded` on `map_load_failed`: a failed map world never builds a road.
+
+`content.map.apply('ingolstadt-01', '2026.12')` stores the map world (`WorldRoads.set`) and stages the scene name and start node, then reloads. Applying `synth-town-01` stores the rural world again. Without `WorldRoads`, a map-world entry answers `unavailable` instead of loading the wrong road.
+
+### T.5 Acceptance
+
+| Criterion | Result |
+| --- | --- |
+| A content session on the map world reaches `ready` | **Pass** (Browser pane, rAF pump, `?map=ingolstadt-01@2026.12`). The pack was the starter pack with its 40 POIs moved onto the first 40 slots and the hash recomputed. It validated against the committed graph, and the session loaded: phase `ready`, header `n_5`, `map.info().live` ingolstadt-01, 0 mismatches over nodes 0-1,485. `search_poi` (pharmacy, 5 km) found the three pharmacies at 549, 699 and 2,099 m by road, and `navigate_to` gave a 549 m route. All 40 signs were built; the six nearest stood 14.7-15.6 m from the centre line at road height, and a screenshot showed them beside the buildings, not in them. The autopilot drove 500 m to node 50 with the session `ready` and 0 mismatches |
+| A wrong world fails closed | **Pass.** In the browser: the rural session on the map world gave `map_mismatch` (the seed check comes first), and so did a map session with the rural pack (the pack's map). On the rural road, `check('ingolstadt-01')` gave `map_mismatch` (`expected world "map:ingolstadt-01@2026.12"`). With `WorldRoads.map()` stubbed, another corridor gave `map_mismatch` with `expected` and `live`, a failed load `map_load_failed`, and a loading one `map_pending`. In Node (`map-world.test.js`), every case ends the session `failed`: the map session on the rural road, the rural session on the map world, another world (`highway/rh`), a wrong corridor or pack hash, the rural pack, a node moved 3 m, and a failed load (`map_not_loaded` at once) |
+| `map.apply` | **Pass.** From the rural road, `content.map.apply('ingolstadt-01', '2026.12')` stored the map world and reloaded, and `check` then gave `{ ok: true }` |
+| Rural pin | **Pass.** `?seed=b4e6eba7&node=0&topo=normal` with no world: `content.map.check('synth-town-01', '2026.11')` gave `{ ok: true }` with 0 mismatches. `synth-town-01`'s `slots.json` is unchanged, and `content:slots --check` passes |
+| Tests | `test:world` 235 tests, all pass (was 229). `test:content` 42 (was 35) and `test:build` 6 pass. `world:check`: "2 worlds, 2 maps checked, all identical", now naming `road-graph.json` and `slots.json` too |
+
+`content.test.js` checks, among other things:
+- the rural exporter byte for byte;
+- the graph against an independent replay;
+- every slot by brute force against every building, street and road segment, and every zone type against a direct lookup;
+- that a changed or missing content file fails `checkMapContent`, and that `export-slots.js` handles both kinds of graph.
+
+`chain.test.js` checks that a stale `slots.json` fails `world:check` and that `world:route` rewrites it without `--force`.
+
+### T.6 Changes from the plan
+
+1. **The content files are not chain files.** They sit beside `route.json` and `corridor.json` but are not in `MAP_CHAIN_FILES`, so they add no pin and `WORLD_ROUTE_VERSION` did not change. They have their own version, `MAP_CONTENT_VERSION`.
+2. **The slot rules moved into `packages/world-plan`.** `scripts/content/export-slots.js` is now a thin CLI over `chain/slots.js`.
+3. **The registry entry repeats the map world's pins** instead of reading them from `src/world/registry.js`: the content bundle does not depend on the world bundle. `map-world.test.js` fails if the two disagree with the committed files.
+4. **Junction clearance is 15 m on map worlds** (40 m on the rural maps), and slots also need free ground for the sign (T.3).
+5. **No per-node `junction` or `edge` keys** in the graph (Appendix D, question 4). The corridor already holds them, and `world.road(k)` answers them at runtime.
+
+### T.7 Not verified, known limits
+
+- **WorlDrive's placer** was not run on the new files. Its schema may reject the additive keys (Appendix D, question 4).
+- **Only the starter pack, re-placed, was tried.** No real Ingolstadt pack exists yet. Its POIs keep their Colombian names, and the 40 POIs filled the first 40 slots in arc order, whatever their zone type.
+- **Signs ignore the zone.** A sign looks the same in a park as in a shopping street; the zone type is for the placer.
+- **`search_poi` distances run along the chain** (the third pharmacy, on `s_215_R`, was 2,099 m away: that slot's `arc_m`). Side streets are scenery, so no route leads into them.
+- **Traffic on a map world** was still not checked with a session running (S.7).
+- **The route end.** Past node 311 the car drives the run-out and the session keeps working, but no POI stands there. A route that ends at a POI needs a later WP.

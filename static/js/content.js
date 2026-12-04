@@ -2073,6 +2073,12 @@ class RoadGraph {
     const idx = Array.from(this.nodes.keys()).sort((a, b) => a - b);
     this.minI = idx[0];
     this.maxI = idx[idx.length - 1];
+    // Nodes already recorded past the committed extent carry on the chain (a
+    // map world's graph ends at its route end; the car may drive on).
+    for (let i = this.maxI + 1; live.has(i); i++) {
+      this.nodes.set(i, live.get(i));
+      this.maxI = i;
+    }
     this.seeded = { map_id: graph.map_id, map_version: graph.map_version };
     this.mismatches = [];
     // Re-check everything recorded so far against the seed.
@@ -2465,6 +2471,17 @@ __def("src/content/maps.js", function (__exports, __req) {
  * `PromptDrive.content.map.exportGraph()` in the console (or the API), save the
  * JSON under maps/, run `node scripts/content/export-slots.js`, and paste the
  * printed fingerprint here.
+ *
+ * Map worlds (worlds-plan.md WP17) are pinned differently: `world` names the
+ * map world the engine must run (WorldRoads, `map:<id>@<version>`), and `pins`
+ * repeat its WORLD_MAPS pins (src/world/registry.js): the corridor.json text
+ * hash and the world-pack id. Their road-graph.json and slots.json are not
+ * captured but derived from the chain by `npm run world:route`, and
+ * `npm run world:check` rebuilds them byte for byte. The seed and topography
+ * play no part in a map world, so the scene pins only the scene name and the
+ * start node; the fingerprint is the graph's own nodes (the live road equals
+ * the corridor replay, WP15). Rebuilding the chain changes the pins: update
+ * both registries in the same commit.
  */
 
 const CONTENT_MAPS = [
@@ -2484,6 +2501,28 @@ const CONTENT_MAPS = [
       points: [
         [0, 0, 0], [50, -106.47, 460.45], [100, -3.14, 756.58], [200, -310.28, 1679.99],
         [300, -800.73, 2302.35], [500, -1763.99, 3774.95], [750, -3797.09, 3883.28], [900, -3892.58, 4641.46],
+      ],
+    },
+  },
+  {
+    map_id: 'ingolstadt-01',
+    map_version: '2026.12',
+    label: 'Ingolstadt 01: 3.05 km round the north of the old town (map world, OpenStreetMap, right-hand traffic)',
+    // The map world the engine must run, and its pins (= WORLD_MAPS).
+    world: 'map:ingolstadt-01@2026.12',
+    pins: {
+      world_sha256: 'c01be2d55429cd3b525376edc12075ba5ba7293f75ed782f2094617c42ae07f2',
+      corridor_sha256: '99072e1afd3fbd192082263432b1af6c2e57a13a1dbf035b263299750101b5d2',
+    },
+    hand: 'right',
+    scene: { sceneName: 'Hills', startNode: 0 },
+    start_node: 'n_5',
+    // Nodes of the committed road-graph.json (the corridor replay).
+    fingerprint: {
+      tolerance_m: 0.5,
+      points: [
+        [0, -1298.9, -383.75], [50, -853.78, -266.9], [100, -582.44, -677.65], [150, -126.25, -861.02],
+        [200, 342.93, -794.18], [250, 714.67, -540.2], [300, 1132.64, -741.29],
       ],
     },
   },
@@ -2508,6 +2547,18 @@ function activeWorldId() {
   }
 }
 
+/** The map world WorldRoads runs ({ state, world, corridor, error, ... }), or null. */
+function liveMapWorld() {
+  try {
+    const wr = typeof window !== 'undefined' ? window.WorldRoads : null;
+    return wr && wr.map ? wr.map() : null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+const short = (sha) => (typeof sha === 'string' ? sha.slice(0, 12) : String(sha));
+
 /** Compare the live scene config + road against a registry entry. */
 function checkLiveMap(entry, handles, roadGraph) {
   if (!entry) return { ok: false, code: 'map_unknown', message: 'Map not in this build\'s registry' };
@@ -2529,8 +2580,8 @@ function checkLiveMap(entry, handles, roadGraph) {
       };
     }
   }
-  // Every registry map is pinned on the native rural road (no `world` field).
-  // A guided world on the same seed builds a different road; say so at once.
+  // A map is pinned on the native rural road (no `world` field) or on one map
+  // world. Any other world builds a different road; say so at once.
   const wantWorld = entry.world || 'rural';
   const liveWorld = activeWorldId();
   if (liveWorld !== wantWorld) {
@@ -2539,6 +2590,30 @@ function checkLiveMap(entry, handles, roadGraph) {
       code: 'map_mismatch',
       message: `Map ${entry.map_id} ${entry.map_version} expected world "${wantWorld}", loaded world "${liveWorld}"`,
     };
+  }
+  // A map world must have loaded, and loaded the chain this entry pins.
+  if (entry.pins) {
+    const mw = liveMapWorld();
+    if (!mw || mw.state === 'loading') return { ok: false, code: 'map_pending', message: `Map world ${wantWorld} is still loading` };
+    if (mw.state !== 'ready') {
+      const err = mw.error || {};
+      return {
+        ok: false,
+        code: 'map_load_failed',
+        message: `Map world ${wantWorld} failed to load` + (err.code ? ` (${err.code}${err.file ? ' in ' + err.file : ''})` : ''),
+        detail: mw.error ? Object.assign({}, mw.error) : null,
+      };
+    }
+    const live = { world_sha256: mw.world ? mw.world.sha256 : null, corridor_sha256: mw.corridor };
+    if (live.world_sha256 !== entry.pins.world_sha256 || live.corridor_sha256 !== entry.pins.corridor_sha256) {
+      return {
+        ok: false,
+        code: 'map_mismatch',
+        message: `Map ${entry.map_id} ${entry.map_version} pins corridor ${short(entry.pins.corridor_sha256)} on pack ${short(entry.pins.world_sha256)}, ` +
+          `the map world runs corridor ${short(live.corridor_sha256)} on pack ${short(live.world_sha256)}`,
+        detail: { expected: Object.assign({}, entry.pins), live },
+      };
+    }
   }
   // The engine resumes from its saved per-map progress (localStorage
   // `<seed>_<scene>_<topography>_node`) and discards every node behind that
@@ -2732,7 +2807,9 @@ class ContentService {
           this._resetDriveProgress();
           return this._fail('map_start_offset', live.message + '. Saved progress was reset: reload the page and load the session again.', live.detail);
         }
-        if (!live.ok) return this._fail(live.code === 'map_pending' || live.code === 'map_not_loaded' ? 'map_not_loaded' : 'map_mismatch', live.message, live.detail);
+        // A map world that failed its load (WorldRoads) never builds a road: not loaded.
+        const notLoaded = live.code === 'map_pending' || live.code === 'map_not_loaded' || live.code === 'map_load_failed';
+        if (!live.ok) return this._fail(notLoaded ? 'map_not_loaded' : 'map_mismatch', live.message, live.detail);
         this.road.seed(graph);
         const again = checkLiveMap(entry, this.h, this.road);
         if (!again.ok) return this._fail('map_mismatch', again.message, again.detail);
@@ -4291,7 +4368,16 @@ const VehicleContent = {
 
   // ---------------------------------------------------------------- map
   map: {
-    list: () => CONTENT_MAPS.map((m) => ({ map_id: m.map_id, map_version: m.map_version, label: m.label, scene: Object.assign({}, m.scene), pinned: m.fingerprint.points.length > 0 })),
+    list: () => CONTENT_MAPS.map((m) => ({
+      map_id: m.map_id,
+      map_version: m.map_version,
+      label: m.label,
+      world: m.world || 'rural',
+      hand: m.hand || 'left',
+      scene: Object.assign({}, m.scene),
+      pins: m.pins ? Object.assign({}, m.pins) : null,
+      pinned: m.fingerprint.points.length > 0,
+    })),
     info: () => {
       const h = contentService.h;
       const road = contentService.road;
@@ -4315,26 +4401,28 @@ const VehicleContent = {
       const idx = [0, 50, 100, 200, 300, 500, 750, 900].filter((i) => i >= road.minI && i <= (road.liveMaxI == null ? -1 : road.liveMaxI));
       return vcOk({ graph, fingerprint: road.fingerprint(idx) });
     },
-    /** Stage a registry map's scene config (static; the sim reloads to apply). */
+    /** Stage a registry map's world and scene config (static; the sim reloads to apply). */
     apply: (mapId, mapVersion) => {
       const m = findContentMap(mapId, mapVersion);
       if (!m) return vcErr('unknown_map', `No map ${mapId} ${mapVersion || ''} in this build`);
       const api = typeof window !== 'undefined' ? window.PromptDrive : null;
       if (!api || !api.config) return vcErr('unavailable', 'PromptDrive API not loaded');
-      // Registry maps are pinned on the native road: leave any guided world
-      // first, so the start node below lands under the right progress key.
+      // A map is pinned on the native road or on one map world: store that
+      // world first, so the start node below lands under its progress key.
       const wr = typeof window !== 'undefined' ? window.WorldRoads : null;
       if (wr && wr.set) {
         const w = wr.set(m.world || 'rural');
         if (!w.ok) return vcErr(w.code, w.message);
+      } else if (m.world) {
+        return vcErr('unavailable', `Map ${m.map_id} ${m.map_version} runs on world ${m.world}, and WorldRoads is not loaded`);
       }
-      // config.set takes flat dotted paths and answers per path.
-      const staged = api.config.set({
-        'scene.seed': m.scene.seed,
-        'scene.sceneName': m.scene.sceneName,
-        'scene.topography': m.scene.topography,
-        'scene.startNode': m.scene.startNode,
-      });
+      // config.set takes flat dotted paths and answers per path. A map world
+      // pins no seed or topography: those stay as they are.
+      const fields = {};
+      for (const [path, key] of [['scene.seed', 'seed'], ['scene.sceneName', 'sceneName'], ['scene.topography', 'topography'], ['scene.startNode', 'startNode']]) {
+        if (m.scene[key] != null) fields[path] = m.scene[key];
+      }
+      const staged = api.config.set(fields);
       for (const path in staged || {}) {
         if (staged[path] && staged[path].ok === false) return staged[path];
       }

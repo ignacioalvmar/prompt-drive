@@ -73,9 +73,16 @@ scripts). After editing tool schemas run `npm run gen:tools` in the package (a
 drift test fails otherwise). Tests: `npm run test:content` (package unit tests +
 acceptance tests against the built bundle). Map geometry is pinned in
 `src/content/maps.js` + `maps/<id>/<version>/`; any engine change to the midline
-generator needs a new `map_version`. Registry maps are pinned on the native
-(rural) road: `checkLiveMap` fails with `map_mismatch` while a guided world is
-active, and `map.apply` switches the stored world back to rural.
+generator needs a new `map_version`. A registry map is pinned on the native
+(rural) road or, with a `world` field, on one map world (`ingolstadt-01`,
+worlds-plan Appendix T): `checkLiveMap` fails with `map_mismatch` while any
+other world is active, and `map.apply` stores the entry's world before it
+reloads. A map-world entry repeats that world's `WORLD_MAPS` pins
+(`pins.world_sha256`, `pins.corridor_sha256`); `checkLiveMap` answers
+`map_pending` while it loads, `map_load_failed` if it failed and
+`map_mismatch` if its hashes differ. Rebuilding the chain changes them: update
+`src/content/maps.js` and `src/world/registry.js` in the same commit
+(`test/content/map-world.test.js` compares both with the committed files).
 
 **Guided worlds notes** (design and status in [`worlds-plan.md`](worlds-plan.md)).
 `WorldRoads` serves the engine one steering scalar per new road node, so the
@@ -237,6 +244,18 @@ maps such as `synth-town-01`) are not chains and are skipped. The splash
 credits the map data ("Map data © OpenStreetMap contributors (ODbL)", the
 `OSM attribution` patches in `build-main.js`): keep it while any OSM pack
 is shipped.
+
+**Map content** (WP17, worlds-plan Appendix T): a map chain also holds the
+content layer's `road-graph.json` (the corridor replay, nodes 0 to the route
+end) and `slots.json` (zone types from the pack's land use; no slot near a
+junction, in a building or on a street). They are derived, never captured:
+`world:route` writes them with the chain (`packages/world-plan/src/chain/
+content.js`, slot rules in `chain/slots.js`, shared with
+`scripts/content/export-slots.js`) and `world:check` rebuilds them byte for
+byte. They are not chain files, so they change no pin; bump
+`MAP_CONTENT_VERSION` when their output changes for the same chain. The rural
+`synth-town-01/2026.11/slots.json` must stay byte-identical
+(`content.test.js`).
 
 **Script load order matters** (see `index.html`): `cluster → metrics → lanes →
 traffic → world → … → api → content → feedback → main`. The API bundle must

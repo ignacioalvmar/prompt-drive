@@ -29,3 +29,5 @@ export * from './src/corridor/reference.js';
 export * from './src/corridor/march.js';
 export * from './src/corridor/route-corridor.js';
 export * from './src/chain/chain.js';
+export * from './src/chain/slots.js';
+export * from './src/chain/content.js';
