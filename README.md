@@ -154,9 +154,13 @@ integration map are in
   band beside the road free of grass and trees. Urban, suburban and industrial zones get
   kerbs and sidewalks along both edges, streamed with the road and lit, darkened and fogged
   like the rest of the scene (visual only: the car can drive over them;
-  `WorldRoads.scenery`, see [`API.md`](API.md#guided-worlds-preview)). The **world** section of the settings
-  sidebar shows the world running now and loads another one (a test table or a custom
-  spec) or goes back to the rural road; agents use `PromptDrive.world.*` and the
+  `WorldRoads.scenery`, see [`API.md`](API.md#guided-worlds-preview)). The **highway**
+  (`?world=highway`) is an endless motorway laid out from the scene seed: long straights
+  and wide curves (radius 600-2,000 m) that never bring the road back on itself, 2+2 lanes
+  at 130 km/h and a motorway roadside; the same seed always gives the same highway.
+  Guardrails, median and overpasses follow with the highway kit. The **world** section of the settings
+  sidebar shows the world running now and loads another one (the highway, a test table or
+  a custom spec) or goes back to the rural road; agents use `PromptDrive.world.*` and the
   `world.*` config keys ([`API.md`](API.md#worlds--world)).
 - **Width range** — very wide carriageways (≳18 m) forced onto hilly terrain bank steeply
   and look uneven, so lane width is capped to a well-behaved range; 1+1, 2+2 and one-way

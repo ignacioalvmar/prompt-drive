@@ -17,3 +17,17 @@ export const BT_MAX = 1.5;
 
 /** Heading of the first node in the native generator (`reset()`). */
 export const NATIVE_HEADING0 = Math.PI / 2;
+
+/** Steer quantum of a corridor: steers are round(bT * STEER_QUANT) / STEER_QUANT (§4.5). */
+export const STEER_QUANT = 1e4;
+
+/**
+ * Self-proximity rules (worlds-plan.md §5, Appendix A): a road may come within
+ * `distance` metres of itself only after `minNodes` nodes. `hard` keeps the
+ * terrain off the road (Appendix E.8); `cosmetic` keeps distant terrain from
+ * popping over it.
+ */
+export const SELF_PROXIMITY = Object.freeze({
+  hard: Object.freeze({ distance: 40, minNodes: 120 }),
+  cosmetic: Object.freeze({ distance: 70, minNodes: 320 }),
+});

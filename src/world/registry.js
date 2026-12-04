@@ -39,6 +39,13 @@
  * Every guided kind also brings its own terrain profile (seam S4): the
  * engine builds the heightmap from it instead of the scene's topography.
  *
+ * A synthetic kind lays out an endless road from the scene seed instead of a
+ * table (worlds-plan.md §4.10): { kind: 'highway' }, string form 'highway'.
+ * Its steers come from packages/world-plan/src/synth/highway.js through
+ * corridor/steer.js; the facade builds them once the engine names the seed.
+ * It brings its own lanes and decoration (HIGHWAY_LANES, HIGHWAY_DECO) and
+ * takes no table, lanes, deco or pose.
+ *
  * A map world names a pinned route through an OpenStreetMap pack,
  * '<mapId>@<version>' like the content maps under maps/<mapId>/<version>/:
  * { kind: 'map', map: 'ingolstadt-01@2027.01' }, string form
@@ -49,12 +56,26 @@
 import { TERRAIN_PROFILES } from '../../packages/world-plan/src/terrain.js';
 import { checkLaneSegments, compileStamps } from '../../packages/world-plan/src/stamps.js';
 import { DECO_PROFILES, checkDecoSegments, compileDeco } from '../../packages/world-plan/src/deco.js';
+import { HIGHWAY_VERSION, HIGHWAY_LANES, HIGHWAY_DECO } from '../../packages/world-plan/src/synth/highway.js';
 
 /** Every kind the design knows about (worlds-plan.md §4.4). */
 const WORLD_KINDS = ['rural', 'highway', 'suburban', 'urban', 'map', 'test'];
 
-/** Kinds this build can load. The rest arrive with WP9-WP19. */
-const WORLD_AVAILABLE = { rural: true, test: true };
+/** Kinds this build can load. The rest arrive with WP15-WP19. */
+const WORLD_AVAILABLE = { rural: true, highway: true, test: true };
+
+/**
+ * Synthetic kinds: laid out from the scene seed by a generator, endless, with
+ * their own lanes and decoration (see header).
+ */
+const WORLD_SYNTHETIC = {
+  highway: {
+    version: HIGHWAY_VERSION,
+    label: 'Highway: endless, laid out from the scene seed; 2+2 lanes at 130 km/h, motorway roadside',
+    lanes: HIGHWAY_LANES,
+    deco: HIGHWAY_DECO,
+  },
+};
 
 /**
  * Map worlds this build can load, by '<mapId>@<version>' (worlds-plan.md
@@ -375,6 +396,12 @@ function normaliseWorld(input) {
     }
     return { ok: true, value: { kind: 'rural' } };
   }
+  if (hasOwn(WORLD_SYNTHETIC, kind)) {
+    if (cfg.test != null || cfg.segments != null || cfg.lanes != null || cfg.deco != null || cfg.pose != null) {
+      return worldError('bad_config', 'the ' + kind + ' world is laid out from the scene seed; it takes no test, segments, lanes, deco or pose');
+    }
+    return { ok: true, value: { kind: kind } };
+  }
   // kind === 'test'
   const out = { kind: 'test' };
   if ((cfg.test != null) === (cfg.segments != null)) {
@@ -426,6 +453,9 @@ function worldSpec(cfg) {
  */
 function worldId(cfg) {
   if (!cfg || cfg.kind === 'rural') return 'rural';
+  // A synthetic world is a function of the seed, which the progress key
+  // already holds.
+  if (hasOwn(WORLD_SYNTHETIC, cfg.kind)) return cfg.kind;
   let id = cfg.test ? 'test:' + cfg.test : 'test:seg:' + fnv1a(customText(cfg));
   if (cfg.pose) id += '@' + fnv1a(cfg.pose.x + ',' + cfg.pose.z + ',' + cfg.pose.a);
   return id;
@@ -494,10 +524,33 @@ function worldLaneWidth(terrain) {
 function resolveWorld(cfg) {
   const id = worldId(cfg);
   if (!cfg || cfg.kind === 'rural') {
-    return { id: id, kind: 'rural', spec: 'rural', label: WORLD_KIND_LABELS.rural, guided: false, segments: null, table: null, lanes: null, stamps: null, deco: null, decoCompiled: null, pose0: null, suffix: '', terrain: null };
+    return { id: id, kind: 'rural', spec: 'rural', label: WORLD_KIND_LABELS.rural, guided: false, generator: null, segments: null, table: null, lanes: null, stamps: null, deco: null, decoCompiled: null, pose0: null, suffix: '', terrain: null };
+  }
+  const terrain = worldTerrainName(cfg.kind);
+  if (hasOwn(WORLD_SYNTHETIC, cfg.kind)) {
+    const syn = WORLD_SYNTHETIC[cfg.kind];
+    const lanes = checkLaneSegments(syn.lanes).value;
+    const deco = checkDecoSegments(syn.deco).value;
+    return {
+      id: id,
+      kind: cfg.kind,
+      spec: worldSpec(cfg),
+      label: syn.label,
+      guided: true,
+      // Steers come from the generator, seeded when the engine starts a road.
+      generator: { kind: cfg.kind, version: syn.version },
+      segments: null,
+      table: null,
+      lanes: lanes,
+      stamps: compileStamps(lanes, worldLaneWidth(terrain)),
+      deco: deco,
+      decoCompiled: compileDeco(deco),
+      pose0: null,
+      suffix: worldSuffix(cfg),
+      terrain: terrain,
+    };
   }
   const segments = cfg.test ? WORLD_TEST_TABLES[cfg.test].segments : cfg.segments;
-  const terrain = worldTerrainName(cfg.kind);
   const lanes = worldLanes(cfg);
   const deco = worldDeco(cfg);
   const extras = [lanes ? 'lane stamps' : null, deco ? 'decoration' : null].filter(Boolean);
@@ -507,6 +560,7 @@ function resolveWorld(cfg) {
     spec: worldSpec(cfg),
     label: cfg.test ? WORLD_TEST_TABLES[cfg.test].label : 'Custom steer table' + (extras.length ? ' with ' + extras.join(' and ') : ''),
     guided: true,
+    generator: null,
     segments: segments.map((s) => [s[0], s[1]]),
     table: expandWorldSegments(segments),
     lanes: lanes,
@@ -527,6 +581,8 @@ function listWorlds() {
       label: WORLD_KIND_LABELS[kind],
       available: !!WORLD_AVAILABLE[kind],
       terrain: worldTerrainName(kind),
+      // Laid out from the scene seed, endless (no table, no route end).
+      synthetic: hasOwn(WORLD_SYNTHETIC, kind) && !!WORLD_AVAILABLE[kind],
     })),
     terrains: Object.keys(TERRAIN_PROFILES).map((name) => ({ name: name, label: TERRAIN_PROFILES[name].label })),
     decoProfiles: Object.keys(DECO_PROFILES).map((name) => Object.assign({ name: name }, DECO_PROFILES[name])),

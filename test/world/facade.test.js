@@ -152,14 +152,20 @@ test('saved progress gets a per-world key suffix; rural keeps its native key', (
   assert.equal(WR.progressSuffix('test:seg:10x0,5x0.5'), s1, 'stable');
   const posed = WR.progressSuffix({ kind: 'test', test: 'basic', pose: { x: 1, z: 2, a: 0.3 } });
   assert.match(posed, /^_world-test-basic-[0-9a-f]{8}$/);
-  assert.equal(WR.progressSuffix('highway'), null, 'invalid world has no key');
+  assert.equal(WR.progressSuffix('suburban'), null, 'invalid world has no key');
+  assert.equal(WR.progressSuffix('highway'), '_world-highway', 'the seed is already in the key');
 });
 
 test('invalid worlds are rejected with a code and leave the stored world alone', () => {
   const { WR } = load({ search: '?world=test:turns' });
   const cases = [
-    ['highway', 'kind_unavailable'],
+    ['suburban', 'kind_unavailable'],
+    ['urban', 'kind_unavailable'],
     ['map', 'kind_unavailable'],
+    ['highway:x', 'bad_spec'],
+    [{ kind: 'highway', segments: [[10, 0]] }, 'bad_config'],
+    [{ kind: 'highway', lanes: [[1, { forward: 1, backward: 1 }]] }, 'bad_config'],
+    [{ kind: 'highway', pose: { x: 0, z: 0, a: 0 } }, 'bad_config'],
     ['map:ingolstadt-01@2027.01', 'unknown_map'],
     [{ kind: 'map', map: 'x@1' }, 'unknown_map'],
     ['map:Ingolstadt', 'bad_spec'],
@@ -360,7 +366,8 @@ test('list() names every kind and the built-in test tables', () => {
   const { WR } = load();
   const l = host(WR.list());
   assert.deepEqual(l.kinds.map((k) => k.kind), ['rural', 'highway', 'suburban', 'urban', 'map', 'test']);
-  assert.deepEqual(l.kinds.filter((k) => k.available).map((k) => k.kind), ['rural', 'test']);
+  assert.deepEqual(l.kinds.filter((k) => k.available).map((k) => k.kind), ['rural', 'highway', 'test']);
+  assert.deepEqual(l.kinds.filter((k) => k.synthetic).map((k) => k.kind), ['highway']);
   assert.deepEqual(l.kinds.map((k) => k.terrain), [null, 'gentle', 'gentle', 'gentle', 'gentle', 'gentle']);
   assert.deepEqual(l.terrains.map((t) => t.name), ['gentle']);
   assert.deepEqual(l.maps, [], 'no map world ships yet');

@@ -1751,6 +1751,7 @@ const PromptDrive = {
         laneTable: wr.lanes(),
         decoTable: wr.deco(),
         terrainProfile: wr.terrain(),
+        synth: wr.synth ? wr.synth() : null,
         live: wr.live(),
         error: wr.error(),
       }))),

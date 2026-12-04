@@ -98,11 +98,22 @@ apron patch widens the engine's flattened verge under the pavement
 resolves each class by name, then by its mangled letter, then from a live
 scene object, accepting it only by behaviour (`scenery/three.js`). In the
 shipped bundle `G` is **Object3D** and `r` is **Group** (worlds-plan Appendix
-C). `packages/world-plan/` holds the pure math
+C). A synthetic kind (`highway`) has no table: `WorldRoads` builds its steers
+from the scene seed with `packages/world-plan/src/synth/` (seeded integer
+PRNG, curvature profile, highway rules) and `corridor/steer.js` (quantised
+steers in memoised 1,024-node chunks, a pure function of the node index). The
+engine names its seed when it starts a road: the `WR_begin` seam in
+`reset(e, t)` calls `WorldRoads._engineBegin({ seed })` before the first
+steer, and a new seed rebuilds the corridor. A change to the generator's
+output needs a new `HIGHWAY_VERSION` (and stream name), and the golden hash
+in `packages/world-plan/test/synth.test.js` changes with it. `packages/world-plan/` holds the pure math
 (recurrence, WGS84 projection, terrain profiles, lane stamps, decoration
-profiles and raster, street kits) shared by tools and tests: plain ES modules, no
+profiles and raster, street kits, synthetic generators, steer corridors and
+the self-proximity check) shared by tools and tests: plain ES modules, no
 dependencies, no I/O. `scripts/build-world.js` also bundles
-`packages/world-plan/src/terrain.js`, `stamps.js`, `deco.js` and `kits.js` into
+`packages/world-plan/src/terrain.js`, `stamps.js`, `deco.js`, `kits.js`,
+`synth/rng.js`, `synth/profile.js`, `synth/highway.js` and
+`corridor/steer.js` into
 `world.js`, in one scope with `src/world/`, so keep those files free of
 imports and their top-level names distinct (`src/world/WorldPanel.js`, the
 settings-sidebar section, prefixes its names `WP_` / `wp`; the scenery files

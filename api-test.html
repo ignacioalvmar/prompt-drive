@@ -144,7 +144,7 @@
               <option value="test">Test steer table</option>
               <option value="spec">Custom spec…</option>
               <option value="map">Map world…</option>
-              <option value="highway" disabled>Highway (later)</option>
+              <option value="highway">Highway (endless, from the seed)</option>
               <option value="suburban" disabled>Suburban (later)</option>
               <option value="urban" disabled>Urban (later)</option>
             </select></div>
@@ -161,7 +161,7 @@
           <p class="hint" id="s-world-now">Current world: unknown until a sim answers.</p>
           <p class="hint"><b>Load map now</b> applies only the fields above (seed, start node, road complexity, world)
             and reloads the sim. <b>Recover</b> restarts a sim stuck on “Critical Error” or a bad seed. Both work while the
-            engine is not running, as long as the sim page answers. Guided worlds ignore road complexity; the seed shapes their terrain.</p>
+            engine is not running, as long as the sim page answers. Guided worlds ignore road complexity; the seed shapes their terrain, and lays out the highway.</p>
           <pre class="out" id="world-out" style="display:none"></pre>
         </div>
       </div>
@@ -1140,7 +1140,7 @@
   function collectWorld() {
     const w = val('s-world');
     const text = val('s-world-spec').trim();
-    if (w === 'rural') return { 'world.kind': 'rural' };
+    if (w === 'rural' || w === 'highway' || w === 'suburban' || w === 'urban') return { 'world.kind': w };
     if (w === 'test') return { 'world.test': val('s-world-test') };
     if (w === 'spec') return { 'world.spec': text };
     if (w === 'map') return { 'world.map': text.replace(/^map:/, '') };
@@ -1182,7 +1182,10 @@
       const sel = document.getElementById('s-world');
       for (const k of l.value.kinds) {
         const o = sel.querySelector('option[value="' + k.kind + '"]');
-        if (o && k.kind !== 'map' && k.kind !== 'test') o.disabled = !k.available;
+        if (o && k.kind !== 'map' && k.kind !== 'test') {
+          o.disabled = !k.available;
+          if (k.available) o.textContent = o.textContent.replace(/ \(later\)$/, '');
+        }
       }
       const ts = document.getElementById('s-world-test');
       const cur = ts.value;

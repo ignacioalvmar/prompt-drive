@@ -241,7 +241,13 @@ class WorldPanel {
     if (!this.now) return;
     const a = this.wr.active();
     const bootErr = this.wr.error();
-    const extras = [a.terrain ? a.terrain + ' terrain' : null, a.lanes ? 'own lanes' : null, a.deco ? 'own roadside' : null].filter(Boolean);
+    const synth = this.wr.synth ? this.wr.synth() : null;
+    const extras = [
+      synth ? 'laid out from seed ' + synth.seed : null,
+      a.terrain ? a.terrain + ' terrain' : null,
+      a.lanes ? 'own lanes' : null,
+      a.deco ? 'own roadside' : null,
+    ].filter(Boolean);
     this.now.innerHTML =
       wpEsc(a.guided ? a.spec : 'Rural (native road)') +
       '<small>' + wpEsc(a.guided ? a.label + (extras.length ? ' · ' + extras.join(', ') : '') : 'The engine plans the road from the seed') + '</small>';
@@ -262,6 +268,7 @@ class WorldPanel {
     const notes = [];
     if (bootErr) notes.push('The address bar asked for <b>' + wpEsc(bootErr.spec) + '</b>, which was refused (' + wpEsc(bootErr.code) + ').');
     if (stored !== a.spec) notes.push('Stored for the next load: <b>' + wpEsc(stored) + '</b>.');
+    if (kind === 'highway' || synth) notes.push('The highway is endless and lays its road out from the seed: the same seed always gives the same highway, another seed (scene menu) another one.');
     notes.push(
       'A world is read when the page loads: <b>Load world</b> stores it and reloads. ' +
         'Seed, season and weather stay in the scene menu; a guided world takes its terrain from the seed ' +

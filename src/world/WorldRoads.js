@@ -13,6 +13,11 @@
  * the nodes as they always do. Saved progress is keyed per world (S6) and the
  * facade follows the drive (S7).
  *
+ * A test world's steers come from its table. A synthetic world (highway)
+ * has no table: when the engine starts a road it names its seed
+ * (_engineBegin), and the steers come from a generator laid out from that
+ * seed (packages/world-plan/src/synth/, corridor/steer.js), endlessly.
+ *
  * The world is read once per page load. `set()` stores the intent for the next
  * load and `apply()` reloads, the same model as `LaneRoads` and the seed.
  *
@@ -33,7 +38,12 @@
  *   WorldRoads.terrain()          -> terrain profile of the active world (a
  *                                    copy), or null for native terrain
  *   WorldRoads.segments()         -> active steer table as [count, steer] pairs
+ *                                    (null for rural and synthetic worlds)
  *   WorldRoads.steerAt(k)         -> steer that creates node k + 1 (0 beyond)
+ *   WorldRoads.synth()            -> a synthetic world's generator: { kind,
+ *                                    version, seed, seedSource ('engine' once
+ *                                    the engine has named it), features,
+ *                                    laidOutMetres, corridor, rules }, or null
  *   WorldRoads.lanes()            -> active lane table as [count, { forward,
  *                                    backward, width, vmax }] pairs, or null
  *   WorldRoads.stampAt(k)         -> lane stamp of node k { laneTotal,
@@ -98,6 +108,9 @@
  *   _terrain()        fresh { heightmap, roadWidth, smoothWindow } replacing
  *                     the topography's, or null to keep it (Hills scene only)
  *   _suffix()         saved-progress suffix of the active world
+ *   _engineBegin({ seed })  the engine starts a road from this seed (each
+ *                     load and live regeneration, before the first _steer);
+ *                     a synthetic world lays its road out from it
  *   _engineAttach(h)  { roadState, ego, sceneConfig, THREE, world } once the
  *                     car is placed (THREE: the engine's three.js module,
  *                     world: its world manager, whose container the scenery
@@ -111,6 +124,40 @@ import { terrainProfile } from '../../packages/world-plan/src/terrain.js';
 import { stampAt } from '../../packages/world-plan/src/stamps.js';
 import { decoAt, isNativeDeco, createClearRaster } from '../../packages/world-plan/src/deco.js';
 import { kitForProfile } from '../../packages/world-plan/src/kits.js';
+import { createSynthRng } from '../../packages/world-plan/src/synth/rng.js';
+import { createCurvatureProfile } from '../../packages/world-plan/src/synth/profile.js';
+import { HIGHWAY_STREAM, HIGHWAY_RULES, highwayFeatureSource } from '../../packages/world-plan/src/synth/highway.js';
+import { createSteerCorridor } from '../../packages/world-plan/src/corridor/steer.js';
+
+/**
+ * The seed the engine will use, read as it reads it at load (localStorage
+ * 'seed', overridden by a raw ?seed=), or null. Only a fallback: the engine
+ * names its seed when it starts a road (_engineBegin).
+ */
+function readEngineSeed() {
+  let seed = null;
+  try {
+    seed = typeof localStorage !== 'undefined' ? localStorage.getItem('seed') : null;
+  } catch (_e) {
+    seed = null;
+  }
+  try {
+    const search = typeof window !== 'undefined' && window.location ? String(window.location.search || '') : '';
+    for (const part of search.substring(1).split('&')) {
+      const kv = part.split('=');
+      if (kv[0] === 'seed' && kv[1] !== undefined) seed = kv[1];
+    }
+  } catch (_e) {
+    /* keep what we have */
+  }
+  return seed ? String(seed) : null;
+}
+
+/** Steer source of a synthetic world for a seed (packages/world-plan/src/synth/build.js, inlined). */
+function buildSynth(generator, seed, source) {
+  const profile = createCurvatureProfile(highwayFeatureSource(createSynthRng(seed, HIGHWAY_STREAM)));
+  return { kind: generator.kind, version: generator.version, seed: seed, source: source, profile: profile, corridor: createSteerCorridor(profile) };
+}
 
 function readWorldQuery() {
   try {
@@ -150,7 +197,9 @@ function bootWorld(store) {
     console.warn('WorldRoads: worldPose needs ?world=test:...; ignored');
   }
   const world = resolveWorld(store.get());
-  if (world.guided) {
+  if (world.guided && world.generator) {
+    console.log('WorldRoads: guided world ' + world.id + ' (endless, laid out from the scene seed by ' + world.generator.kind + ' v' + world.generator.version + ')');
+  } else if (world.guided) {
     console.log('WorldRoads: guided world ' + world.id + ' (' + world.table.length + ' table nodes, then straight' + (world.lanes ? '; lane stamps for ' + world.stamps.nodes + ' nodes' : '') + (world.deco ? '; decoration for ' + world.decoCompiled.nodes + ' nodes' : '') + ')');
   }
   return { world: world, error: error };
@@ -187,12 +236,42 @@ const worldStore = new WorldStore();
 const worldBoot = bootWorld(worldStore);
 const worldActive = worldBoot.world;
 
+// Nodes of the active steer table, or null (rural, or an endless synthetic world).
+const worldTableNodes = worldActive.guided && worldActive.table ? worldActive.table.length : null;
+
+// Steer source of a synthetic world: built for the seed the engine names when
+// it starts a road (_engineBegin), or for the seed read at load until then.
+const worldBootSeed = readEngineSeed();
+let worldSynth = null;
+
+function synthActive() {
+  if (!worldActive.generator) return null;
+  if (!worldSynth) worldSynth = buildSynth(worldActive.generator, worldBootSeed || 'highway', worldBootSeed ? 'storage' : 'default');
+  return worldSynth;
+}
+
+function describeSynth() {
+  const s = synthActive();
+  if (!s) return null;
+  return {
+    kind: s.kind,
+    version: s.version,
+    seed: s.seed,
+    seedSource: s.source,
+    features: s.profile.count(),
+    laidOutMetres: Math.round(s.profile.length()),
+    corridor: s.corridor.stats(),
+    rules: JSON.parse(JSON.stringify(HIGHWAY_RULES)),
+  };
+}
+
 const worldLive = {
   attached: false,
   vehicleIndex: null,
   // The table creates nodes 1..length; node `length` is the real end of the
-  // route and everything after it is the straight run-out.
-  routeEndNode: worldActive.guided ? worldActive.table.length : null,
+  // route and everything after it is the straight run-out. A synthetic world
+  // has no end.
+  routeEndNode: worldTableNodes,
   routeEnded: false,
   steerErrors: 0,
   firstSteerError: null,
@@ -244,7 +323,7 @@ function describeActive() {
     spec: worldActive.spec,
     label: worldActive.label,
     guided: worldActive.guided,
-    nodes: worldActive.guided ? worldActive.table.length : null,
+    nodes: worldTableNodes,
     pose0: worldActive.pose0 ? Object.assign({}, worldActive.pose0) : null,
     suffix: worldActive.suffix,
     terrain: worldActive.terrain,
@@ -259,6 +338,7 @@ function activeTerrain() {
 
 function steerOf(k) {
   if (!worldActive.guided || !(k >= 0)) return 0;
+  if (worldActive.generator) return synthActive().corridor.steerAt(k);
   return k < worldActive.table.length ? worldActive.table[k] : 0;
 }
 
@@ -373,8 +453,10 @@ const WorldRoads = {
   },
   active: () => describeActive(),
   terrain: () => activeTerrain(),
-  segments:() => (worldActive.guided ? worldActive.segments.map((s) => [s[0], s[1]]) : null),
+  segments:() => (worldActive.guided && worldActive.segments ? worldActive.segments.map((s) => [s[0], s[1]]) : null),
   steerAt: (k) => steerOf(k),
+  /** Generator, version, seed and progress of a synthetic world, or null. */
+  synth: () => describeSynth(),
   lanes: () => copyLanes(worldActive.guided ? worldActive.lanes : null),
   stampAt: (k) => stampOf(k),
   /**
@@ -434,6 +516,17 @@ const WorldRoads = {
   _apron: (k) => apronOf(k),
   _terrain: () => activeTerrain(),
   _suffix:() => worldActive.suffix,
+  _engineBegin(info) {
+    // The engine starts a road from this seed (every load and every live
+    // regeneration). A synthetic world lays its road out from it.
+    if (!worldActive.generator || !info || info.seed == null) return;
+    const seed = String(info.seed);
+    if (worldSynth && worldSynth.seed === seed) {
+      worldSynth.source = 'engine';
+      return;
+    }
+    worldSynth = buildSynth(worldActive.generator, seed, 'engine');
+  },
   _engineAttach(handles) {
     worldHandles = handles || null;
     worldLive.attached = !!worldHandles;

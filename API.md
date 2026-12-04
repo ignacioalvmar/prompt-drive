@@ -397,7 +397,7 @@ sim starts, except `position()`.
 | `world.set(spec)` | Stores the world for the next load → `{ ok, value, spec, appliesOn:'reload' }`. |
 | `world.reset()` | Stores the rural road for the next load. |
 | `world.apply()` | Same as `config.apply({ mode:'reload' })`: commits anything staged and reloads. |
-| `world.info()` | `active()` plus the active tables: `segments` (steer), `laneTable`, `decoTable`, `terrainProfile`, `live`, `error`. |
+| `world.info()` | `active()` plus the active tables: `segments` (steer; `null` for the highway, which is generated), `laneTable`, `decoTable`, `terrainProfile`, `synth` (the highway's generator, seed and progress, below; `null` otherwise), `live`, `error`. |
 | `world.position()` | Where the car is along the road (below). `not_ready` until the car is on the road. |
 | `world.toLocal()` / `world.toWgs84()` | `no_geo`: no world in this build has a geographic reference. Map worlds bring one (worlds-plan.md WP15). |
 
@@ -411,7 +411,7 @@ the car's node and refines it along the local tangent:
   x, y, z, heading,             // engine frame, metres / radians
   lateral: -1.42,               // m from the road midline, + = driver's right
   onRoad: true,
-  routeEndNode: 162,            // last table node (null on rural)
+  routeEndNode: 162,            // last table node (null on rural and the endless highway)
   onRunout: false,              // s ≥ routeEndNode: the endless straight run-out
   edge: null, lat: null, lon: null  // map worlds only (later)
 }
@@ -838,7 +838,10 @@ tool or task works. There is no default pack. Error codes: `bad_session_config`,
 `content.map.apply('synth-town-01')` stages the map's scene config (reload).
 Registry maps are pinned on the native road, so a [guided world](#guided-worlds-preview)
 gives `map_mismatch` (`expected world "rural"`), and `map.apply` switches the
-stored world back to rural before it reloads.
+stored world back to rural before it reloads. The road geometry is recorded
+once per page load: after a live regeneration (a seed or road-complexity
+change in the scene menu) the fingerprint still compares the road from
+before it and answers `map_mismatch`, so reload before checking a map again.
 Sessions start at the map's start node. `map_start_offset` means the sim resumed a
 previous drive mid-route instead of starting at the map's start node; the saved
 progress is reset when it is reported, so reloading and loading the session again
@@ -1049,10 +1052,10 @@ Every field addressable via `get`/`set`, with its class. **S** = static (needs
 | `scene.weatherIndex` | integer | **S+D** | *Advanced.* Raw weather-list index; prefer `scene.timeOfDay` + `scene.weather`. On Hills = `timeIdx*4 + weatherIdx`. |
 | `scene.dayNightCycle` | enum | **S+D** | `0` off, `1`=180 s, `2`=480 s, `3`=900 s |
 | `scene.antialias` | boolean | **S** | renderer init flag |
-| `world.kind` | enum | **S** | `rural`, `test`, `map`; `highway`, `suburban`, `urban` answer `kind_unavailable` until they ship. See [Worlds](#worlds--world). |
+| `world.kind` | enum | **S** | `rural`, `highway`, `test`, `map`; `suburban`, `urban` answer `kind_unavailable` until they ship. `highway` is laid out from `scene.seed` and takes no other `world.*` key. See [Worlds](#worlds--world). |
 | `world.test` | string | **S** | built-in test table (`basic`, `turns`, `loop`, `long`, `lanes`, `deco`); implies `world.kind: 'test'` |
 | `world.map` | string | **S** | `<mapId>@<version>`; implies `world.kind: 'map'`. No map world ships yet: every name answers `unknown_map`. |
-| `world.spec` | string | **S** | the whole world as a spec string (`rural`, `test:<name>`, `test:seg:…[;lanes:…][;deco:…]`, `map:<mapId>@<version>`); give it alone |
+| `world.spec` | string | **S** | the whole world as a spec string (`rural`, `highway`, `test:<name>`, `test:seg:…[;lanes:…][;deco:…]`, `map:<mapId>@<version>`); give it alone |
 | `lanes` | object | **S+D** | `{ forward 1–5, backward 0–5, width 2.4–3.75|null }`; live ±1/direction; `world_controlled` on a guided world with a lane table |
 | `traffic` | object | **S** | `{ enabled, density 0–16, speed 2–45 m/s, oncoming, seed }`; the stopped-vehicle event is live via [`traffic.spawnStopped`](#traffic--traffic) |
 | `wheel` | object | **D** | Steering-wheel rig `{ enabled, deviceId, axes, steering, pedals, pushToTalk, bindings }` — applies live; see [`wheel.*`](#steering-wheel--wheel) |
@@ -1278,13 +1281,15 @@ Default is **off**, so the normal app still shows the splash.
 ### Guided worlds (preview)
 
 The road can follow a precomputed layout instead of the native rural generator
-(design: [`worlds-plan.md`](worlds-plan.md)). This build ships the mechanism
-and development steer tables; highway, suburban, urban and OpenStreetMap map
-worlds arrive later. Agents use [`PromptDrive.world.*`](#worlds--world) and the
+(design: [`worlds-plan.md`](worlds-plan.md)). This build ships the mechanism,
+development steer tables and the endless highway layout (its roadside kit
+comes with worlds-plan.md WP10); suburban, urban and OpenStreetMap map worlds
+arrive later. Agents use [`PromptDrive.world.*`](#worlds--world) and the
 `world.*` config keys; underneath, the facade is `window.WorldRoads`
 (`src/world/` → `static/js/world.js`), described here.
 
-- **Query params:** `?world=rural`, `?world=test:<name>` (`basic`, `turns`,
+- **Query params:** `?world=rural`, `?world=highway` (below),
+  `?world=test:<name>` (`basic`, `turns`,
   `loop`, `long`, `lanes`, `deco`) or `?world=test:seg:<count>x<steer>,…`
   (run-length steer table; steer > 0 turns left by `steer × 0.463` rad per
   10 m node, |steer| ≤ 2.5, the first 6 steers must be 0). Append
@@ -1309,8 +1314,10 @@ worlds arrive later. Agents use [`PromptDrive.world.*`](#worlds--world) and the
 - **Read:** `active()` (the world this page runs: `id`, `guided`, `nodes`,
   `pose0`, `terrain`, `lanes`, `deco`), `get()` (stored for the next load),
   `list()` (kinds with their terrain profile, terrain profiles, decoration
-  profiles, test tables with `lanes` and `deco` flags), `segments()`,
-  `steerAt(k)`, `lanes()` (the active lane table or `null`), `stampAt(k)`
+  profiles, test tables with `lanes` and `deco` flags; `synthetic` marks a
+  kind laid out from the seed), `segments()` (`null` for the highway),
+  `steerAt(k)`, `synth()` (the highway's generator, below; `null` otherwise),
+  `lanes()` (the active lane table or `null`), `stampAt(k)`
   (node `k`'s lane stamp or `null`), `stampsLanes(world?)` (does the stored,
   or the given, world stamp lanes), `deco()` (the active decoration table or
   `null`), `decoAt(k)` (node `k`'s profile `{ name, walls, signs, grass,
@@ -1324,8 +1331,27 @@ worlds arrive later. Agents use [`PromptDrive.world.*`](#worlds--world) and the
   the `gentle` profile: rolling ground about 30-70 m high, with no water, sea
   walls or bridges, and road grades under 8 % (about 4 % typical). The
   `scene.topography` setting is ignored while a guided world is active.
-- **Behaviour:** the steer table ends in an endless straight run-out;
-  `routeEnd` fires once when the car reaches the last table node. Saved
+- **Highway:** `?world=highway` (or `world.kind: 'highway'`) is an endless
+  motorway laid out from `scene.seed`: straights of 0.5-3 km and curves of
+  radius 600-2,000 m turning 12-45°, entered and left on clothoid
+  transitions, with the heading kept within ±60° of the first straight, so
+  the road never comes back on itself. It carries 2+2 lanes of 3.5 m at
+  130 km/h (36.1 m/s) and the `motorway` roadside everywhere, on `gentle`
+  terrain; it takes no table, lanes, decoration or pose (`bad_config`). The
+  same seed always gives the same road, node for node; another seed
+  (`scene.seed`, `?seed=`, the scene menu) gives another one. The engine
+  hands its seed over each time it starts a road, so a new seed from the
+  scene menu lays out a new highway live, without a reload. Guardrails,
+  median and overpasses come with the highway kit (worlds-plan.md WP10).
+  `synth()` reports `{ kind, version, seed, seedSource, features,
+  laidOutMetres, corridor, rules }`: `seedSource` is `engine` once the
+  engine has started its road (before that `storage` or `default`),
+  `features` and `laidOutMetres` how far the layout has been drawn, and
+  `corridor` the steer cache (`chunkNodes` 1,024, `cached`, `computed`,
+  `hits`, `clamped`).
+- **Behaviour:** a steer table ends in an endless straight run-out;
+  `routeEnd` fires once when the car reaches the last table node (never on
+  the highway, which has no end). Saved
   progress is kept per world (`<seed>_<scene>_<topo>_world-<id>_node`), and
   `config.set({'scene.startNode': n})` stages it for the stored world.
   Fastest-mile records are neither broken nor submitted in a guided world. A
@@ -1431,9 +1457,9 @@ All mutating calls return `{ ok, … }`. Failures carry an `error` code:
 | `unavailable` | A dependency (e.g. `LaneRoads`, `localStorage`) is missing. |
 | `world_controlled` | The guided world sets this itself: `lanes` while a world with a lane table is active (or, for `config.set`, stored). Includes `path`, `world` and `message`. See *Guided worlds*. |
 | `unknown_map` | `world.map` / `map:` names a map world this build does not have (none ships yet). Content maps on the native road load with `content.map.apply`. |
-| `kind_unavailable` | `world.kind` names a kind that arrives later (`highway`, `suburban`, `urban`). |
+| `kind_unavailable` | `world.kind` names a kind that arrives later (`suburban`, `urban`). |
 | `unknown_kind`, `unknown_test` | Not a world kind / not a built-in test table. |
-| `bad_spec`, `bad_table`, `bad_lanes`, `bad_deco`, `bad_pose`, `bad_config` | A world spec or config that does not parse or validate; `message` says why (e.g. `world.spec` given with other `world.*` keys is `bad_config`). |
+| `bad_spec`, `bad_table`, `bad_lanes`, `bad_deco`, `bad_pose`, `bad_config` | A world spec or config that does not parse or validate; `message` says why (e.g. `world.spec` given with other `world.*` keys, or the highway given a table, lanes, decoration or pose, is `bad_config`). |
 | `not_ready` | `world.position()` before the car is on the road. |
 | `no_geo` | `world.toLocal` / `world.toWgs84` in a world without a geographic reference (all of them, until map worlds). |
 | `disabled` | The feature is turned off — e.g. a `console.*` action while `vehicle.showConsole` is `false`. |
@@ -1464,7 +1490,7 @@ It is organised into six tabs plus a persistent live-feed footer:
 
 - **① Static config** — grouped to mirror the in-game settings: *Map & world*
   (seed with a **random** button, start node, road complexity, and the
-  **world**: rural, a test table, a custom spec or a map world; highway,
+  **world**: rural, the highway, a test table, a custom spec or a map world;
   suburban and urban are listed greyed out until they ship), *Launch*
   (**Auto-start / bypass “begin”**, scene, **vehicle type** Roadster / Truck /
   Shuttle, antialias), *General

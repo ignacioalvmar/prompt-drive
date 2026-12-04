@@ -1448,6 +1448,33 @@ src = replaceOnce(
 );
 
 // ---------------------------------------------------------------------------
+// Live seed change. The scene menu's "apply changes" stores the new seed (Ve)
+// and then sets jh "seed", whose listener records the seed for analytics
+// before it regenerates the road. The analytics profile is only filled by
+// loadPlayerProfile(), which nothing calls in this build (there is no
+// analytics socket), so playerProfile stays {} and recordSeed threw on
+// `seeds.includes`: the road was never regenerated, and the new seed showed
+// only on the next load (worlds-plan.md Appendix L.5, L.7).
+// ---------------------------------------------------------------------------
+
+// --- Patch: record a seed only when the analytics profile has a seed list. ---
+src = replaceOnce(
+  src,
+  `    recordSeed(e) {
+      if (!this.playerProfile.seeds.includes(e)) {
+        this.playerProfile.seeds.push(e);
+      }
+    }`,
+  `    recordSeed(e) {
+      const pdSeeds = this.playerProfile && this.playerProfile.seeds;
+      if (Array.isArray(pdSeeds) && !pdSeeds.includes(e)) {
+        pdSeeds.push(e);
+      }
+    }`,
+  'recordSeed without an analytics profile',
+);
+
+// ---------------------------------------------------------------------------
 // Guided worlds (window.WorldRoads, src/world/ -> static/js/world.js).
 // See worlds-plan.md §4.3. The engine keeps its single linked-list road; when
 // a world is active the midline generator takes its steering scalar from
@@ -1535,6 +1562,16 @@ src = replaceOnce(
     try {
       const wr = WR_get();
       if (wr._engineReset) wr._engineReset();
+    } catch (wrErr) {}
+  };
+  // The midline starts a road from this seed (every load, every retry and
+  // every live regeneration), before its first steer. A synthetic world lays
+  // its road out from it.
+  const WR_begin = seed => {
+    if (!WR_on()) return;
+    try {
+      const wr = WR_get();
+      if (wr._engineBegin) wr._engineBegin({ seed: seed });
     } catch (wrErr) {}
   };
   // Pose { x, z, a } of node 0, or null to keep the engine's own origin.
@@ -1841,6 +1878,22 @@ src = replaceOnce(
       }
       let t = new window.alea(Ze);`,
   'WorldRoads origin',
+);
+
+// --- Patch (seam S2): the midline names its seed before the first steer, so
+// a synthetic world (highway) lays its road out from the scene seed. ---
+src = replaceOnce(
+  src,
+  `    reset(e, t) {
+      this.revert();
+      laneSync();
+      this.rand = new window.alea(e);`,
+  `    reset(e, t) {
+      this.revert();
+      laneSync();
+      this.rand = new window.alea(e);
+      WR_begin(e);`,
+  'WorldRoads begin',
 );
 
 // --- Patch (seam S2): node 0 takes the world's initial heading. ---

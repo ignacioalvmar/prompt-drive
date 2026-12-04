@@ -3544,6 +3544,16 @@
       if (wr._engineReset) wr._engineReset();
     } catch (wrErr) {}
   };
+  // The midline starts a road from this seed (every load, every retry and
+  // every live regeneration), before its first steer. A synthetic world lays
+  // its road out from it.
+  const WR_begin = seed => {
+    if (!WR_on()) return;
+    try {
+      const wr = WR_get();
+      if (wr._engineBegin) wr._engineBegin({ seed: seed });
+    } catch (wrErr) {}
+  };
   // Pose { x, z, a } of node 0, or null to keep the engine's own origin.
   const WR_pose0 = () => {
     try {
@@ -14244,8 +14254,9 @@
       return this.playerProfile;
     }
     recordSeed(e) {
-      if (!this.playerProfile.seeds.includes(e)) {
-        this.playerProfile.seeds.push(e);
+      const pdSeeds = this.playerProfile && this.playerProfile.seeds;
+      if (Array.isArray(pdSeeds) && !pdSeeds.includes(e)) {
+        pdSeeds.push(e);
       }
     }
     savePlayerProfile() {
@@ -14617,6 +14628,7 @@
       this.revert();
       laneSync();
       this.rand = new window.alea(e);
+      WR_begin(e);
       si.head = {
         i: 0,
         p: new r.W(t.x, this.heightmap.getXZ(t.x, t.z, this.heightmap.midlineDepth), t.z),

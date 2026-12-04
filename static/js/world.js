@@ -816,6 +816,400 @@ function kitFanFlip(positions, base, nx, nz) {
 }
 
 
+/* --- rng.js --- */
+// Seeded random numbers for synthetic worlds (worlds-plan.md §4.10, WP9).
+//
+// A synthetic world must be the same road on every load, in Node and in every
+// browser, so its numbers come from integer arithmetic only (Math.imul, >>>,
+// | 0): cyrb128 hashes the seed text into 128 bits and sfc32 draws from them.
+// Floats are made by one exact division, so every caller sees the same values.
+//
+// A stream name keeps independent sequences apart: the highway layout and,
+// later, its scenery draw from different streams of the same seed, so adding a
+// draw to one never shifts the other.
+//
+// This file is bundled into static/js/world.js as is: keep it free of imports.
+
+/** cyrb128 of a string: four unsigned 32-bit words. */
+function synthHash(text) {
+  const str = String(text);
+  let h1 = 1779033703;
+  let h2 = 3144134277;
+  let h3 = 1013904242;
+  let h4 = 2773480762;
+  for (let i = 0; i < str.length; i++) {
+    const k = str.charCodeAt(i);
+    h1 = h2 ^ Math.imul(h1 ^ k, 597399067);
+    h2 = h3 ^ Math.imul(h2 ^ k, 2869860233);
+    h3 = h4 ^ Math.imul(h3 ^ k, 951274213);
+    h4 = h1 ^ Math.imul(h4 ^ k, 2716044179);
+  }
+  h1 = Math.imul(h3 ^ (h1 >>> 18), 597399067);
+  h2 = Math.imul(h4 ^ (h2 >>> 22), 2869860233);
+  h3 = Math.imul(h1 ^ (h3 >>> 17), 951274213);
+  h4 = Math.imul(h2 ^ (h4 >>> 19), 2716044179);
+  h1 ^= h2 ^ h3 ^ h4;
+  h2 ^= h1;
+  h3 ^= h1;
+  h4 ^= h1;
+  return [h1 >>> 0, h2 >>> 0, h3 >>> 0, h4 >>> 0];
+}
+
+/**
+ * sfc32 generator for (seed, stream). Returns { uint32(), next() in [0, 1),
+ * range(lo, hi) in [lo, hi), draws() }.
+ */
+function createSynthRng(seed, stream) {
+  const h = synthHash(String(seed) + '\u0000' + String(stream == null ? '' : stream));
+  let a = h[0];
+  let b = h[1];
+  let c = h[2];
+  let d = h[3];
+  let draws = 0;
+  function uint32() {
+    let t = (a + b) | 0;
+    a = b ^ (b >>> 9);
+    b = (c + (c << 3)) | 0;
+    c = (c << 21) | (c >>> 11);
+    d = (d + 1) | 0;
+    t = (t + d) | 0;
+    c = (c + t) | 0;
+    draws += 1;
+    return t >>> 0;
+  }
+  // Mix the hash in before the first value is used.
+  for (let i = 0; i < 12; i++) uint32();
+  draws = 0;
+  const next = () => uint32() / 4294967296;
+  return {
+    uint32: uint32,
+    next: next,
+    range: (lo, hi) => lo + (hi - lo) * next(),
+    draws: () => draws,
+  };
+}
+
+
+/* --- profile.js --- */
+// Curvature profiles (worlds-plan.md §4.10, WP9): a road described by how it
+// turns along its length, grown feature by feature as far as it is asked for.
+//
+// A feature has a length in metres and a curvature that runs linearly from k0
+// to k1 over it (1/m; > 0 turns left, the sign of the engine's steer):
+//
+//   k0 = k1 = 0    a straight
+//   k0 = k1 != 0   an arc of radius 1 / |k0|
+//   k0 != k1       a clothoid transition
+//
+// The heading offset Θ(s), the angle turned left between s = 0 and s, is a
+// quadratic within each feature and is evaluated in closed form, so a steer
+// table derived from it (corridor/steer.js) never drifts however far it runs.
+// Before s = 0 the road is straight (Θ = 0).
+//
+// `next(state)` supplies the features in order, state = { s, theta, count }
+// at the start of the feature asked for. The profile keeps every feature (a
+// highway has about one per kilometre), so any s can be looked up again.
+//
+// This file is bundled into static/js/world.js as is: keep it free of imports.
+
+/**
+ * Profile over the features `next` supplies. `opts.maxLength` (m, default
+ * 1e8) bounds how far it grows: beyond it thetaAt keeps the last heading.
+ */
+function createCurvatureProfile(next, opts) {
+  const maxLength = opts && opts.maxLength > 0 ? opts.maxLength : 1e8;
+  const feats = [];
+  let end = 0;
+  let endTheta = 0;
+  let cursor = 0;
+
+  function grow(s) {
+    while (end <= s && end < maxLength) {
+      const f = next({ s: end, theta: endTheta, count: feats.length });
+      if (!f || !(f.len > 0) || !isFinite(f.len) || typeof f.k0 !== 'number' || !isFinite(f.k0) || typeof f.k1 !== 'number' || !isFinite(f.k1)) {
+        throw new Error('curvature profile: unusable feature ' + feats.length + ' at s = ' + end);
+      }
+      feats.push({ s0: end, len: f.len, k0: f.k0, k1: f.k1, th0: endTheta, kind: typeof f.kind === 'string' ? f.kind : '' });
+      endTheta += (f.k0 + f.k1) * 0.5 * f.len;
+      end += f.len;
+    }
+  }
+
+  /** Index of the feature that holds s (0 <= s < end). */
+  function find(s) {
+    grow(s);
+    const c = feats[cursor];
+    if (c && c.s0 <= s && s < c.s0 + c.len) return cursor;
+    const n = cursor + 1;
+    if (n < feats.length && feats[n].s0 <= s && s < feats[n].s0 + feats[n].len) {
+      cursor = n;
+      return n;
+    }
+    let lo = 0;
+    let hi = feats.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (feats[mid].s0 <= s) lo = mid;
+      else hi = mid - 1;
+    }
+    cursor = lo;
+    return lo;
+  }
+
+  function thetaIn(f, s) {
+    const u = Math.min(s - f.s0, f.len);
+    return f.th0 + f.k0 * u + ((f.k1 - f.k0) * u * u) / (2 * f.len);
+  }
+
+  return {
+    /** Heading offset (rad, > 0 left) at arc length s. */
+    thetaAt(s) {
+      if (!(s > 0)) return 0;
+      if (s >= maxLength) s = maxLength;
+      return thetaIn(feats[find(s)], s);
+    },
+    /** Curvature (1/m, > 0 left) at arc length s. */
+    kappaAt(s) {
+      if (!(s >= 0) || s >= maxLength) return 0;
+      const f = feats[find(s)];
+      return f.k0 + ((f.k1 - f.k0) * (s - f.s0)) / f.len;
+    },
+    /** Features overlapping [from, to) metres, as copies. */
+    features(from, to) {
+      const a = from > 0 ? from : 0;
+      const b = Math.min(to, maxLength);
+      if (!(b > a)) return [];
+      grow(b);
+      const out = [];
+      for (let i = find(a); i < feats.length && feats[i].s0 < b; i++) {
+        const f = feats[i];
+        out.push({ s0: f.s0, len: f.len, k0: f.k0, k1: f.k1, th0: f.th0, kind: f.kind });
+      }
+      return out;
+    },
+    /** Features generated so far, and the length they cover (m). */
+    count: () => feats.length,
+    length: () => end,
+    maxLength: maxLength,
+  };
+}
+
+
+/* --- highway.js --- */
+// Highway layout rules (worlds-plan.md §4.10, WP9): an endless motorway
+// alignment drawn from a seed.
+//
+// The road alternates a straight (0.5-3 km) with a curve: a clothoid
+// transition, an arc of radius 600-2,000 m and a transition back, turning
+// 12-45° in all. The heading never leaves ±60° of the heading at node 0 (the
+// drift direction), so the road always makes progress: two points of it are
+// at least half their distance along the road apart in a straight line, and
+// it can never come back near itself (the self-proximity rule, §5).
+//
+// Each curve is drawn with four numbers, always in the same order: straight
+// length, radius, turn and direction. The direction prefers to turn back
+// toward the drift direction the further the road has strayed (always at the
+// ±60° limit), and a turn away is scaled down to fit inside the limit.
+//
+// highwayFeatureSource(rng) is the `next` of a curvature profile
+// (profile.js); rng is a createSynthRng (rng.js) on the HIGHWAY_STREAM of the
+// seed. Compose them as createSteerCorridor(createCurvatureProfile(
+// highwayFeatureSource(createSynthRng(seed, HIGHWAY_STREAM)))).
+//
+// HIGHWAY_LANES and HIGHWAY_DECO are the cross-section the facade stamps
+// until the highway kit (WP10) brings its own.
+//
+// This file is bundled into static/js/world.js as is: keep it free of imports.
+
+/** Bump when the layout a seed produces changes. */
+const HIGHWAY_VERSION = 1;
+
+/** Random stream of the highway layout. */
+const HIGHWAY_STREAM = 'highway/layout/v1';
+
+const HW_DEG = Math.PI / 180;
+const HIGHWAY_RULES = Object.freeze({
+  // Metres of straight before each curve (and at the start).
+  straight: Object.freeze({ min: 500, max: 3000 }),
+  // Metres of radius of each arc.
+  radius: Object.freeze({ min: 600, max: 2000 }),
+  // Total turn of one curve, transitions included (rad).
+  turn: Object.freeze({ min: 12 * HW_DEG, max: 45 * HW_DEG }),
+  // Clothoid transition: R / 8, rounded to 10 m, within [min, max] metres.
+  transition: Object.freeze({ ratio: 1 / 8, min: 80, max: 250 }),
+  // Largest heading offset from node 0's heading (rad).
+  drift: 60 * HW_DEG,
+});
+
+/** Lanes of the highway until WP10: 2+2 at 3.5 m, 130 km/h (36.1 m/s). */
+const HIGHWAY_LANES = Object.freeze([[1, Object.freeze({ forward: 2, backward: 2, width: 3.5, vmax: 36.1 })]]);
+
+/** Roadside of the highway: the motorway profile everywhere. */
+const HIGHWAY_DECO = Object.freeze([[1, 'motorway']]);
+
+/** Clothoid length (m) for an arc of radius r. */
+function highwayTransition(r) {
+  const t = HIGHWAY_RULES.transition;
+  return Math.min(t.max, Math.max(t.min, Math.round((r * t.ratio) / 10) * 10));
+}
+
+/**
+ * Feature source of the highway (see header). Each call returns one feature
+ * { len, k0, k1, kind }; a curve is queued as four (straight, transition,
+ * arc, transition) and handed out one at a time.
+ */
+function highwayFeatureSource(rng) {
+  const R = HIGHWAY_RULES;
+  const queue = [];
+  return function highwayNext(state) {
+    if (queue.length) return queue.shift();
+    const straight = rng.range(R.straight.min, R.straight.max);
+    const radius = rng.range(R.radius.min, R.radius.max);
+    const want = rng.range(R.turn.min, R.turn.max);
+    const u = rng.next();
+    // The straight does not turn: the curve starts at the current offset.
+    const h = state && typeof state.theta === 'number' && isFinite(state.theta) ? state.theta : 0;
+    const strayed = Math.min(1, Math.abs(h) / R.drift);
+    const back = h > 0 ? -1 : 1;
+    let sign = u < 0.5 + 0.5 * strayed ? back : -back;
+    let turn = want;
+    if (sign !== back || h === 0) {
+      // Turning away: fit the turn inside the drift limit, or turn back.
+      const room = R.drift - Math.abs(h);
+      if (room < R.turn.min) {
+        sign = back;
+      } else {
+        turn = R.turn.min + (want - R.turn.min) * Math.min(1, (room - R.turn.min) / (R.turn.max - R.turn.min));
+      }
+    }
+    const k = sign / radius;
+    const lt = highwayTransition(radius);
+    // Total turn = k * (arc + transition): each transition turns k * lt / 2.
+    const arc = turn * radius - lt;
+    queue.push(
+      { len: lt, k0: 0, k1: k, kind: 'transition' },
+      { len: arc, k0: k, k1: k, kind: 'arc' },
+      { len: lt, k0: k, k1: 0, kind: 'transition' },
+    );
+    return { len: straight, k0: 0, k1: 0, kind: 'straight' };
+  };
+}
+
+
+/* --- steer.js --- */
+// Steer tables of synthetic worlds, served in chunks (worlds-plan.md §4.6,
+// §4.10, WP9).
+//
+// A synthetic world describes its road by a curvature profile: the heading
+// offset Θ(s) at arc length s (synth/profile.js). Node k of the engine road
+// stands for s = STEP * k (consecutive nodes are 10 * cos(θ / 2) m apart, a
+// shortfall of 4e-5 m per node at R = 600 m), and the steer that creates node
+// k + 1 turns the heading by Θ(s[k+1]) - Θ(s[k]).
+//
+// Steers are quantised to 1e-4 like a pinned corridor (int16 round(bT * 1e4),
+// §4.5). What is rounded is each node's cumulative steer, not each step, so
+// rounding never accumulates: the live heading stays within 0.5e-4 * RL =
+// 2.3e-5 rad of the profile for ever, and steer k is a pure function of k.
+// That is what lets the engine's loader fast-forward or restart anywhere.
+//
+// Steers are computed a chunk (CORRIDOR_CHUNK_NODES) at a time on first use
+// and kept in a small cache; a chunk computed again is identical. A profile
+// must keep |steer| <= BT_MAX: a step past it is clamped and counted
+// (stats().clamped), and the heading then no longer follows the profile.
+//
+// This file is bundled into static/js/world.js as is: keep it free of imports.
+// The engine constants are repeated here; test/synth.test.js checks them
+// against constants.js.
+
+/** Engine constants used here: RL, STEP, BT_MAX, and the steer quantum. */
+const CORRIDOR_CONSTANTS = Object.freeze({ rl: 0.463, step: 10, btMax: 1.5, quant: 1e4 });
+
+/** Steers per chunk. */
+const CORRIDOR_CHUNK_NODES = 1024;
+
+/**
+ * Steer corridor over a curvature profile (anything with thetaAt(s)).
+ * opts: { chunkNodes = 1024, cacheChunks = 16, maxNodes = 1e7 }. Beyond
+ * maxNodes the road runs straight.
+ */
+function createSteerCorridor(profile, opts) {
+  const o = opts || {};
+  const K = CORRIDOR_CONSTANTS;
+  const N = Number.isInteger(o.chunkNodes) && o.chunkNodes > 0 ? o.chunkNodes : CORRIDOR_CHUNK_NODES;
+  const keep = Number.isInteger(o.cacheChunks) && o.cacheChunks > 0 ? o.cacheChunks : 16;
+  const maxNodes = o.maxNodes > 0 ? Math.floor(o.maxNodes) : 1e7;
+  const limit = Math.round(K.btMax * K.quant);
+  const cache = new Map();
+  const stats = { computed: 0, hits: 0, clamped: 0 };
+
+  // Cumulative steer of node k, in quanta (an integer).
+  function target(k) {
+    if (!(k > 0)) return 0;
+    const kk = k > maxNodes ? maxNodes : k;
+    return Math.round((profile.thetaAt(K.step * kk) / K.rl) * K.quant);
+  }
+
+  function compute(c) {
+    const q = new Int16Array(N);
+    const k0 = c * N;
+    let prev = target(k0);
+    for (let j = 0; j < N; j++) {
+      const t = target(k0 + j + 1);
+      let d = t - prev;
+      if (d > limit) {
+        d = limit;
+        stats.clamped += 1;
+      } else if (d < -limit) {
+        d = -limit;
+        stats.clamped += 1;
+      }
+      q[j] = d;
+      prev = t;
+    }
+    stats.computed += 1;
+    return q;
+  }
+
+  function chunk(c) {
+    let q = cache.get(c);
+    if (q) {
+      stats.hits += 1;
+      // Most recently used last.
+      cache.delete(c);
+      cache.set(c, q);
+      return q;
+    }
+    q = compute(c);
+    cache.set(c, q);
+    if (cache.size > keep) cache.delete(cache.keys().next().value);
+    return q;
+  }
+
+  function quantAt(k) {
+    if (!(k >= 0) || !isFinite(k)) return 0;
+    const i = Math.floor(k);
+    const c = Math.floor(i / N);
+    return chunk(c)[i - c * N];
+  }
+
+  return {
+    chunkNodes: N,
+    maxNodes: maxNodes,
+    /** Steer that creates node k + 1 (0 before node 0). */
+    steerAt: (k) => quantAt(k) / K.quant,
+    /** The same steer in quanta of 1e-4. */
+    quantAt: quantAt,
+    /** Steers k = c * chunkNodes ... + chunkNodes - 1 in quanta (a copy). */
+    chunk: (c) => (Number.isInteger(c) && c >= 0 ? chunk(c).slice() : new Int16Array(0)),
+    /** Heading offset (rad, > 0 left) the engine reaches at node k: the profile's, rounded. */
+    headingOffsetAt: (k) => (target(k) / K.quant) * K.rl,
+    /** The profile's own heading offset at node k. */
+    profileOffsetAt: (k) => (k > 0 ? profile.thetaAt(K.step * Math.min(k, maxNodes)) : 0),
+    stats: () => ({ chunkNodes: N, cached: cache.size, computed: stats.computed, hits: stats.hits, clamped: stats.clamped }),
+  };
+}
+
+
 /* --- registry.js --- */
 /**
  * World registry: the kinds of world, which of them this build can load, and
@@ -858,6 +1252,13 @@ function kitFanFlip(positions, base, nx, nz) {
  * Every guided kind also brings its own terrain profile (seam S4): the
  * engine builds the heightmap from it instead of the scene's topography.
  *
+ * A synthetic kind lays out an endless road from the scene seed instead of a
+ * table (worlds-plan.md §4.10): { kind: 'highway' }, string form 'highway'.
+ * Its steers come from packages/world-plan/src/synth/highway.js through
+ * corridor/steer.js; the facade builds them once the engine names the seed.
+ * It brings its own lanes and decoration (HIGHWAY_LANES, HIGHWAY_DECO) and
+ * takes no table, lanes, deco or pose.
+ *
  * A map world names a pinned route through an OpenStreetMap pack,
  * '<mapId>@<version>' like the content maps under maps/<mapId>/<version>/:
  * { kind: 'map', map: 'ingolstadt-01@2027.01' }, string form
@@ -869,11 +1270,25 @@ function kitFanFlip(positions, base, nx, nz) {
 
 
 
+
 /** Every kind the design knows about (worlds-plan.md §4.4). */
 const WORLD_KINDS = ['rural', 'highway', 'suburban', 'urban', 'map', 'test'];
 
-/** Kinds this build can load. The rest arrive with WP9-WP19. */
-const WORLD_AVAILABLE = { rural: true, test: true };
+/** Kinds this build can load. The rest arrive with WP15-WP19. */
+const WORLD_AVAILABLE = { rural: true, highway: true, test: true };
+
+/**
+ * Synthetic kinds: laid out from the scene seed by a generator, endless, with
+ * their own lanes and decoration (see header).
+ */
+const WORLD_SYNTHETIC = {
+  highway: {
+    version: HIGHWAY_VERSION,
+    label: 'Highway: endless, laid out from the scene seed; 2+2 lanes at 130 km/h, motorway roadside',
+    lanes: HIGHWAY_LANES,
+    deco: HIGHWAY_DECO,
+  },
+};
 
 /**
  * Map worlds this build can load, by '<mapId>@<version>' (worlds-plan.md
@@ -1194,6 +1609,12 @@ function normaliseWorld(input) {
     }
     return { ok: true, value: { kind: 'rural' } };
   }
+  if (hasOwn(WORLD_SYNTHETIC, kind)) {
+    if (cfg.test != null || cfg.segments != null || cfg.lanes != null || cfg.deco != null || cfg.pose != null) {
+      return worldError('bad_config', 'the ' + kind + ' world is laid out from the scene seed; it takes no test, segments, lanes, deco or pose');
+    }
+    return { ok: true, value: { kind: kind } };
+  }
   // kind === 'test'
   const out = { kind: 'test' };
   if ((cfg.test != null) === (cfg.segments != null)) {
@@ -1245,6 +1666,9 @@ function worldSpec(cfg) {
  */
 function worldId(cfg) {
   if (!cfg || cfg.kind === 'rural') return 'rural';
+  // A synthetic world is a function of the seed, which the progress key
+  // already holds.
+  if (hasOwn(WORLD_SYNTHETIC, cfg.kind)) return cfg.kind;
   let id = cfg.test ? 'test:' + cfg.test : 'test:seg:' + fnv1a(customText(cfg));
   if (cfg.pose) id += '@' + fnv1a(cfg.pose.x + ',' + cfg.pose.z + ',' + cfg.pose.a);
   return id;
@@ -1313,10 +1737,33 @@ function worldLaneWidth(terrain) {
 function resolveWorld(cfg) {
   const id = worldId(cfg);
   if (!cfg || cfg.kind === 'rural') {
-    return { id: id, kind: 'rural', spec: 'rural', label: WORLD_KIND_LABELS.rural, guided: false, segments: null, table: null, lanes: null, stamps: null, deco: null, decoCompiled: null, pose0: null, suffix: '', terrain: null };
+    return { id: id, kind: 'rural', spec: 'rural', label: WORLD_KIND_LABELS.rural, guided: false, generator: null, segments: null, table: null, lanes: null, stamps: null, deco: null, decoCompiled: null, pose0: null, suffix: '', terrain: null };
+  }
+  const terrain = worldTerrainName(cfg.kind);
+  if (hasOwn(WORLD_SYNTHETIC, cfg.kind)) {
+    const syn = WORLD_SYNTHETIC[cfg.kind];
+    const lanes = checkLaneSegments(syn.lanes).value;
+    const deco = checkDecoSegments(syn.deco).value;
+    return {
+      id: id,
+      kind: cfg.kind,
+      spec: worldSpec(cfg),
+      label: syn.label,
+      guided: true,
+      // Steers come from the generator, seeded when the engine starts a road.
+      generator: { kind: cfg.kind, version: syn.version },
+      segments: null,
+      table: null,
+      lanes: lanes,
+      stamps: compileStamps(lanes, worldLaneWidth(terrain)),
+      deco: deco,
+      decoCompiled: compileDeco(deco),
+      pose0: null,
+      suffix: worldSuffix(cfg),
+      terrain: terrain,
+    };
   }
   const segments = cfg.test ? WORLD_TEST_TABLES[cfg.test].segments : cfg.segments;
-  const terrain = worldTerrainName(cfg.kind);
   const lanes = worldLanes(cfg);
   const deco = worldDeco(cfg);
   const extras = [lanes ? 'lane stamps' : null, deco ? 'decoration' : null].filter(Boolean);
@@ -1326,6 +1773,7 @@ function resolveWorld(cfg) {
     spec: worldSpec(cfg),
     label: cfg.test ? WORLD_TEST_TABLES[cfg.test].label : 'Custom steer table' + (extras.length ? ' with ' + extras.join(' and ') : ''),
     guided: true,
+    generator: null,
     segments: segments.map((s) => [s[0], s[1]]),
     table: expandWorldSegments(segments),
     lanes: lanes,
@@ -1346,6 +1794,8 @@ function listWorlds() {
       label: WORLD_KIND_LABELS[kind],
       available: !!WORLD_AVAILABLE[kind],
       terrain: worldTerrainName(kind),
+      // Laid out from the scene seed, endless (no table, no route end).
+      synthetic: hasOwn(WORLD_SYNTHETIC, kind) && !!WORLD_AVAILABLE[kind],
     })),
     terrains: Object.keys(TERRAIN_PROFILES).map((name) => ({ name: name, label: TERRAIN_PROFILES[name].label })),
     decoProfiles: Object.keys(DECO_PROFILES).map((name) => Object.assign({ name: name }, DECO_PROFILES[name])),
@@ -1704,7 +2154,13 @@ class WorldPanel {
     if (!this.now) return;
     const a = this.wr.active();
     const bootErr = this.wr.error();
-    const extras = [a.terrain ? a.terrain + ' terrain' : null, a.lanes ? 'own lanes' : null, a.deco ? 'own roadside' : null].filter(Boolean);
+    const synth = this.wr.synth ? this.wr.synth() : null;
+    const extras = [
+      synth ? 'laid out from seed ' + synth.seed : null,
+      a.terrain ? a.terrain + ' terrain' : null,
+      a.lanes ? 'own lanes' : null,
+      a.deco ? 'own roadside' : null,
+    ].filter(Boolean);
     this.now.innerHTML =
       wpEsc(a.guided ? a.spec : 'Rural (native road)') +
       '<small>' + wpEsc(a.guided ? a.label + (extras.length ? ' · ' + extras.join(', ') : '') : 'The engine plans the road from the seed') + '</small>';
@@ -1725,6 +2181,7 @@ class WorldPanel {
     const notes = [];
     if (bootErr) notes.push('The address bar asked for <b>' + wpEsc(bootErr.spec) + '</b>, which was refused (' + wpEsc(bootErr.code) + ').');
     if (stored !== a.spec) notes.push('Stored for the next load: <b>' + wpEsc(stored) + '</b>.');
+    if (kind === 'highway' || synth) notes.push('The highway is endless and lays its road out from the seed: the same seed always gives the same highway, another seed (scene menu) another one.');
     notes.push(
       'A world is read when the page loads: <b>Load world</b> stores it and reloads. ' +
         'Seed, season and weather stay in the scene menu; a guided world takes its terrain from the seed ' +
@@ -2416,6 +2873,11 @@ function scBoxArrays(size) {
  * the nodes as they always do. Saved progress is keyed per world (S6) and the
  * facade follows the drive (S7).
  *
+ * A test world's steers come from its table. A synthetic world (highway)
+ * has no table: when the engine starts a road it names its seed
+ * (_engineBegin), and the steers come from a generator laid out from that
+ * seed (packages/world-plan/src/synth/, corridor/steer.js), endlessly.
+ *
  * The world is read once per page load. `set()` stores the intent for the next
  * load and `apply()` reloads, the same model as `LaneRoads` and the seed.
  *
@@ -2436,7 +2898,12 @@ function scBoxArrays(size) {
  *   WorldRoads.terrain()          -> terrain profile of the active world (a
  *                                    copy), or null for native terrain
  *   WorldRoads.segments()         -> active steer table as [count, steer] pairs
+ *                                    (null for rural and synthetic worlds)
  *   WorldRoads.steerAt(k)         -> steer that creates node k + 1 (0 beyond)
+ *   WorldRoads.synth()            -> a synthetic world's generator: { kind,
+ *                                    version, seed, seedSource ('engine' once
+ *                                    the engine has named it), features,
+ *                                    laidOutMetres, corridor, rules }, or null
  *   WorldRoads.lanes()            -> active lane table as [count, { forward,
  *                                    backward, width, vmax }] pairs, or null
  *   WorldRoads.stampAt(k)         -> lane stamp of node k { laneTotal,
@@ -2501,6 +2968,9 @@ function scBoxArrays(size) {
  *   _terrain()        fresh { heightmap, roadWidth, smoothWindow } replacing
  *                     the topography's, or null to keep it (Hills scene only)
  *   _suffix()         saved-progress suffix of the active world
+ *   _engineBegin({ seed })  the engine starts a road from this seed (each
+ *                     load and live regeneration, before the first _steer);
+ *                     a synthetic world lays its road out from it
  *   _engineAttach(h)  { roadState, ego, sceneConfig, THREE, world } once the
  *                     car is placed (THREE: the engine's three.js module,
  *                     world: its world manager, whose container the scenery
@@ -2514,6 +2984,40 @@ function scBoxArrays(size) {
 
 
 
+
+
+
+
+
+/**
+ * The seed the engine will use, read as it reads it at load (localStorage
+ * 'seed', overridden by a raw ?seed=), or null. Only a fallback: the engine
+ * names its seed when it starts a road (_engineBegin).
+ */
+function readEngineSeed() {
+  let seed = null;
+  try {
+    seed = typeof localStorage !== 'undefined' ? localStorage.getItem('seed') : null;
+  } catch (_e) {
+    seed = null;
+  }
+  try {
+    const search = typeof window !== 'undefined' && window.location ? String(window.location.search || '') : '';
+    for (const part of search.substring(1).split('&')) {
+      const kv = part.split('=');
+      if (kv[0] === 'seed' && kv[1] !== undefined) seed = kv[1];
+    }
+  } catch (_e) {
+    /* keep what we have */
+  }
+  return seed ? String(seed) : null;
+}
+
+/** Steer source of a synthetic world for a seed (packages/world-plan/src/synth/build.js, inlined). */
+function buildSynth(generator, seed, source) {
+  const profile = createCurvatureProfile(highwayFeatureSource(createSynthRng(seed, HIGHWAY_STREAM)));
+  return { kind: generator.kind, version: generator.version, seed: seed, source: source, profile: profile, corridor: createSteerCorridor(profile) };
+}
 
 function readWorldQuery() {
   try {
@@ -2553,7 +3057,9 @@ function bootWorld(store) {
     console.warn('WorldRoads: worldPose needs ?world=test:...; ignored');
   }
   const world = resolveWorld(store.get());
-  if (world.guided) {
+  if (world.guided && world.generator) {
+    console.log('WorldRoads: guided world ' + world.id + ' (endless, laid out from the scene seed by ' + world.generator.kind + ' v' + world.generator.version + ')');
+  } else if (world.guided) {
     console.log('WorldRoads: guided world ' + world.id + ' (' + world.table.length + ' table nodes, then straight' + (world.lanes ? '; lane stamps for ' + world.stamps.nodes + ' nodes' : '') + (world.deco ? '; decoration for ' + world.decoCompiled.nodes + ' nodes' : '') + ')');
   }
   return { world: world, error: error };
@@ -2590,12 +3096,42 @@ const worldStore = new WorldStore();
 const worldBoot = bootWorld(worldStore);
 const worldActive = worldBoot.world;
 
+// Nodes of the active steer table, or null (rural, or an endless synthetic world).
+const worldTableNodes = worldActive.guided && worldActive.table ? worldActive.table.length : null;
+
+// Steer source of a synthetic world: built for the seed the engine names when
+// it starts a road (_engineBegin), or for the seed read at load until then.
+const worldBootSeed = readEngineSeed();
+let worldSynth = null;
+
+function synthActive() {
+  if (!worldActive.generator) return null;
+  if (!worldSynth) worldSynth = buildSynth(worldActive.generator, worldBootSeed || 'highway', worldBootSeed ? 'storage' : 'default');
+  return worldSynth;
+}
+
+function describeSynth() {
+  const s = synthActive();
+  if (!s) return null;
+  return {
+    kind: s.kind,
+    version: s.version,
+    seed: s.seed,
+    seedSource: s.source,
+    features: s.profile.count(),
+    laidOutMetres: Math.round(s.profile.length()),
+    corridor: s.corridor.stats(),
+    rules: JSON.parse(JSON.stringify(HIGHWAY_RULES)),
+  };
+}
+
 const worldLive = {
   attached: false,
   vehicleIndex: null,
   // The table creates nodes 1..length; node `length` is the real end of the
-  // route and everything after it is the straight run-out.
-  routeEndNode: worldActive.guided ? worldActive.table.length : null,
+  // route and everything after it is the straight run-out. A synthetic world
+  // has no end.
+  routeEndNode: worldTableNodes,
   routeEnded: false,
   steerErrors: 0,
   firstSteerError: null,
@@ -2647,7 +3183,7 @@ function describeActive() {
     spec: worldActive.spec,
     label: worldActive.label,
     guided: worldActive.guided,
-    nodes: worldActive.guided ? worldActive.table.length : null,
+    nodes: worldTableNodes,
     pose0: worldActive.pose0 ? Object.assign({}, worldActive.pose0) : null,
     suffix: worldActive.suffix,
     terrain: worldActive.terrain,
@@ -2662,6 +3198,7 @@ function activeTerrain() {
 
 function steerOf(k) {
   if (!worldActive.guided || !(k >= 0)) return 0;
+  if (worldActive.generator) return synthActive().corridor.steerAt(k);
   return k < worldActive.table.length ? worldActive.table[k] : 0;
 }
 
@@ -2776,8 +3313,10 @@ const WorldRoads = {
   },
   active: () => describeActive(),
   terrain: () => activeTerrain(),
-  segments:() => (worldActive.guided ? worldActive.segments.map((s) => [s[0], s[1]]) : null),
+  segments:() => (worldActive.guided && worldActive.segments ? worldActive.segments.map((s) => [s[0], s[1]]) : null),
   steerAt: (k) => steerOf(k),
+  /** Generator, version, seed and progress of a synthetic world, or null. */
+  synth: () => describeSynth(),
   lanes: () => copyLanes(worldActive.guided ? worldActive.lanes : null),
   stampAt: (k) => stampOf(k),
   /**
@@ -2837,6 +3376,17 @@ const WorldRoads = {
   _apron: (k) => apronOf(k),
   _terrain: () => activeTerrain(),
   _suffix:() => worldActive.suffix,
+  _engineBegin(info) {
+    // The engine starts a road from this seed (every load and every live
+    // regeneration). A synthetic world lays its road out from it.
+    if (!worldActive.generator || !info || info.seed == null) return;
+    const seed = String(info.seed);
+    if (worldSynth && worldSynth.seed === seed) {
+      worldSynth.source = 'engine';
+      return;
+    }
+    worldSynth = buildSynth(worldActive.generator, seed, 'engine');
+  },
   _engineAttach(handles) {
     worldHandles = handles || null;
     worldLive.attached = !!worldHandles;
