@@ -21,20 +21,28 @@
  * The world is read once per page load. `set()` stores the intent for the next
  * load and `apply()` reloads, the same model as `LaneRoads` and the seed.
  *
+ * Traffic hand (WP11). The rural road and every guided world by default keep
+ * left-hand traffic. A highway or test world may set `hand: 'right'` (spec
+ * suffix `;hand:right`): lane positions stay measured toward the ego's side of
+ * the road, and the engine, traffic, metrics and the highway kit turn them to
+ * the driver's right instead of the left (_hand()).
+ *
  * API:
  *   WorldRoads.get()              -> stored world config (applies on next load)
  *   WorldRoads.set(specOrConfig)  -> { ok, value } | { ok: false, code, message }
  *   WorldRoads.reset()            -> back to the rural road (next load)
  *   WorldRoads.apply()            -> reload so the stored world takes effect
  *   WorldRoads.check(specOrConfig)-> validate without storing: { ok, value,
- *                                    spec, id, suffix, lanes, deco } or the
- *                                    error set() would return
+ *                                    spec, id, suffix, guided, hand, lanes,
+ *                                    deco } or the error set() would return
  *   WorldRoads.subscribe(fn)      -> fn(cfg) when the stored world changes
  *   WorldRoads.list()             -> { kinds, terrains, decoProfiles, maps, tests }
  *   WorldRoads.active()           -> the world this page runs (always an object;
  *                                    guided: false and terrain: null for rural;
+ *                                    hand: 'left' | 'right';
  *                                    lanes: true when it stamps its own lanes;
  *                                    deco: true when it decorates its roadside)
+ *   WorldRoads.hand()             -> traffic hand of this page: 'left' | 'right'
  *   WorldRoads.terrain()          -> terrain profile of the active world (a
  *                                    copy), or null for native terrain
  *   WorldRoads.segments()         -> active steer table as [count, steer] pairs
@@ -78,7 +86,9 @@
  *                                    clearTestBox()
  *
  * Query parameters (persisted like ?seed=):
- *   ?world=rural | test:<name> | test:seg:<count>x<steer>,... | map:<id>@<ver>
+ *   ?world=rural | highway | test:<name> | test:seg:<count>x<steer>,... |
+ *          map:<id>@<ver>, a highway or test spec optionally ending in
+ *          ;hand:right (right-hand traffic)
  *   ?map=<id>@<ver>               short for ?world=map:<id>@<ver>
  *   &worldPose=x,z,heading        pose of node 0, test worlds only
  * A later set() / reset() removes them from the address bar, so the reload
@@ -90,7 +100,9 @@
  * Engine contract (underscore members, read by patched engine code; see
  * scripts/build-main.js):
  *   _on()             boolean, constant for the page
- *   _steer(k)         pure function of k (the loader fast-forwards and may
+ *   _hand()           1 left-hand traffic, -1 right-hand; constant for the
+ *                     page (1 on the rural road)
+ *   _steer(k)        pure function of k (the loader fast-forwards and may
  *                     restart); 0 beyond the table, the endless run-out
  *   _pose0()          { x, z, a } of node 0, or null for the native origin
  *   _lanes()          boolean, constant for the page: the world stamps every
@@ -110,8 +122,9 @@
  *                     pavement of its kit, or the highway kit's cross-section,
  *                     plus a margin), 0 where the engine's verge stays
  *   _walls(k, w)      { left, right } collision walls of node k of half-width
- *                     w, metres from the centre line (the highway kit's
- *                     guardrail and median barrier), or null for none
+ *                     w, metres from the centre line on the driver's left and
+ *                     right (the highway kit's guardrail and median barrier,
+ *                     swapped in right-hand traffic), or null for none
  *   _terrain()        fresh { heightmap, roadWidth, smoothWindow } replacing
  *                     the topography's, or null to keep it (Hills scene only)
  *   _suffix()         saved-progress suffix of the active world
@@ -309,6 +322,7 @@ function checkWorld(input) {
     id: world.id,
     suffix: world.suffix,
     guided: world.guided,
+    hand: world.hand,
     lanes: !!world.lanes,
     deco: !!world.deco,
   };
@@ -331,6 +345,7 @@ function describeActive() {
     spec: worldActive.spec,
     label: worldActive.label,
     guided: worldActive.guided,
+    hand: worldActive.hand,
     nodes: worldTableNodes,
     pose0: worldActive.pose0 ? Object.assign({}, worldActive.pose0) : null,
     suffix: worldActive.suffix,
@@ -426,15 +441,25 @@ function apronOf(k, w) {
 }
 
 /**
- * Collision walls at node k, metres from the centre line ({ left, right }:
- * the guardrail face on the driver's left, the foot of the median barrier on
- * the right), or null where the kit has none.
+ * Traffic hand of the active world as a sign: 1 left-hand traffic (rural and
+ * the default), -1 right-hand. Lane positions are measured toward the ego's
+ * side of the road; this sign turns them into the driver's left (+) or right.
+ */
+function handSign() {
+  return worldActive.guided && worldActive.hand === 'right' ? -1 : 1;
+}
+
+/**
+ * Collision walls at node k, metres from the centre line ({ left, right } on
+ * the driver's left and right): the guardrail face on the ego's outer side,
+ * the foot of the median barrier on the other (left and right in left-hand
+ * traffic, swapped in right-hand), or null where the kit has none.
  */
 function wallsOf(k, w) {
   const kit = kitOf(k);
   if (!kit || !kit.highway) return null;
   const hw = widthAt(k, w);
-  return hw ? highwayKitWalls(hw) : null;
+  return hw ? highwayKitWalls(hw, handSign()) : null;
 }
 
 // Scenery layer: kerbs and sidewalks (WP8) and the highway kit (WP10) along
@@ -468,6 +493,7 @@ const worldScenery = worldHasKit((kit) => kit.kerb || kit.highway)
     layout: worldHasHighway ? SC_HIGHWAY_LAYOUT : null,
     features: featuresActive,
     featuresKey: () => (worldHasHighway ? 'hk' + HIGHWAY_KIT_VERSION + ':' + worldSeed.seed : ''),
+    hand: handSign(),
   })
   : null;
 
@@ -508,7 +534,9 @@ function sceneryFeatures(from, to) {
     seed: worldSeed.seed,
     overpasses: r.overpasses.filter(onKit),
     gantries: r.gantries.filter((g) => onKit(g.node)).map((g) => ({ node: g.node, far: g.far })),
-    walls: r.walls.map((w) => ({ side: w.side < 0 ? 'left' : 'right', from: w.from, to: w.to })),
+    // The layout's sides are toward the ego's outer edge (-1) or the far
+    // carriageway (+1); the API reports the driver's left and right.
+    walls: r.walls.map((w) => ({ side: w.side * handSign() < 0 ? 'left' : 'right', from: w.from, to: w.to })),
   };
 }
 
@@ -545,6 +573,8 @@ const WorldRoads = {
     return res.ok ? worldSpec(res.value) : null;
   },
   active: () => describeActive(),
+  /** Traffic hand of the running world: 'left' (rural, default) or 'right'. */
+  hand: () => (handSign() < 0 ? 'right' : 'left'),
   terrain: () => activeTerrain(),
   segments:() => (worldActive.guided && worldActive.segments ? worldActive.segments.map((s) => [s[0], s[1]]) : null),
   steerAt: (k) => steerOf(k),
@@ -594,6 +624,7 @@ const WorldRoads = {
 
   // --- engine seam (see header) ---
   _on: () => worldActive.guided,
+  _hand: () => handSign(),
   _steer: (k) => steerOf(k),
   _pose0: () => (worldActive.pose0 ? Object.assign({}, worldActive.pose0) : null),
   _lanes: () => !!(worldActive.guided && worldActive.lanes),

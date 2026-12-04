@@ -46,6 +46,14 @@
  * It brings its own lanes and decoration (HIGHWAY_LANES, HIGHWAY_DECO) and
  * takes no table, lanes, deco or pose.
  *
+ * Every guided world drives on one side of the road (its traffic hand,
+ * worlds-plan.md WP11): `hand: 'left'` (the default: left-hand traffic, the
+ * engine's own) or `hand: 'right'` (right-hand traffic: the ego, the
+ * autopilot, traffic, the markings and the highway kit are mirrored). In the
+ * string form it follows everything else: 'highway;hand:right',
+ * 'test:lanes;hand:right', 'test:seg:300x0;lanes:300x2+1;hand:right'. The
+ * rural road is left-hand traffic; a map world will bring its own hand.
+ *
  * A map world names a pinned route through an OpenStreetMap pack,
  * '<mapId>@<version>' like the content maps under maps/<mapId>/<version>/:
  * { kind: 'map', map: 'ingolstadt-01@2027.01' }, string form
@@ -60,6 +68,9 @@ import { HIGHWAY_VERSION, HIGHWAY_LANES, HIGHWAY_DECO } from '../../packages/wor
 
 /** Every kind the design knows about (worlds-plan.md §4.4). */
 const WORLD_KINDS = ['rural', 'highway', 'suburban', 'urban', 'map', 'test'];
+
+/** Traffic hands: the side of the road traffic keeps to (see header). */
+const WORLD_HANDS = ['left', 'right'];
 
 /** Kinds this build can load. The rest arrive with WP15-WP19. */
 const WORLD_AVAILABLE = { rural: true, highway: true, test: true };
@@ -314,7 +325,30 @@ function parsePoseText(text) {
  * so the caller gets `kind_unavailable` rather than `bad_spec` for them.
  */
 function parseWorldSpec(text) {
-  const spec = String(text == null ? '' : text).trim();
+  const whole = String(text == null ? '' : text).trim();
+  if (!whole) return worldError('bad_spec', 'empty world spec');
+  // A trailing ;hand:<left|right> belongs to every kind: take it out first.
+  let hand;
+  const pieces = whole.split(';');
+  const kept = [pieces[0]];
+  for (let p = 1; p < pieces.length; p++) {
+    const m = /^\s*hand:\s*([a-z]*)\s*$/i.exec(pieces[p]);
+    if (!m) {
+      kept.push(pieces[p]);
+      continue;
+    }
+    if (hand !== undefined) return worldError('bad_spec', ';hand: may be given once');
+    if (p !== pieces.length - 1) return worldError('bad_spec', ';hand:<left|right> comes last');
+    hand = m[1].toLowerCase();
+    if (WORLD_HANDS.indexOf(hand) < 0) return worldError('bad_spec', ';hand: takes left or right');
+  }
+  const parsed = parseWorldBody(kept.join(';').trim());
+  if (parsed.ok && hand !== undefined) parsed.value.hand = hand;
+  return parsed;
+}
+
+// parseWorldSpec without the ;hand: suffix.
+function parseWorldBody(spec) {
   if (!spec) return worldError('bad_spec', 'empty world spec');
   const colon = spec.indexOf(':');
   const kind = (colon < 0 ? spec : spec.slice(0, colon)).toLowerCase();
@@ -341,12 +375,12 @@ function parseWorldSpec(text) {
         if (!deco) return worldError('bad_spec', 'deco must look like 100xrural,200xurban');
         value.deco = deco;
       } else {
-        return worldError('bad_spec', 'after the steer table only ;lanes:<count>x<forward>+<backward>,... and ;deco:<count>x<profile>,... may follow, each once');
+        return worldError('bad_spec', 'after the steer table only ;lanes:<count>x<forward>+<backward>,..., ;deco:<count>x<profile>,... and ;hand:<left|right> may follow, each once');
       }
     }
     return { ok: true, value: value };
   }
-  if (rest.indexOf(';') >= 0) return worldError('bad_spec', 'built-in test tables carry their own lanes and decoration; use test:seg:...;lanes:...;deco:...');
+  if (rest.indexOf(';') >= 0) return worldError('bad_spec', 'built-in test tables carry their own lanes and decoration (only ;hand:<left|right> may follow); use test:seg:...;lanes:...;deco:...');
   return { ok: true, value: { kind: 'test', test: rest } };
 }
 
@@ -373,6 +407,14 @@ function normaliseWorld(input) {
   if (cfg.map != null && kind !== 'map') {
     return worldError('bad_config', 'only a map world takes map');
   }
+  if (cfg.hand != null && WORLD_HANDS.indexOf(cfg.hand) < 0) {
+    return worldError('bad_config', 'hand must be "left" or "right"');
+  }
+  // Canonical configs carry hand only for right-hand traffic.
+  const right = cfg.hand === 'right';
+  if (kind === 'map' && cfg.hand != null) {
+    return worldError('bad_config', 'a map world brings its own traffic hand');
+  }
   // A named map is looked up before the kind's availability, so a caller
   // learns that this map is missing rather than that no map loads at all.
   if (kind === 'map' && cfg.map != null) {
@@ -394,13 +436,14 @@ function normaliseWorld(input) {
     if (cfg.test != null || cfg.segments != null || cfg.lanes != null || cfg.deco != null || cfg.pose != null) {
       return worldError('bad_config', 'the rural world takes no test, segments, lanes, deco or pose');
     }
+    if (right) return worldError('bad_config', 'the rural road is left-hand traffic; right-hand traffic needs a guided world (highway or test)');
     return { ok: true, value: { kind: 'rural' } };
   }
   if (hasOwn(WORLD_SYNTHETIC, kind)) {
     if (cfg.test != null || cfg.segments != null || cfg.lanes != null || cfg.deco != null || cfg.pose != null) {
       return worldError('bad_config', 'the ' + kind + ' world is laid out from the scene seed; it takes no test, segments, lanes, deco or pose');
     }
-    return { ok: true, value: { kind: kind } };
+    return { ok: true, value: right ? { kind: kind, hand: 'right' } : { kind: kind } };
   }
   // kind === 'test'
   const out = { kind: 'test' };
@@ -435,30 +478,39 @@ function normaliseWorld(input) {
     if (!pose.ok) return pose;
     out.pose = pose.value;
   }
+  if (right) out.hand = 'right';
   return { ok: true, value: out };
+}
+
+/** Traffic hand of a config: 'right' or 'left'. */
+function worldHand(cfg) {
+  return cfg && cfg.hand === 'right' ? 'right' : 'left';
 }
 
 /** Canonical config -> spec string (pose not included; see `worldPose`). */
 function worldSpec(cfg) {
+  const hand = worldHand(cfg) === 'right' ? ';hand:right' : '';
   if (!cfg || cfg.kind === 'rural') return 'rural';
-  if (cfg.test) return 'test:' + cfg.test;
-  if (cfg.segments) return 'test:seg:' + customText(cfg);
-  return String(cfg.kind);
+  if (cfg.test) return 'test:' + cfg.test + hand;
+  if (cfg.segments) return 'test:seg:' + customText(cfg) + hand;
+  return String(cfg.kind) + hand;
 }
 
 /**
- * Stable id of a canonical config. Different geometry, lane stamps or
- * decoration, different id (a custom table without lanes or decoration keeps
- * its pre-WP5 id, one without decoration its WP5 id).
+ * Stable id of a canonical config. Different geometry, lane stamps,
+ * decoration or traffic hand, different id (a custom table without lanes or
+ * decoration keeps its pre-WP5 id, one without decoration its WP5 id; a
+ * left-hand world keeps its pre-WP11 id, a right-hand one adds '/rh').
  */
 function worldId(cfg) {
   if (!cfg || cfg.kind === 'rural') return 'rural';
+  const hand = worldHand(cfg) === 'right' ? '/rh' : '';
   // A synthetic world is a function of the seed, which the progress key
   // already holds.
-  if (hasOwn(WORLD_SYNTHETIC, cfg.kind)) return cfg.kind;
+  if (hasOwn(WORLD_SYNTHETIC, cfg.kind)) return cfg.kind + hand;
   let id = cfg.test ? 'test:' + cfg.test : 'test:seg:' + fnv1a(customText(cfg));
   if (cfg.pose) id += '@' + fnv1a(cfg.pose.x + ',' + cfg.pose.z + ',' + cfg.pose.a);
-  return id;
+  return id + hand;
 }
 
 /**
@@ -524,9 +576,11 @@ function worldLaneWidth(terrain) {
 function resolveWorld(cfg) {
   const id = worldId(cfg);
   if (!cfg || cfg.kind === 'rural') {
-    return { id: id, kind: 'rural', spec: 'rural', label: WORLD_KIND_LABELS.rural, guided: false, generator: null, segments: null, table: null, lanes: null, stamps: null, deco: null, decoCompiled: null, pose0: null, suffix: '', terrain: null };
+    return { id: id, kind: 'rural', spec: 'rural', label: WORLD_KIND_LABELS.rural, guided: false, hand: 'left', generator: null, segments: null, table: null, lanes: null, stamps: null, deco: null, decoCompiled: null, pose0: null, suffix: '', terrain: null };
   }
   const terrain = worldTerrainName(cfg.kind);
+  const hand = worldHand(cfg);
+  const handLabel = hand === 'right' ? ' (right-hand traffic)' : '';
   if (hasOwn(WORLD_SYNTHETIC, cfg.kind)) {
     const syn = WORLD_SYNTHETIC[cfg.kind];
     const lanes = checkLaneSegments(syn.lanes).value;
@@ -535,8 +589,9 @@ function resolveWorld(cfg) {
       id: id,
       kind: cfg.kind,
       spec: worldSpec(cfg),
-      label: syn.label,
+      label: syn.label + handLabel,
       guided: true,
+      hand: hand,
       // Steers come from the generator, seeded when the engine starts a road.
       generator: { kind: cfg.kind, version: syn.version },
       segments: null,
@@ -558,8 +613,9 @@ function resolveWorld(cfg) {
     id: id,
     kind: cfg.kind,
     spec: worldSpec(cfg),
-    label: cfg.test ? WORLD_TEST_TABLES[cfg.test].label : 'Custom steer table' + (extras.length ? ' with ' + extras.join(' and ') : ''),
+    label: (cfg.test ? WORLD_TEST_TABLES[cfg.test].label : 'Custom steer table' + (extras.length ? ' with ' + extras.join(' and ') : '')) + handLabel,
     guided: true,
+    hand: hand,
     generator: null,
     segments: segments.map((s) => [s[0], s[1]]),
     table: expandWorldSegments(segments),
@@ -584,6 +640,8 @@ function listWorlds() {
       // Laid out from the scene seed, endless (no table, no route end).
       synthetic: hasOwn(WORLD_SYNTHETIC, kind) && !!WORLD_AVAILABLE[kind],
     })),
+    // Traffic hands a guided world may take (`hand`); 'left' is the default.
+    hands: WORLD_HANDS.slice(),
     terrains: Object.keys(TERRAIN_PROFILES).map((name) => ({ name: name, label: TERRAIN_PROFILES[name].label })),
     decoProfiles: Object.keys(DECO_PROFILES).map((name) => Object.assign({ name: name }, DECO_PROFILES[name])),
     maps: Object.keys(WORLD_MAPS).map((name) => ({ spec: 'map:' + name, map: name, label: WORLD_MAPS[name].label })),

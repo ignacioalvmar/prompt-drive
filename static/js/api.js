@@ -41,6 +41,8 @@ const DAY_NIGHT_SECONDS = [0, 180, 480, 900]; // qs (deobfuscated.js, day-night 
 // World kinds (src/world/registry.js WORLD_KINDS). Which of them this build can
 // load is WorldRoads' answer, not the schema's: see PromptDrive.world.list().
 const WORLD_KIND_VALUES = ['rural', 'highway', 'suburban', 'urban', 'map', 'test'];
+// Traffic hands (registry.js WORLD_HANDS): 'right' needs a highway or test world.
+const WORLD_HAND_VALUES = ['left', 'right'];
 
 /**
  * The engine refuses a seed that is empty or holds "?" or a space
@@ -113,7 +115,8 @@ const FIELDS = [
   { path: 'world.kind', type: FieldType.Enum, cls: 'static', values: WORLD_KIND_VALUES, desc: 'Kind of world: rural (native road), highway, suburban, urban, map or test. See world.list() for what this build can load.' },
   { path: 'world.test', type: FieldType.String, cls: 'static', desc: 'Built-in test table (implies world.kind "test"); see world.list().tests.' },
   { path: 'world.map', type: FieldType.String, cls: 'static', desc: 'Map world "<mapId>@<version>" (implies world.kind "map"); an unknown map answers unknown_map.' },
-  { path: 'world.spec', type: FieldType.String, cls: 'static', desc: 'Whole world as a spec string: rural, test:<name>, test:seg:<count>x<steer>,...[;lanes:...][;deco:...] or map:<mapId>@<version>. Overrides the other world.* keys.' },
+  { path: 'world.hand', type: FieldType.Enum, cls: 'static', values: WORLD_HAND_VALUES, desc: 'Traffic hand: left (default; the rural road is always left-hand traffic) or right (right-hand traffic, a highway or test world only). Ego, traffic, markings and metrics mirror.' },
+  { path: 'world.spec', type: FieldType.String, cls: 'static', desc: 'Whole world as a spec string: rural, highway, test:<name>, test:seg:<count>x<steer>,...[;lanes:...][;deco:...] or map:<mapId>@<version>; a highway or test spec may end in ;hand:right. Overrides the other world.* keys.' },
 
   // --- lanes (3.1) — delegated to window.LaneRoads, live changes clamped ±1 ---
   { path: 'lanes', type: FieldType.Object, cls: 'both', desc: 'Lane layout { forward 1-5, backward 0-5, width 2.4-3.75|null }. Live changes clamp to ±1/direction.' },
@@ -830,12 +833,14 @@ const _pending = {};
 // null. Committed with WorldRoads.set on apply.
 let _pendingWorld = null;
 
-const WORLD_PATHS = ['world.kind', 'world.test', 'world.map', 'world.spec'];
+const WORLD_PATHS = ['world.kind', 'world.test', 'world.map', 'world.hand', 'world.spec'];
 
 // The world.* keys of one config.set call describe one world: validate them
 // together and stage the canonical config, replacing any world staged before.
 // Every given key gets the same verdict (an error carries the world's code:
-// unknown_map, kind_unavailable, unknown_test, bad_spec, ...).
+// unknown_map, kind_unavailable, unknown_test, bad_spec, ...). world.hand
+// given alone changes the traffic hand of the world the next load runs (the
+// staged one, else the stored one).
 function stageWorld(partial, results) {
   const given = WORLD_PATHS.filter((p) => Object.prototype.hasOwnProperty.call(partial, p));
   if (!given.length) return;
@@ -856,6 +861,9 @@ function stageWorld(partial, results) {
   if (given.indexOf('world.spec') >= 0) {
     if (given.length > 1) { all(err('bad_config', { message: 'world.spec describes the whole world; give it alone' })); return; }
     input = vals['world.spec'];
+  } else if (given.length === 1 && given[0] === 'world.hand') {
+    const base = _pendingWorld || wr.get() || { kind: 'rural' };
+    input = Object.assign({}, base, { hand: vals['world.hand'] });
   } else {
     const kind = vals['world.kind'] != null ? vals['world.kind']
       : vals['world.test'] != null ? 'test'
@@ -863,6 +871,7 @@ function stageWorld(partial, results) {
     input = { kind };
     if (vals['world.test'] != null) input.test = vals['world.test'];
     if (vals['world.map'] != null) input.map = vals['world.map'];
+    if (vals['world.hand'] != null) input.hand = vals['world.hand'];
   }
   const res = wr.check(input);
   if (!res.ok) { all(err(res.code || 'bad_value', { message: res.message })); return; }
@@ -1136,15 +1145,18 @@ function telemetryState() {
       out.lane = window.LaneRoads.applied ? window.LaneRoads.applied() : null;
     }
   } catch (_e) {}
-  // Road under the car: node index and the node's speed limit when a guided
-  // world stamps one. edge / name / junction / lat / lon stay null until map
-  // worlds carry a road network (worlds-plan.md WP15).
+  // Road under the car: node index, traffic hand ('left' | 'right') and the
+  // node's speed limit when a guided world stamps one. edge / name / junction
+  // / lat / lon stay null until map worlds carry a road network
+  // (worlds-plan.md WP15).
   try {
     const vn = h.roadState && h.roadState.vehicleNode;
     if (vn) {
       const vmax = typeof vn.vmax === 'number' && isFinite(vn.vmax) && vn.vmax > 0 ? vn.vmax : null;
+      const wr = worldRoads();
       out.road = {
         node: vn.i,
+        hand: wr && wr.hand ? wr.hand() : 'left',
         edge: null,
         name: null,
         maxspeedKmh: vmax == null ? null : Math.round(vmax * 36) / 10,
@@ -1202,6 +1214,7 @@ function worldPosition() {
   const out = {
     world: active ? active.id : 'rural',
     kind: active ? active.kind : 'rural',
+    hand: active && active.hand ? active.hand : 'left',
     node: si.vehicleNode.i,
     t: 0,
     s: si.vehicleNode.i,
@@ -1743,7 +1756,7 @@ const PromptDrive = {
       apply: need(() => applyStatic({ mode: 'reload' })),
       check: need((wr, input) => {
         const r = wr.check(input);
-        return r.ok ? ok(r.value, { spec: r.spec, id: r.id, guided: r.guided, lanes: r.lanes, deco: r.deco }) : fail(r);
+        return r.ok ? ok(r.value, { spec: r.spec, id: r.id, guided: r.guided, hand: r.hand, lanes: r.lanes, deco: r.deco }) : fail(r);
       }),
       list: need((wr) => ok(wr.list())),
       info: need((wr) => ok(Object.assign(wr.active(), {

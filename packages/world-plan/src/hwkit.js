@@ -24,6 +24,12 @@
 // w). Offsets on the right from the mirrored carriageway on add its width, 2w
 // (the `dw: 2` of a profile point). Heights are metres above the road surface.
 //
+// Right-hand traffic (WP11, opts.hand -1): the ego drives the lane next to
+// the -n edge, so the whole cross-section is reflected about the centre line,
+// node by node: "left" and "right" below then read "outer" and "median" side,
+// on the driver's right and left. Along the road nothing changes, so gantry
+// signs still face the traffic of their carriageway.
+//
 // This file is bundled into static/js/world.js as is: keep it free of imports.
 
 /** Bump when the kit's geometry or the features a seed gets change. */
@@ -135,12 +141,21 @@ export function highwayKitApron(w) {
   return Math.round((o.right.outer - w + HIGHWAY_KIT.apronMargin) * 1000) / 1000;
 }
 
+/** Traffic hand as a sign: -1 for right-hand traffic (-1 or 'right'), else 1. */
+function hkHand(hand) {
+  return hand === -1 || hand === 'right' ? -1 : 1;
+}
+
 /**
- * Collision distances from the centre line ({ left, right }, metres): the
- * guardrail face on the left, the foot of the median barrier on the right.
+ * Collision distances from the centre line ({ left, right }, metres, the
+ * driver's left and right): the guardrail face on the outer side, the foot of
+ * the median barrier on the other. hand: 1 / 'left' (default) puts the
+ * guardrail on the left, -1 / 'right' on the right.
  */
-export function highwayKitWalls(w) {
-  return { left: w + HIGHWAY_KIT.left.rail, right: w + HIGHWAY_KIT.right.barrier - HIGHWAY_KIT.barrier[0][0] };
+export function highwayKitWalls(w, hand) {
+  const rail = w + HIGHWAY_KIT.left.rail;
+  const barrier = w + HIGHWAY_KIT.right.barrier - HIGHWAY_KIT.barrier[0][0];
+  return hkHand(hand) < 0 ? { left: barrier, right: rail } : { left: rail, right: barrier };
 }
 
 // --- features ------------------------------------------------------------------
@@ -343,15 +358,18 @@ function hkFrameBox(m, f, side, d0, d1, dw, y0, y1, half, colour, ox, oz) {
 
 /**
  * Local frame of a node pose { x, y, z, nx, nz }: u along the road (forward
- * is (nz, -nx)), v along +n from the centre line, y absolute.
+ * is (nz, -nx)), v from the centre line toward the median (along +n, or -n
+ * for h -1), y absolute.
  */
-function hkLocal(pose, ox, oz) {
+function hkLocal(pose, ox, oz, h) {
   const tx = pose.nz;
   const tz = -pose.nx;
+  const nx = h * pose.nx;
+  const nz = h * pose.nz;
   return {
-    at: (u, v, y) => [pose.x - ox + tx * u + pose.nx * v, y, pose.z - oz + tz * u + pose.nz * v],
+    at: (u, v, y) => [pose.x - ox + tx * u + nx * v, y, pose.z - oz + tz * u + nz * v],
     t: [tx, 0, tz],
-    n: [pose.nx, 0, pose.nz],
+    n: [nx, 0, nz],
   };
 }
 
@@ -489,11 +507,11 @@ function hkRoadStrip(r, frames, i0, i1, side, p0, p1, marked, kBase, ox, oz) {
 
 // --- placed pieces ---------------------------------------------------------------
 
-function hkOverpass(m, pose, groundAt, ox, oz) {
+function hkOverpass(m, pose, groundAt, ox, oz, h) {
   const O = HIGHWAY_KIT.overpass;
   const W = HIGHWAY_KIT.wall;
   const off = highwayKitOffsets(pose.w);
-  const L = hkLocal(pose, ox, oz);
+  const L = hkLocal(pose, ox, oz, h);
   const yU = pose.top + O.clearance;
   const yT = yU + O.deck;
   // Abutment faces toward the road, behind the noise walls.
@@ -582,11 +600,11 @@ function hkSign(m, L, node, index, uFace, facing, vc, pose) {
   }
 }
 
-function hkGantry(m, pose, far, ox, oz) {
+function hkGantry(m, pose, far, ox, oz, h) {
   const G = HIGHWAY_KIT.gantry;
   const C = HK_COLOURS;
   const off = highwayKitOffsets(pose.w);
-  const L = hkLocal(pose, ox, oz);
+  const L = hkLocal(pose, ox, oz, h);
   // Posts: behind the left guardrail and in the median for the engine's
   // carriageway; in the median and behind the far guardrail for the other.
   const vA = far ? off.right.barrier : -(pose.w + G.leftPost);
@@ -615,7 +633,10 @@ function hkGantry(m, pose, far, ox, oz) {
  *   (node index + sample / 10). Frames whose kit has `highway` get the kit;
  *   the last frame closes the stretch.
  * opts: { originX, originZ, capStart, capEnd,
- *   walls: [{ side, from, to }]  noise walls (whole nodes),
+ *   hand: 1 / 'left' (default) or -1 / 'right': right-hand traffic reflects
+ *     the cross-section about the centre line (see the header),
+ *   walls: [{ side, from, to }]  noise walls (whole nodes; side -1 the
+ *     ego's outer side, 1 beyond the far carriageway),
  *   objects: [{ type: 'overpass' | 'gantry', far, node, pose }]  with pose
  *     { x, y, z, nx, nz, w, top, node } of the node (top: the highest road
  *     surface under the piece),
@@ -630,6 +651,8 @@ export function buildHighwayArrays(frames, opts) {
   const o = opts || {};
   const ox = o.originX || 0;
   const oz = o.originZ || 0;
+  // Every side below is the side in left-hand traffic; times h, the side of n.
+  const h = hkHand(o.hand);
   const kit = hkMesh();
   const road = { positions: [], normals: [], uvs: [], lanes: [], indices: [] };
   const runs = [];
@@ -651,16 +674,16 @@ export function buildHighwayArrays(frames, opts) {
   for (let r = 0; r < runs.length; r++) {
     const run = runs[r];
     // Paving and the mirrored carriageway.
-    hkRoadStrip(road, frames, run.s, run.e, -1, { d: 0 }, { d: K.left.shoulder }, false, kBase, ox, oz);
-    hkRoadStrip(road, frames, run.s, run.e, 1, { d: 0 }, { d: K.right.far }, false, kBase, ox, oz);
-    hkRoadStrip(road, frames, run.s, run.e, 1, { d: K.right.far }, { d: K.right.far, dw: 2 }, true, kBase, ox, oz);
-    hkRoadStrip(road, frames, run.s, run.e, 1, { d: K.right.far, dw: 2 }, { d: K.right.farShoulder, dw: 2 }, false, kBase, ox, oz);
+    hkRoadStrip(road, frames, run.s, run.e, -h, { d: 0 }, { d: K.left.shoulder }, false, kBase, ox, oz);
+    hkRoadStrip(road, frames, run.s, run.e, h, { d: 0 }, { d: K.right.far }, false, kBase, ox, oz);
+    hkRoadStrip(road, frames, run.s, run.e, h, { d: K.right.far }, { d: K.right.far, dw: 2 }, true, kBase, ox, oz);
+    hkRoadStrip(road, frames, run.s, run.e, h, { d: K.right.far, dw: 2 }, { d: K.right.farShoulder, dw: 2 }, false, kBase, ox, oz);
 
     const steps = hkSteps(run.s, run.e, stride);
     const capStart = run.s > 0 || o.capStart !== false;
     const capEnd = run.e < n - 1 || o.capEnd !== false;
     // Guardrails: left, and beyond the mirrored carriageway.
-    for (const [side, d, dw] of [[-1, K.left.rail, 0], [1, K.right.rail, 2]]) {
+    for (const [side, d, dw] of [[-h, K.left.rail, 0], [h, K.right.rail, 2]]) {
       for (const face of hkRailFaces(d, dw)) hkSweep(kit, frames, steps, side, face, ox, oz);
       if (capStart) hkCap(kit, frames[run.s], side, hkRailCap(d, dw), -1, HK_COLOURS.rail, ox, oz);
       if (capEnd) hkCap(kit, frames[run.e], side, hkRailCap(d, dw), 1, HK_COLOURS.rail, ox, oz);
@@ -674,17 +697,18 @@ export function buildHighwayArrays(frames, opts) {
     }
     // Median barrier.
     const bp = hkBarrierPoints();
-    for (const face of hkProfile(bp, () => HK_COLOURS.concrete)) hkSweep(kit, frames, steps, 1, face, ox, oz);
+    for (const face of hkProfile(bp, () => HK_COLOURS.concrete)) hkSweep(kit, frames, steps, h, face, ox, oz);
     for (const cap of hkBarrierCaps()) {
-      if (capStart) hkCap(kit, frames[run.s], 1, cap, -1, HK_COLOURS.concrete, ox, oz);
-      if (capEnd) hkCap(kit, frames[run.e], 1, cap, 1, HK_COLOURS.concrete, ox, oz);
+      if (capStart) hkCap(kit, frames[run.s], h, cap, -1, HK_COLOURS.concrete, ox, oz);
+      if (capEnd) hkCap(kit, frames[run.e], h, cap, 1, HK_COLOURS.concrete, ox, oz);
     }
 
     // Noise walls over the part of their nodes that lies in this run.
     for (const wall of o.walls || []) {
-      const side = wall.side < 0 ? -1 : 1;
-      const d = side < 0 ? K.left.wall : K.right.wall;
-      const dw = side < 0 ? 0 : 2;
+      const outer = wall.side < 0;
+      const side = outer ? -h : h;
+      const d = outer ? K.left.wall : K.right.wall;
+      const dw = outer ? 0 : 2;
       let i0 = -1;
       let i1 = -1;
       for (let i = run.s; i <= run.e; i++) {
@@ -723,8 +747,8 @@ export function buildHighwayArrays(frames, opts) {
         if (Math.abs(frames[i].k - obj.node) <= 0.8) top = Math.max(top, frames[i].y + 0.01);
       }
       const p = Object.assign({}, pose, { top: top, node: obj.node });
-      if (obj.type === 'overpass') hkOverpass(kit, p, o.groundAt || null, ox, oz);
-      else if (obj.type === 'gantry') hkGantry(kit, p, !!obj.far, ox, oz);
+      if (obj.type === 'overpass') hkOverpass(kit, p, o.groundAt || null, ox, oz, h);
+      else if (obj.type === 'gantry') hkGantry(kit, p, !!obj.far, ox, oz, h);
     }
   }
   return { kit, road, runs, triangles: (kit.indices.length + road.indices.length) / 3 };

@@ -7,9 +7,12 @@
  *
  * Road model recap (see traffic-vehicles-plan.md §2): the road midline is a
  * linked list of nodes (`roadState.head/…/vehicleNode`), each with world
- * position `p`, unit lateral normal `n` ({x,z}, +n = signed-lateral +1),
+ * position `p`, unit lateral normal `n` ({x,z}, the driver's right),
  * half-width `w` and per-node lane stamps (`laneTotal`, `laneWidth`,
- * `laneDivRatio`). A vehicle's road position is (node, t) with t in [0,1)
+ * `laneDivRatio`). Lane positions here are signed lats, + toward the ego's
+ * side of the road: along -n in left-hand traffic, along +n in a right-hand
+ * guided world (`hand`, worlds-plan WP11), so lanes keep their meaning (lane
+ * +1 is the ego's) in both. A vehicle's road position is (node, t) with t in [0,1)
  * toward `node.next`; `arcFloat = node.i + t`. Longitudinal gaps are node
  * differences scaled by the measured local node pitch — precise enough for
  * car-following at the ~8 m node spacing.
@@ -19,6 +22,7 @@ class TrafficManager {
   constructor(store) {
     this.store = store;
     this.h = null; // engine handles, set by attach()
+    this.hand = 1; // 1 left-hand traffic, -1 right-hand (set by attach())
     this.assets = null;
     this.vehicles = [];
     this.nextId = 1;
@@ -43,6 +47,7 @@ class TrafficManager {
 
   attach(h) {
     this.h = h;
+    this.hand = TrafficManager.readHand(h);
     this.assets = new TrafficAssets(h);
     const cfg = this.store.get();
     const seed = (cfg.seed != null ? cfg.seed : h.sceneSeed || '') + ':traffic';
@@ -54,6 +59,22 @@ class TrafficManager {
     const V = trafficResolveThree(h.THREE).Vector3;
     this._scratch = V ? new V() : null;
     this._refreshEgoBox();
+  }
+
+  /**
+   * Traffic hand of the page: -1 when the engine's lane geometry (or, without
+   * it, WorldRoads) says right-hand traffic, else 1. Constant for a page.
+   */
+  static readHand(h) {
+    try {
+      const g = h && typeof h.laneGeometry === 'function' ? h.laneGeometry() : null;
+      if (g && (g.hand === 'left' || g.hand === 'right')) return g.hand === 'right' ? -1 : 1;
+    } catch (_e) {}
+    try {
+      const wr = typeof window !== 'undefined' ? window.WorldRoads : null;
+      if (wr && typeof wr._hand === 'function' && wr._hand() === -1) return -1;
+    } catch (_e) {}
+    return 1;
   }
 
   /** Ego box from the live vehicle; re-read each frame so a vehicle swap
@@ -149,13 +170,14 @@ class TrafficManager {
     nxx /= nl;
     nxz /= nl;
     // Signed-lat frame: everything lane-related in this file (laneCenter,
-    // egoCenterSigned, ii()'s d·s, the markings) uses positive = the ego /
-    // forward side (visually LEFT of travel). The node normal `n` points the
-    // OPPOSITE way (d·s = −(n-offset)), so a signed lat is applied along −n.
-    // Verified against ii(): a vehicle placed at n·(−1.5) projects to
-    // d·s = +1.5.
-    out.x = px - nxx * lat;
-    out.z = pz - nxz * lat;
+    // egoCenterSigned, the markings) uses positive = the ego / forward side.
+    // In left-hand traffic that is visually LEFT of travel, and the node
+    // normal `n` points the OPPOSITE way (ii()'s d·s = −(n-offset)), so a
+    // signed lat is applied along −n. Verified against ii(): a vehicle placed
+    // at n·(−1.5) projects to d·s = +1.5. In right-hand traffic (hand −1) the
+    // ego's side is +n.
+    out.x = px - nxx * lat * this.hand;
+    out.z = pz - nxz * lat * this.hand;
     // Tangent is the normal rotated: t = (nz, -nx), pointing toward node.next.
     out.tx = nxz;
     out.tz = -nxx;
@@ -248,7 +270,8 @@ class TrafficManager {
     const ego = h.ego;
     const proj = h.project(ego.position.x, ego.position.z, h.roadState.vehicleNode, false);
     if (!proj || !proj.n) return;
-    this.ego.lat = proj.d * proj.s;
+    // d·s is + to the driver's left; the signed lat is + to the ego's side.
+    this.ego.lat = proj.d * proj.s * this.hand;
     this.ego.arcFloat = proj.n.i + (proj.t || 0);
     this.ego.node = proj.n;
     // Ego facing/speed along the road direction (negative = against it).
@@ -575,11 +598,13 @@ class TrafficManager {
     lat += v.pushLat;
     // Never through a barrier: clamp inside the walls when they exist.
     // Wall distances are stored along +n (lWall on the −n side), so in the
-    // signed-lat frame (−n) lWallDist bounds POSITIVE lat and rWallDist
-    // bounds negative lat.
+    // signed-lat frame of left-hand traffic (−n) lWallDist bounds POSITIVE
+    // lat and rWallDist bounds negative lat; right-hand traffic swaps them.
     const margin = v.width / 2 + 0.2;
-    if (v.node.lWallDist != null && lat > v.node.lWallDist - margin) lat = v.node.lWallDist - margin;
-    if (v.node.rWallDist != null && lat < -(v.node.rWallDist - margin)) lat = -(v.node.rWallDist - margin);
+    const egoWall = this.hand < 0 ? v.node.rWallDist : v.node.lWallDist;
+    const farWall = this.hand < 0 ? v.node.lWallDist : v.node.rWallDist;
+    if (egoWall != null && lat > egoWall - margin) lat = egoWall - margin;
+    if (farWall != null && lat < -(farWall - margin)) lat = -(farWall - margin);
     v.lat = lat;
     const p = this._roadPoint(v.node, v.t, lat, TrafficManager._pt);
     const y = this._groundY(p.x, v.node.p.y, p.z);

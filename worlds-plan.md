@@ -1,6 +1,6 @@
 # Worlds plan — highway, suburban, urban and OpenStreetMap map worlds
 
-**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 onward not started.
+**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 onward not started.
 **Audience:** AI coding agents implementing and verifying the work packages in §6. Every claim is anchored to a file (and line where load-bearing). `D` = `src-extracted/deobfuscated.js`. Verify anchors before patching — line numbers drift.
 
 Companion docs: [`AGENTS.md`](AGENTS.md) (build pipeline, extension pattern, engine symbol map), [`API.md`](API.md) (integration API), [`docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md`](docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md) (content packs; names `wgs84` / OSM as the future extension point).
@@ -237,7 +237,7 @@ Each kind is a seeded, index-addressable generator of reference-polyline chunks 
 | Branch choice cannot be rebuilt live | `handleMidlineReset` handlers only log or throw (D:7393, 7560, 14758, 15145, 15569) | Later phase: persist the choice, reload at the junction |
 | Side streets are scenery | Terrain mesh and physics exist only along the chain | Kerbs / barriers via `lWallDist` / `rWallDist` |
 | Flat terrain in map worlds | OSM has no elevation | DEM and river carving later through S4 |
-| Left-hand traffic | §2.3 | WP11 before Ingolstadt |
+| Left-hand traffic | §2.3 | WP11 before Ingolstadt. *Done:* guided worlds take `;hand:right`; the rural road stays left-hand (Appendix N) |
 
 ---
 
@@ -326,11 +326,12 @@ Sizes are T-shirt sizes. Every WP ends with `npm run build`, the tests, and the 
 - **Acceptance:** endless highway drive; guardrails continuous; overpass every 1.2-2.5 km; autopilot holds its lane at top speed; +≤ 12 draw calls.
 - **As built:** the geometry and the seeded feature layout are pure and tested in Node (`packages/world-plan/src/hwkit.js`); `build-highway.js` holds the engine glue (road material, ground sampler, streaming layout). The highway carries 3+0 lanes. Two engine changes go with it: node wall distances from the kit (`_walls`), and an autopilot that cruises at a guided world's limit (`WR_cruiseTop`, `WR_VMAX_HOLD`, M.1).
 
-### WP11 — Right-hand traffic — **L**
+### WP11 — Right-hand traffic — **L** — done (N)
 
 - **Goal:** a handedness flag across the lanes block, marking shader, autodrive, traffic, metrics, nav apps, slot sides.
 - **Depends on:** WP5.
 - **Acceptance:** ego, traffic and API semantics mirror in a right-hand world; left-hand worlds are unchanged; pinned fingerprint unchanged.
+- **As built:** a world-level `hand` (`;hand:right`, `world.hand`), highway and test worlds only. Lane stamps keep one frame (+ toward the ego's side); a hand sign H multiplies them only where they become physical positions (`WR_hand()` in the engine, `_hand()` for traffic and the nav app, `hand` in the highway kit, N.1). The marking shader had a mirror bug of its own, fixed here for every road (N.2). Slot sides stay with WP17 (N.4).
 
 ### WP12 — OSM importer — **L**
 
@@ -1198,3 +1199,97 @@ Done on 2026-12-04, same harness as Appendix E. Seeds: `3b2f86cd` (the stored se
 - **Kit meshes cast no shadows**; the paving receives them.
 - **A `motorway` zone in a custom spec gets the whole kit**, mirrored carriageway included, even if its engine carriageway is two-way.
 - **Traffic on the highway was not driven** (as L.5). The console's 404 for `GET /null` is pre-existing (K.3).
+
+## Appendix N — WP11 results (right-hand traffic)
+
+Done on 2026-12-04, same harness as Appendix E. Seeds: `3b2f86cd` (browser) and `b4e6eba7` (the content-map seed, rural gate).
+
+### N.1 What changed
+
+- **One frame, one sign.** The node normal `n` is the driver's right. Lane stamps (`laneDivRatio`, `laneEgoRatio`) and traffic `lat` measure + toward the ego's side: −n in left-hand traffic, +n in right-hand traffic. Stamps, `stamps.js`, `LaneRoads` intent and steer tables stay in that frame and do not change with the hand. A hand sign H (+1 left-hand, −1 right-hand) multiplies a frame value only where it becomes a physical position. H is constant for a page.
+- **World config** (`src/world/registry.js`):
+  - `hand: 'left' | 'right'` (`WORLD_HANDS`), stored only when right.
+  - String form `;hand:<left|right>`, last and at most once, on any highway or test spec (`bad_spec` otherwise).
+  - The rural road refuses `right` (`bad_config`), and a map world refuses any hand (`bad_config`, checked before the map lookup), since a map will bring its own.
+  - A right-hand world's id gains `/rh` (`highway/rh`, `test:turns/rh`), its progress suffix `-rh`, and its label " (right-hand traffic)". Left-hand ids are unchanged, so existing progress keys are kept.
+  - `list().hands`.
+- **Facade** (`src/world/WorldRoads.js`):
+  - `hand()` returns `'left'` or `'right'`; the engine contract gets `_hand()`, which returns 1 or −1.
+  - `active()` and `check()` report `hand`.
+  - `_walls` and the scenery take the hand, and `scenery.features()` names walls by the driver's side.
+- **Engine** (`scripts/build-main.js`). `WR_hand()` reads `_hand()` once per page and caches it; with no guided world it is 1, so every product below is unchanged on the rural road.
+  - Autopilot target offset `adSide` and the reset pose: `WR_hand() × (trafficLaneCentred() ? −1 : autodriveSide)`.
+  - Traffic's ego target `_egoTarget` × H.
+  - Metrics lane centre `_moff = d·s − H · laneEgoRatio · w`.
+  - Marking shader: new uniform `uHand`, set from `WR_hand()` where the lane uniforms are bound. The lateral coordinate is `S = (0.5 − vUv.x) · 2 · hw · uHand` (N.2).
+  - Turn and gradient warning signs (D:7584, D:7659):
+    - the engine puts a sign on the near verge (−n), and on the far verge where the road at the sign already bends toward that side (`da < −0.1`);
+    - in a right-hand world the test becomes `da · H < −0.1`, and `WR_mirrorSign` then reflects the placement through the node's midline point, so both cases land on the mirrored side;
+    - the sign's rotation, face and pictogram are not touched.
+  - `laneResolved.hand` (`LaneRoads.resolved().hand`).
+- **Traffic** (`src/traffic/TrafficManager.js`):
+  - `TrafficManager.readHand(handles)` reads the hand at attach: `laneGeometry().hand`, else `WorldRoads._hand()`.
+  - `_roadPoint` places `lat × hand` along −n.
+  - `ego.lat` is measured × hand.
+  - The wall clamp bounds the ego side by `rWallDist` and the far side by `lWallDist` in a right-hand world.
+- **Highway kit** (`packages/world-plan/src/hwkit.js`). `buildHighwayArrays(frames, { hand })` and `highwayKitWalls(w, hand)` reflect the left-hand kit about the midline:
+  - every side sign × h, and `hkLocal` mirrors the local normal;
+  - right-hand walls are `{ left: w + 1.68, right: w + 3 }`, i.e. 6.93 / 8.25 m;
+  - gantry signs still face their own traffic;
+  - `Scenery.js` passes `hand` through.
+- **Nav app** (`src/console/apps/NavApp.js`): `navLatPoint` places lane points × H (`WorldRoads._hand()`, read once).
+- **API:**
+  - static field `world.hand` (enum `left`, `right`); given alone, it re-stages the staged or stored world with that hand;
+  - `;hand:right` in `world.spec`;
+  - `hand` in `world.check()`, `world.position()` and `telemetry.state().road`.
+  - The test console (`api-test.html`) and the world panel (`WorldPanel.js`) get a **Traffic** choice for the highway and built-in tests.
+- **Tests:**
+  - `packages/world-plan/test/hwkit.test.js` (+2): the right-hand kit is the left-hand one reflected (positions to 1e-9, normals, colours, uvs, lane params, a bend), with swapped walls; gantry signs face their traffic.
+  - `test/world/hand.test.js` (6, new): spec parsing and ids, refused hands, the right-hand highway facade (walls, mirrored features, suffix), rural and left-hand worlds at hand 1, traffic `readHand` and `_roadPoint`, and API staging and schema for `world.hand`.
+  - `api.test.js`, `synthetic.test.js`, `facade.test.js`: expect the new `hand: 'left'` fields.
+- **Bundles:** `api.js`, `console.js`, `lanes.js`, `traffic.js`, `world.js` and the main bundle are regenerated; `index.html` cache versions are bumped.
+
+### N.2 The marking shader was mirrored for asymmetric layouts
+
+The road ribbon has `uv.x` = 1 on its +n edge. The shader measured its lateral coordinate as `S = (vUv.x − 0.5) · 2 · hw`, + toward +n. The divider and lane lines, however, are laid out in the stamp frame, + toward −n in left-hand traffic. So any asymmetric two-way layout was painted mirrored. Symmetric (1+1, 2+2) and one-way layouts look the same either way, which is why this went unseen.
+
+- **Before (HEAD bundles, rural, `LaneRoads` 2+1, traffic on):** the yellow divider ran left of the car, between its two forward lanes, while oncoming traffic drove at `lat` −3, on the physical right.
+- **After:** the yellow line runs right of the car, the dashed line left of it, and an oncoming car passes right of the yellow line.
+
+The fix changes only the paint, not the geometry, so the rural pin is unaffected (N.3).
+
+### N.3 Acceptance
+
+| Criterion | Result |
+| --- | --- |
+| Ego mirrors | **Pass.** `test:turns;hand:right` with `LaneRoads` 2+1: the stamps are those of the left-hand world (`div` −0.333, `ler` 0, 3 lanes, `w` 4.5). Autopilot over nodes 10-75 holds its lane (straight: mean 0.07 m, max 0.62 m from the lane centre; R 300 m bend: max 0.61 m; S-bend: max 0.46 m; the 2- and 3-node 90° turns: −0.71 to +0.82 m), with 0 off-road frames, 0 wrong-way and no NaN. The right-hand highway puts the ego at −3.50 m (left of the midline, next to the median, now on the left) at 128 km/h |
+| Traffic mirrors | **Pass.** In the same drive, traffic's world positions measured along `n`: forward lane 1 at 0 m, lane 2 at +3 m (right), oncoming lane −1 at −3 m (left). Ten vehicles, no bad or fractional lanes. `RoadTraffic._manager.hand` −1 |
+| Markings and signs mirror | **Pass.** Screenshot at the start of `test:turns;hand:right`: yellow divider left of the car, dashed line to its right, the first bend's warning sign on the right verge, facing the car |
+| Metrics mirror | **Pass.** Right-hand highway, 2,025 samples with the ego at −3.5 m: `lateralOffset` within 0.00023 m of 0, lane half-widths 1.75 / 1.75 m |
+| API semantics | **Pass** (Node and browser). `world.check`, `world.position`, `telemetry.state().road` and `LaneRoads.resolved()` carry `hand`. `world.hand` stages through `config.set`, alone or with `world.kind`. Ids `highway/rh` and `test:turns/rh` wrote progress keys `3b2f86cd_Hills_normal_world-highway-rh_node` and `…_world-test-turns-rh_node` |
+| Left-hand worlds unchanged | **Pass** in Node: the 8 existing kit tests, `_walls` `{ left: 8.25, right: 6.93 }` and every left-hand id are unchanged, and every engine product is × 1 without a right-hand world. The left-hand highway was not re-driven in the browser |
+| Pinned fingerprint unchanged | **Pass.** Seed `b4e6eba7`, `normal`, no world: `content.map.check('synth-town-01', '2026.11')` → `{ ok: true }`, with `hand` left on the facade, `LaneRoads.resolved()` and traffic |
+| Build and tests | Full `npm run build` clean. `test:world` 131 (was 123), `test:build` 6, `test:content` 35, all pass |
+
+### N.4 Changes from the plan
+
+1. **Slot sides are not changed.** Content slots belong to maps pinned on the rural road, which stays left-hand. Map worlds bring their own slots and their own hand (WP17).
+2. **The hand is a world setting, not a lanes setting.** `LaneRoads` intent (`forward`, `backward`) already counts the ego's direction, so it is the same in both hands. Only a guided world can be right-hand: the rural road refuses it, which keeps `synth-town-01` and every rural progress key untouched.
+3. **One frame plus a sign**, instead of mirrored stamps. Stamps, the stamp test against the engine's `laneSync`, and the steer corridor are hand-free; the sign is applied at the few frame-to-world points listed in N.1.
+4. **The shader fix (N.2) applies to every road**, including rural: asymmetric `LaneRoads` layouts were painted mirrored before WP11.
+5. **The *Autodrive lane* setting is read relative to the hand.** Left is the ego's own lane, None the road centre, Right the oncoming lane, so in a right-hand world Left drives on the physical right.
+6. **The driver's seat (`vehicle.side`) does not follow the hand.** The cabin stays as the user set it.
+
+### N.5 Not verified, known limits
+
+- **The left-hand highway was not re-driven in the browser** after WP11; its kit, walls and engine products are unchanged in Node (N.3).
+- **The ego still drives the lane next to the median** in both hands: the engine's one-way lane rule puts it there (M.5). In either hand that is the overtaking lane.
+- **Warning signs are moved, not reflected.** Their pictogram still matches the bend; gantry signs carry no text (M.4), so nothing needs reflecting there.
+- **A right-hand custom spec with a `motorway` zone** gets the mirrored kit like the highway. Its engine carriageway may be two-way (M.5).
+- **Chevrons, physics and `lWallDist` / `rWallDist` are physical** and need no hand. I.5's negative `lWallDist` from `laneRestampAhead` is unchanged by WP11.
+- **The `GET /null` 404** shows on the rural road too and is pre-existing (K.3).
+
+### N.6 Harness notes
+
+- In the shim, `__t.lat()` is physical (+ = driver's right), and `__t.metricsSummary`'s expected column uses the left-hand formula. For a right-hand world, read `lateralOffset` (`mrows[i][1]`) directly.
+- Traffic positions were measured as `(group.position − node.p) · n`, independent of the manager's own `lat`.

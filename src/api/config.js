@@ -38,6 +38,8 @@ const DAY_NIGHT_SECONDS = [0, 180, 480, 900]; // qs (deobfuscated.js, day-night 
 // World kinds (src/world/registry.js WORLD_KINDS). Which of them this build can
 // load is WorldRoads' answer, not the schema's: see PromptDrive.world.list().
 const WORLD_KIND_VALUES = ['rural', 'highway', 'suburban', 'urban', 'map', 'test'];
+// Traffic hands (registry.js WORLD_HANDS): 'right' needs a highway or test world.
+const WORLD_HAND_VALUES = ['left', 'right'];
 
 /**
  * The engine refuses a seed that is empty or holds "?" or a space
@@ -110,7 +112,8 @@ const FIELDS = [
   { path: 'world.kind', type: FieldType.Enum, cls: 'static', values: WORLD_KIND_VALUES, desc: 'Kind of world: rural (native road), highway, suburban, urban, map or test. See world.list() for what this build can load.' },
   { path: 'world.test', type: FieldType.String, cls: 'static', desc: 'Built-in test table (implies world.kind "test"); see world.list().tests.' },
   { path: 'world.map', type: FieldType.String, cls: 'static', desc: 'Map world "<mapId>@<version>" (implies world.kind "map"); an unknown map answers unknown_map.' },
-  { path: 'world.spec', type: FieldType.String, cls: 'static', desc: 'Whole world as a spec string: rural, test:<name>, test:seg:<count>x<steer>,...[;lanes:...][;deco:...] or map:<mapId>@<version>. Overrides the other world.* keys.' },
+  { path: 'world.hand', type: FieldType.Enum, cls: 'static', values: WORLD_HAND_VALUES, desc: 'Traffic hand: left (default; the rural road is always left-hand traffic) or right (right-hand traffic, a highway or test world only). Ego, traffic, markings and metrics mirror.' },
+  { path: 'world.spec', type: FieldType.String, cls: 'static', desc: 'Whole world as a spec string: rural, highway, test:<name>, test:seg:<count>x<steer>,...[;lanes:...][;deco:...] or map:<mapId>@<version>; a highway or test spec may end in ;hand:right. Overrides the other world.* keys.' },
 
   // --- lanes (3.1) — delegated to window.LaneRoads, live changes clamped ±1 ---
   { path: 'lanes', type: FieldType.Object, cls: 'both', desc: 'Lane layout { forward 1-5, backward 0-5, width 2.4-3.75|null }. Live changes clamp to ±1/direction.' },

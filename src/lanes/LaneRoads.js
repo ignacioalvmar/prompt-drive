@@ -16,7 +16,9 @@
  *   LaneRoads.presets          -> [{ id, label, cfg }]
  *   LaneRoads.defaults         -> default config
  *   LaneRoads.resolved()       -> engine-published geometry, or null until set
- *                                 ({ halfWidth, laneWidth, forward, backward, ... })
+ *                                 ({ halfWidth, laneWidth, forward, backward, ...,
+ *                                 hand: 'left' | 'right', the traffic hand the
+ *                                 lane positions are measured for })
  *   LaneRoads.locked()         -> null, or { by: 'world', world } when the
  *                                 guided world this page runs stamps its own
  *                                 lanes (window.WorldRoads, worlds-plan.md

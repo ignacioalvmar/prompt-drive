@@ -366,12 +366,18 @@ PromptDrive.config.set({ 'world.kind': 'test', 'world.test': 'lanes', 'scene.see
 PromptDrive.config.apply();                       // reloads into test:lanes on seed demo7
 
 PromptDrive.config.set({ 'world.spec': 'test:seg:60x0,40x0.5,200x0' }); // whole spec, alone
+PromptDrive.config.set({ 'world.kind': 'highway', 'world.hand': 'right' }); // right-hand traffic
+PromptDrive.config.set({ 'world.hand': 'right' }); // alone: the staged (else stored) world, mirrored
 PromptDrive.config.set({ 'world.kind': 'rural' }); // back to the native road
 PromptDrive.config.set({ 'world.map': 'ingolstadt-01@2027.01' });
 // → { 'world.map': { ok:false, error:'unknown_map', message:'no map world … in this build (none ships yet) …' } }
 ```
 
 `world.test` implies `world.kind: 'test'` and `world.map` implies `'map'`.
+`world.hand` (`left` | `right`) sets the traffic hand of the world it comes
+with; given alone it re-stages the staged world, else the stored one, with
+that hand (see *Traffic hand* under [Guided worlds](#guided-worlds-preview)).
+The rural road answers `bad_config` to `right`.
 `world.spec` describes the whole world and must come alone (`bad_config`
 otherwise). On success each given key answers `{ ok, value, staged:true,
 world:'<spec>' }`, and a new world replaces any staged before. On failure
@@ -391,9 +397,9 @@ sim starts, except `position()`.
 
 | Call | Returns |
 | --- | --- |
-| `world.get()` | `{ active, stored, storedSpec, pending, error, live }`: the world this page runs (`id`, `kind`, `label`, `guided`, `nodes`, `terrain`, `lanes`, `deco`, …), the one stored for the next load and its spec, the one staged with `config.set` (spec or `null`), why a `?world=` / `?map=` was refused (or `null`), and the live drive state (`vehicleIndex`, `routeEndNode`, `routeEnded`, …). |
-| `world.list()` | What this build can load: `kinds` (with `available`), `tests` (built-in tables), `maps` (empty until map worlds ship), terrain and decoration profiles. |
-| `world.check(spec)` | Validates a spec string or config object without storing it → `{ ok, value, spec, id, guided, lanes, deco }` or the error `set` would return. |
+| `world.get()` | `{ active, stored, storedSpec, pending, error, live }`: the world this page runs (`id`, `kind`, `label`, `guided`, `hand`, `nodes`, `terrain`, `lanes`, `deco`, …), the one stored for the next load and its spec, the one staged with `config.set` (spec or `null`), why a `?world=` / `?map=` was refused (or `null`), and the live drive state (`vehicleIndex`, `routeEndNode`, `routeEnded`, …). |
+| `world.list()` | What this build can load: `kinds` (with `available`), `tests` (built-in tables), `maps` (empty until map worlds ship), `hands` (`['left', 'right']`), terrain and decoration profiles. |
+| `world.check(spec)` | Validates a spec string or config object without storing it → `{ ok, value, spec, id, guided, hand, lanes, deco }` or the error `set` would return. |
 | `world.set(spec)` | Stores the world for the next load → `{ ok, value, spec, appliesOn:'reload' }`. |
 | `world.reset()` | Stores the rural road for the next load. |
 | `world.apply()` | Same as `config.apply({ mode:'reload' })`: commits anything staged and reloads. |
@@ -407,6 +413,7 @@ the car's node and refines it along the local tangent:
 ```js
 {
   world: 'test:basic', kind: 'test',
+  hand: 'left',                 // traffic hand: 'left' | 'right'
   node: 57, t: 0.34, s: 57.34,  // route coordinate: s = node + t (10 m per node)
   x, y, z, heading,             // engine frame, metres / radians
   lateral: -1.42,               // m from the road midline, + = driver's right
@@ -417,9 +424,11 @@ the car's node and refines it along the local tangent:
 }
 ```
 
-Multi-lane roads keep left-hand traffic today, so the autopilot's usual
-`lateral` is about −1.4 m. Over a test drive `s` and `lateral` matched an
-independent projection onto the node polyline within 0.005 node and 2 cm.
+`lateral` is physical: it does not flip with the traffic hand. On a
+two-way road in left-hand traffic the autopilot's usual `lateral` is about
+−1.4 m; in a right-hand world it is about +1.4 m. Over a test drive `s` and
+`lateral` matched an independent projection onto the node polyline within
+0.005 node and 2 cm.
 
 **Query parameters.** `?world=<spec>` and `?map=<mapId>@<version>` (short for
 `?world=map:…`) choose the world for one load and are persisted, like
@@ -428,7 +437,9 @@ independent projection onto the node polyline within 0.005 node and 2 cm.
 
 **Panel.** The in-game settings sidebar has a **world** section: the world
 running now, a kind / test table / custom spec picker for the next load
-(kinds this build cannot load are greyed out), **Load world** and **Back to
+(kinds this build cannot load are greyed out), a **Traffic** choice
+(left-hand / right-hand, shown for the highway and built-in test tables;
+a custom spec takes `;hand:right` in its text), **Load world** and **Back to
 rural**.
 
 ### Engine health — `health()`
@@ -479,9 +490,10 @@ they are applied live before the reload so they also persist.
   weather,      // "clear" | "rain" | "snow" | "fog" (null off the Hills grid)
   agent,        // voice-agent interaction state (see feedback.*), when the feedback layer is loaded
   lane,         // { forward, backward } under the car, when multi-lane roads are active
-  road,         // { node, maxspeedKmh, edge, name, junction, lat, lon } — the road node under
-                // the car and its speed limit (km/h) when a guided world's lane table sets one,
-                // else null; edge / name / junction / lat / lon stay null until map worlds
+  road,         // { node, hand, maxspeedKmh, edge, name, junction, lat, lon } — the road node
+                // under the car, the traffic hand ('left' | 'right') and its speed limit (km/h)
+                // when a guided world's lane table sets one, else null; edge / name / junction /
+                // lat / lon stay null until map worlds
   traffic       // { count, lead: { gap, speed, lane, id } | null } when traffic is active —
                 // the ego's lead vehicle (bumper gap in m, speed m/s), for THW/TTC measures
 }
@@ -1055,7 +1067,8 @@ Every field addressable via `get`/`set`, with its class. **S** = static (needs
 | `world.kind` | enum | **S** | `rural`, `highway`, `test`, `map`; `suburban`, `urban` answer `kind_unavailable` until they ship. `highway` is laid out from `scene.seed` and takes no other `world.*` key. See [Worlds](#worlds--world). |
 | `world.test` | string | **S** | built-in test table (`basic`, `turns`, `loop`, `long`, `lanes`, `deco`); implies `world.kind: 'test'` |
 | `world.map` | string | **S** | `<mapId>@<version>`; implies `world.kind: 'map'`. No map world ships yet: every name answers `unknown_map`. |
-| `world.spec` | string | **S** | the whole world as a spec string (`rural`, `highway`, `test:<name>`, `test:seg:…[;lanes:…][;deco:…]`, `map:<mapId>@<version>`); give it alone |
+| `world.hand` | enum | **S** | `left` (default), `right`: the traffic hand. `right` needs a highway or test world (`bad_config` on rural). Alone, it re-stages the staged or stored world. See *Traffic hand* under [Guided worlds](#guided-worlds-preview). |
+| `world.spec` | string | **S** | the whole world as a spec string (`rural`, `highway`, `test:<name>`, `test:seg:…[;lanes:…][;deco:…]`, `map:<mapId>@<version>`; a highway or test spec may end in `;hand:right`); give it alone |
 | `lanes` | object | **S+D** | `{ forward 1–5, backward 0–5, width 2.4–3.75|null }`; live ±1/direction; `world_controlled` on a guided world with a lane table |
 | `traffic` | object | **S** | `{ enabled, density 0–16, speed 2–45 m/s, oncoming, seed }`; the stopped-vehicle event is live via [`traffic.spawnStopped`](#traffic--traffic) |
 | `wheel` | object | **D** | Steering-wheel rig `{ enabled, deviceId, axes, steering, pedals, pushToTalk, bindings }` — applies live; see [`wheel.*`](#steering-wheel--wheel) |
@@ -1296,7 +1309,9 @@ arrive later. Agents use [`PromptDrive.world.*`](#worlds--world) and the
   `;lanes:<count>x<forward>+<backward>[w<width>][v<vmax>],…` for a lane table
   (see *Lanes and speed limits*) and `;deco:<count>x<profile>,…` for a
   decoration table (see *Roadside decoration*), each at most once, in either
-  order. `&worldPose=x,z,heading` places node 0. `?world=map:<mapId>@<version>`,
+  order. Any highway or test spec may end in `;hand:right` for right-hand
+  traffic (see *Traffic hand*), e.g. `?world=highway;hand:right`.
+  `&worldPose=x,z,heading` places node 0. `?world=map:<mapId>@<version>`,
   or `?map=<mapId>@<version>` for short, names a map world; none ships yet, so
   it answers `unknown_map` (with both `?world=` and `?map=`, `?map=` is
   ignored).
@@ -1311,11 +1326,12 @@ arrive later. Agents use [`PromptDrive.world.*`](#worlds--world) and the
   also drop `?world=` and `?map=` from the address bar, so the reload is not
   overridden by the old URL. An object works too:
   `set({ kind: 'test', segments: [[60, 0], …], lanes: [[60, { forward: 1, backward: 1 }], …], deco: [[60, 'rural'], [100, 'urban']] })`.
-- **Read:** `active()` (the world this page runs: `id`, `guided`, `nodes`,
-  `pose0`, `terrain`, `lanes`, `deco`), `get()` (stored for the next load),
-  `list()` (kinds with their terrain profile, terrain profiles, decoration
-  profiles, test tables with `lanes` and `deco` flags; `synthetic` marks a
-  kind laid out from the seed), `segments()` (`null` for the highway),
+- **Read:** `active()` (the world this page runs: `id`, `guided`, `hand`,
+  `nodes`, `pose0`, `terrain`, `lanes`, `deco`), `get()` (stored for the
+  next load), `hand()` (`'left'` | `'right'`, the active world's traffic
+  hand), `list()` (kinds with their terrain profile, `hands`, terrain
+  profiles, decoration profiles, test tables with `lanes` and `deco` flags;
+  `synthetic` marks a kind laid out from the seed), `segments()` (`null` for the highway),
   `steerAt(k)`, `synth()` (the highway's generator, below; `null` otherwise),
   `lanes()` (the active lane table or `null`), `stampAt(k)`
   (node `k`'s lane stamp or `null`), `stampsLanes(world?)` (does the stored,
@@ -1338,9 +1354,10 @@ arrive later. Agents use [`PromptDrive.world.*`](#worlds--world) and the
   the road never comes back on itself. The engine road is one carriageway
   of 3 lanes of 3.5 m, all one way, at 130 km/h (36.1 m/s), with the
   `motorway` roadside and the highway kit everywhere, on `gentle` terrain;
-  it takes no table, lanes, decoration or pose (`bad_config`). The
-  autopilot drives the lane next to the median, 3.5 m right of the
-  midline, and cruises at about 128 km/h. The same seed always gives the
+  it takes no table, lanes, decoration or pose (`bad_config`), only
+  `;hand:right` (below). The autopilot drives the lane next to the median,
+  3.5 m right of the midline (left in right-hand traffic), and cruises at
+  about 128 km/h. The same seed always gives the
   same road, node for node, and the same overpasses, gantries and noise
   walls; another seed (`scene.seed`, `?seed=`, the scene menu) gives
   another one. The engine hands its seed over each time it starts a road,
@@ -1352,6 +1369,40 @@ arrive later. Agents use [`PromptDrive.world.*`](#worlds--world) and the
   `features` and `laidOutMetres` how far the layout has been drawn, and
   `corridor` the steer cache (`chunkNodes` 1,024, `cached`, `computed`,
   `hits`, `clamped`).
+- **Traffic hand:** the engine's own roads are left-hand traffic. A highway
+  or test world may instead be right-hand traffic: `;hand:right` at the end
+  of its spec, `hand: 'right'` in a config object, `world.hand: 'right'`
+  through `config.set`, or **Traffic** in the panel. The road and its
+  layout stay the same; what drives on it is mirrored:
+  - the ego's lane and the autopilot keep to the right of oncoming lanes.
+    The *Autodrive lane* setting keeps its meaning relative to the hand:
+    Left is the ego's own lane, None the road centre, Right the oncoming
+    lane, so in a right-hand world Left drives on the physical right;
+  - traffic spawns its forward lanes on the right and oncoming lanes on the
+    left, and each side keeps inside its own wall;
+  - the markings follow: the centre line between the two directions sits
+    left of the ego's lanes;
+  - turn and gradient warning signs stand on the right verge;
+  - the highway kit is the left-hand one reflected about the midline: the
+    median, its barrier and the mirrored carriageway on the driver's left,
+    the hard shoulder and guardrail on the right. `_walls` becomes
+    `{ left: w + 1.68, right: w + 3 }` (6.93 / 8.25 m on the highway) and
+    `scenery.features()` names noise walls by the driver's side;
+  - the lane-centre reading in `telemetry.metrics()` (lateral offset in the
+    ego lane) and the console's navigation app place the ego lane on the
+    right.
+
+  A right-hand world has its own id and progress key: the id gains `/rh`
+  (`highway/rh`, `test:turns/rh`), the key suffix `-rh`
+  (`_world-highway-rh_node`), and the label ends in "(right-hand traffic)".
+  A left-hand world keeps its old id. `hand: 'left'` is the default and is
+  not stored. The rural road takes no hand (`bad_config` for `right`), nor
+  will a map world, which brings its own (`bad_config` for any). In a spec,
+  `;hand:` comes last and at most once and takes `left` or `right`
+  (`bad_spec` otherwise). Unchanged: the steer table, the lane table
+  (`forward` still counts the ego's direction), `LaneRoads` intent,
+  physical readings (`lateral`, `posX`/`posZ`, `heading`), and
+  `vehicle.side`, the driver's seat, which a right-hand world does not move.
 - **Behaviour:** a steer table ends in an endless straight run-out;
   `routeEnd` fires once when the car reaches the last table node (never on
   the highway, which has no end). Saved
@@ -1430,7 +1481,8 @@ arrive later. Agents use [`PromptDrive.world.*`](#worlds--world) and the
   visual only: the car can drive over them.
 - **Highway kit:** a `motorway` zone gets a motorway around its engine
   carriageway, which it treats as one way. Distances are from the
-  carriageway edge; from the mirrored carriageway on, add its width `2w`:
+  carriageway edge; from the mirrored carriageway on, add its width `2w`.
+  In left-hand traffic (right-hand traffic swaps the sides):
 
   | Side | Cross-section |
   | --- | --- |
@@ -1444,8 +1496,8 @@ arrive later. Agents use [`PromptDrive.world.*`](#worlds--world) and the
   The first overpass is 0.6-1.1 km from the start, then one every
   1.2-2.5 km. Between two overpasses each carriageway may get a gantry and
   each side a noise wall of 0.3-1.1 km. The guardrail and the median barrier
-  stop the car: they set each node's wall distances, `w` + 3 m on the left
-  and `w` + 1.68 m on the right. Nothing else does: the shoulders count as
+  stop the car: they set each node's wall distances, `w` + 3 m on the
+  guardrail side and `w` + 1.68 m on the median side. Nothing else does: the shoulders count as
   off the road, like any verge. The kit streams in 20-node chunks of two
   meshes each, from 120 m behind the car to 880 m ahead, at most 12 draw
   calls.

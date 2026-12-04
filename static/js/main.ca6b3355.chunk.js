@@ -3348,7 +3348,7 @@
   // Global on/off for road markings; the layout itself is carried PER-NODE (see
   // laneSync / node creation) so a lane change applies to the road generated
   // ahead of the car and only becomes visible as the car drives into it.
-  const laneU = { uMarkings: { value: 1 } };
+  const laneU = { uMarkings: { value: 1 }, uHand: { value: 1 } };
   // How many midline nodes ahead of the car a lane-config change starts applying.
   // It must sit just BEYOND the road-surface / terrain / tree build frontier so
   // the new layout is built fresh — and, crucially, so the autodrive line and the
@@ -3387,6 +3387,11 @@
     const egoCenterSigned = isDefault ? 0 : (dividerOffset + laneWidth / 2);
     const egoRatio = isDefault ? 0 : (dividerRatio + 1 / total); // = egoCenterSigned / halfWidth
     laneResolved = { halfWidth, laneWidth, forward: fwd, backward: bwd, dividerOffset, egoCenterSigned, egoRatio, isDefault, total, dividerRatio };
+    try {
+      laneResolved.hand = WR_hand() < 0 ? "right" : "left";
+    } catch (laneHandErr) {
+      laneResolved.hand = "left";
+    }
     Yt = halfWidth;
     try {
       if (typeof window !== "undefined" && window.LaneRoads) window.LaneRoads._resolved = laneResolved;
@@ -3595,6 +3600,31 @@
   // Cached WR_on() for hot paths (terrain vertices, walls). Constant for a page.
   let WR_onCache = null;
   const WR_onC = () => (WR_onCache === null ? (WR_onCache = WR_on()) : WR_onCache);
+  // Traffic hand (worlds-plan WP11): 1 left-hand traffic (the engine's own,
+  // always on the rural road), -1 right-hand. Lane stamps measure positions
+  // toward the ego's side of the road; the sites that turn them into the node
+  // normal's direction (autopilot line, lane markings, warning signs, metrics)
+  // multiply by this. Constant for a page.
+  let WR_handCache = 0;
+  const WR_hand = () => {
+    if (WR_handCache === 0) {
+      let h = 1;
+      try {
+        const wr = WR_get();
+        if (WR_onC() && wr._hand && wr._hand() === -1) h = -1;
+      } catch (wrErr) {}
+      WR_handCache = h;
+    }
+    return WR_handCache;
+  };
+  // Warning signs stand on the near side of the road (the driver's left in
+  // left-hand traffic): in right-hand traffic, mirror the spot the engine
+  // chose across the node's centre point.
+  const WR_mirrorSign = (pos, node) => {
+    if (WR_hand() !== -1 || !pos || !node || !node.p) return;
+    pos.x = 2 * node.p.x - pos.x;
+    pos.z = 2 * node.p.z - pos.z;
+  };
   // Decoration (seam S5): true when the world has a decoration table, so the
   // gates below run. Constant for a page; false on the rural road.
   let WR_decoCache = null;
@@ -3857,6 +3887,10 @@
   // texture is flattened to clean asphalt first so its baked centre line is gone.
   Xt.onBeforeCompile = e => {
     e.uniforms.uMarkings = laneU.uMarkings;
+    try {
+      laneU.uHand.value = WR_hand();
+    } catch (wrErr) {}
+    e.uniforms.uHand = laneU.uHand;
     e.vertexShader = e.vertexShader.replace(
       "#include <common>",
       "#include <common>\n  attribute vec3 laneParam;\n  varying vec3 vLaneParam;\n"
@@ -3867,11 +3901,11 @@
     );
     e.fragmentShader = e.fragmentShader.replace(
       "#include <map_pars_fragment>",
-      "#include <map_pars_fragment>\n  varying vec3 vLaneParam;\n  uniform float uMarkings;\n"
+      "#include <map_pars_fragment>\n  varying vec3 vLaneParam;\n  uniform float uMarkings;\n  uniform float uHand;\n"
     );
     e.fragmentShader = e.fragmentShader.replace(
       "#include <map_fragment>",
-      "#include <map_fragment>\n\n  if(uMarkings > 0.5) {\n    float hw = max(0.5, vLaneParam.x);        // local road half-width (m)\n    float total = max(1.0, vLaneParam.y);     // lane count across the road\n    float dratio = vLaneParam.z;              // divider offset / half-width\n    float S = (vUv.x - 0.5) * 2.0 * hw;        // signed lateral position (m)\n    float laneW = 2.0 * hw / total;\n    float divOff = hw * dratio;\n    float bwd = total * (1.0 + dratio) * 0.5;  // oncoming-lane count\n    float aa = 0.05;\n    float lw = 0.10;                           // half line width (m)\n    // flatten texture to clean asphalt (removes any baked-in markings)\n    float gy = min(dot(diffuseColor.rgb, vec3(0.3333)), 0.46);\n    diffuseColor.rgb = vec3(gy);\n    float k = floor((S - divOff) / laneW + 0.5);\n    float boundary = divOff + k * laneW;\n    // same-direction lane lines: dashed (longitudinal UV drives the dash)\n    float dash = step(0.4, fract(vUv.y * 0.5));\n    // fade a lane line as it nears the carriageway edge, so a lane that grows in\n    // (or merges out) as the road widens/narrows appears/disappears smoothly\n    float edgeFade = smoothstep(hw - 0.10, hw - 0.45, abs(boundary));\n    float laneLine = 0.0;\n    if(abs(k) >= 1.0) {\n      laneLine = (1.0 - smoothstep(lw - aa, lw + aa, abs(S - boundary))) * dash * edgeFade;\n    }\n    // edge lines: solid\n    float edge = 1.0 - smoothstep(lw - aa, lw + aa, abs(abs(S) - (hw - 0.30)));\n    float white = max(laneLine, edge);\n    diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.93, 0.93, 0.93), white);\n    // opposing-traffic divider: solid yellow (only when there are oncoming lanes)\n    if(bwd > 0.5) {\n      float yellow = 1.0 - smoothstep(lw - aa, lw + aa, abs(S - divOff));\n      diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.90, 0.74, 0.20), yellow);\n    }\n  }\n"
+      "#include <map_fragment>\n\n  if(uMarkings > 0.5) {\n    float hw = max(0.5, vLaneParam.x);        // local road half-width (m)\n    float total = max(1.0, vLaneParam.y);     // lane count across the road\n    float dratio = vLaneParam.z;              // divider offset / half-width\n    float S = (0.5 - vUv.x) * 2.0 * hw * uHand; // lateral position (m), + toward the ego side\n    float laneW = 2.0 * hw / total;\n    float divOff = hw * dratio;\n    float bwd = total * (1.0 + dratio) * 0.5;  // oncoming-lane count\n    float aa = 0.05;\n    float lw = 0.10;                           // half line width (m)\n    // flatten texture to clean asphalt (removes any baked-in markings)\n    float gy = min(dot(diffuseColor.rgb, vec3(0.3333)), 0.46);\n    diffuseColor.rgb = vec3(gy);\n    float k = floor((S - divOff) / laneW + 0.5);\n    float boundary = divOff + k * laneW;\n    // same-direction lane lines: dashed (longitudinal UV drives the dash)\n    float dash = step(0.4, fract(vUv.y * 0.5));\n    // fade a lane line as it nears the carriageway edge, so a lane that grows in\n    // (or merges out) as the road widens/narrows appears/disappears smoothly\n    float edgeFade = smoothstep(hw - 0.10, hw - 0.45, abs(boundary));\n    float laneLine = 0.0;\n    if(abs(k) >= 1.0) {\n      laneLine = (1.0 - smoothstep(lw - aa, lw + aa, abs(S - boundary))) * dash * edgeFade;\n    }\n    // edge lines: solid\n    float edge = 1.0 - smoothstep(lw - aa, lw + aa, abs(abs(S) - (hw - 0.30)));\n    float white = max(laneLine, edge);\n    diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.93, 0.93, 0.93), white);\n    // opposing-traffic divider: solid yellow (only when there are oncoming lanes)\n    if(bwd > 0.5) {\n      float yellow = 1.0 - smoothstep(lw - aa, lw + aa, abs(S - divOff));\n      diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.90, 0.74, 0.20), yellow);\n    }\n  }\n"
     );
   };
   let Jt = lt.wallGenHorizon;
@@ -8346,13 +8380,14 @@
           var e;
           var t;
           var i;
-          if (this.placementNode.da < -0.1) {
+          if (this.placementNode.da * WR_hand() < -0.1) {
             s = Fa - ((e = this.placementNode.prev) === null || e === undefined || (t = e.prev) === null || t === undefined || (i = t.prev) === null || i === undefined ? undefined : i.a) || this.placementNode.a;
             this.placementPos.set(this.placementNode.p.x + this.placementNode.n.x * (this.placementNode.w + 1), this.placementNode.p.y, this.placementNode.p.z + this.placementNode.n.z * (this.placementNode.w + 1));
           } else {
             s = Fa - this.placementNode.a;
             this.placementPos.set(this.placementNode.p.x - this.placementNode.n.x * (this.placementNode.w + 1), this.placementNode.p.y, this.placementNode.p.z - this.placementNode.n.z * (this.placementNode.w + 1));
           }
+          WR_mirrorSign(this.placementPos, this.placementNode);
           if (this.turnTail.i >= this.lastSignIndex && this.turnTail.i - this.lastSignIndex < 5) {
             this.combineWithLastGradSign(this.turnTail.i, s);
           }
@@ -8421,12 +8456,13 @@
           var i;
           var s;
           e = Fa - this.placementNode.a;
-          if (this.placementNode.da < -0.1) {
+          if (this.placementNode.da * WR_hand() < -0.1) {
             this.placementPos.set(this.placementNode.p.x + this.placementNode.n.x * (this.placementNode.w + 1), this.placementNode.p.y, this.placementNode.p.z + this.placementNode.n.z * (this.placementNode.w + 1));
             e = Fa - ((t = this.placementNode.prev) === null || t === undefined || (i = t.prev) === null || i === undefined || (s = i.prev) === null || s === undefined ? undefined : s.a) || this.placementNode.a;
           } else {
             this.placementPos.set(this.placementNode.p.x - this.placementNode.n.x * (this.placementNode.w + 1), this.placementNode.p.y, this.placementNode.p.z - this.placementNode.n.z * (this.placementNode.w + 1));
           }
+          WR_mirrorSign(this.placementPos, this.placementNode);
           this.lastSignIndex = this.gradTail.i;
           this.lastSignPos.copy(this.placementPos);
           this.lastSignRot = e;
@@ -19066,7 +19102,7 @@
       if (!(_laneHalf > 0.2)) _laneHalf = Math.max(0.2, _hw - Ae.wheels.width / 2);
       // ego-lane centre derived from the local node geometry; egoRatio ramps with
       // the road so the line slides into the new lane exactly where the road does.
-      let _egoTarget = _hw * _egoRatio;
+      let _egoTarget = _hw * _egoRatio * WR_hand();
       this.roadEdgeProximity = (Yd.m.d * Yd.m.s - _egoTarget) / _laneHalf;
       if (this.roadEdgeProximity < 0) {
         this.roadEdgeProximity = Math.max(-1, Math.min(0, (this.roadEdgeProximity + 0.5) * 2));
@@ -19241,7 +19277,8 @@
       // enabled the side setting is overridden to the forward lane — "None"
       // (road centre) and "Right" (oncoming lane) would drive the autopilot
       // head-on into traffic.
-      const adSide = trafficLaneCentred() ? -1 : Fe.value.autodriveSide;
+      // Right-hand traffic: the ego's side is +n (WR_hand() -1).
+      const adSide = WR_hand() * (trafficLaneCentred() ? -1 : Fe.value.autodriveSide);
       const adOffset =
         (adNode.laneIsDefault === false && adNode.laneEgoRatio != null
           ? adNode.laneEgoRatio * adNode.w
@@ -20080,7 +20117,9 @@
                 const _lx = _ln.next && _ln.next.laneIsDefault === false && _ln.next.laneEgoRatio != null && _ln.next.laneWidth > 0 ? _ln.next : _ln;
                 const _lt = _mp.t || 0;
                 const _ler = _ln.laneEgoRatio + (_lx.laneEgoRatio - _ln.laneEgoRatio) * _lt;
-                _moff = (_mp.d * _mp.s) - _ler * _mp.w; // signed deviation from ego-lane center
+                // The stamp measures toward the ego's side (the driver's left
+                // in left-hand traffic); d * s is + to the left.
+                _moff = (_mp.d * _mp.s) - WR_hand() * _ler * _mp.w; // signed deviation from ego-lane center
                 _mhalf = (_ln.laneWidth + (_lx.laneWidth - _ln.laneWidth) * _lt) / 2; // lane half-width (center to boundary)
               } else {
                 // Default single carriageway: original behaviour. The engine
@@ -21086,7 +21125,7 @@
       // side.
       const rnOffset =
         (e.laneIsDefault === false && e.laneEgoRatio != null ? e.laneEgoRatio * e.w : Yt / 2) *
-        (trafficLaneCentred() ? -1 : Fe.value.autodriveSide);
+        WR_hand() * (trafficLaneCentred() ? -1 : Fe.value.autodriveSide);
       if (this.autodrive) {
         this.setPose(e.p.x + e.n.x * rnOffset, e.p.y, e.p.z + e.n.z * rnOffset, Math.PI / 2 - t, true);
       } else {

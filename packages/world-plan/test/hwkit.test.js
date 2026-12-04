@@ -265,6 +265,67 @@ test('gantries face their traffic; noise walls face the road', () => {
   assert.ok(left > 0 && right > 0);
 });
 
+test('right-hand traffic: the kit is the left-hand one reflected about the centre line', () => {
+  // A straight along +x at z = 0 (n = +z), so the reflection is z -> -z.
+  const frames = engineFrames([[60, 0]], 0, 40, 5.25);
+  const opts = {
+    objects: [{ type: 'overpass', node: 12 }, { type: 'gantry', node: 25 }, { type: 'gantry', node: 28, far: true }],
+    walls: [{ side: -1, from: 5, to: 30 }, { side: 1, from: 18, to: 38 }],
+    groundAt: () => -1,
+  };
+  const lh = buildHighwayArrays(frames, opts);
+  for (const hand of [-1, 'right']) {
+    const rh = buildHighwayArrays(frames, Object.assign({}, opts, { hand }));
+    for (const part of ['kit', 'road']) {
+      const a = lh[part];
+      const b = rh[part];
+      assert.equal(b.positions.length, a.positions.length, part + ' vertex count');
+      assert.equal(b.indices.length, a.indices.length, part + ' triangle count');
+      for (let i = 0; i < a.positions.length; i += 3) {
+        close(b.positions[i], a.positions[i], 1e-9, `${part} x ${i / 3}`);
+        close(b.positions[i + 1], a.positions[i + 1], 1e-9, `${part} y ${i / 3}`);
+        close(b.positions[i + 2], -a.positions[i + 2], 1e-9, `${part} z ${i / 3}`);
+        close(b.normals[i], a.normals[i], 1e-9, `${part} normal x ${i / 3}`);
+        close(b.normals[i + 2], -a.normals[i + 2], 1e-9, `${part} normal z ${i / 3}`);
+      }
+      // Same colours, uvs and lane parameters; every triangle still faces out.
+      for (const key of ['colours', 'uvs', 'lanes']) if (a[key]) assert.deepEqual(b[key], a[key], part + ' ' + key);
+      assertMesh(b, part + ' (right-hand)');
+    }
+  }
+  // 1 and 'left' are the default.
+  assert.deepEqual(buildHighwayArrays(frames, Object.assign({}, opts, { hand: 'left' })).kit.positions, lh.kit.positions);
+  assert.deepEqual(buildHighwayArrays(frames, Object.assign({}, opts, { hand: 1 })).kit.indices, lh.kit.indices);
+  // On a bend the reflection is node by node: still finite and wound outward.
+  const bend = engineFrames([[30, 0], [20, 0.12], [30, 0]], 10, 50, 5.25);
+  const rb = buildHighwayArrays(bend, Object.assign({}, opts, { hand: -1, objects: [{ type: 'overpass', node: 20 }, { type: 'gantry', node: 30 }] }));
+  assertMesh(rb.kit, 'bend kit (right-hand)');
+  assertMesh(rb.road, 'bend road (right-hand)');
+  // Collision walls: the guardrail on the right, the median barrier on the left.
+  assert.deepEqual(highwayKitWalls(5.25, -1), { left: 5.25 + 2 - 0.32, right: 8.25 });
+  assert.deepEqual(highwayKitWalls(5.25, 'right'), highwayKitWalls(5.25, -1));
+  assert.deepEqual(highwayKitWalls(5.25, 'left'), highwayKitWalls(5.25));
+});
+
+test('right-hand traffic: gantry signs still face their own traffic', () => {
+  const frames = engineFrames([[60, 0]], 0, 40, 5.25);
+  for (const far of [false, true]) {
+    const out = buildHighwayArrays(frames, { hand: -1, objects: [{ type: 'gantry', node: 20, far }] });
+    let n = 0;
+    for (let i = 0; i < out.kit.colours.length / 3; i++) {
+      const c = vec(out.kit.colours, i);
+      if (!(c[2] > 0.4 && c[0] < 0.1)) continue;
+      n++;
+      const nn = vec(out.kit.normals, i);
+      assert.ok(far ? nn[0] > 0.99 : nn[0] < -0.99, 'sign faces ' + (far ? '+x' : '-x'));
+      // Over the ego carriageway (z in [-w, w]) or the far one (z < -w - 4).
+      const p = vec(out.kit.positions, i);
+      assert.ok(far ? p[2] < -5.25 - 4 + 1e-9 : Math.abs(p[2]) <= 5.25 + 1e-9, 'sign over its carriageway: z ' + p[2]);
+    }
+    assert.ok(n >= 8);
+  }
+});
+
 test('only frames of a highway kit get it; a kit change closes the run with caps', () => {
   const frames = engineFrames([[60, 0]], 0, 30, 5.25);
   for (const f of frames) if (f.k >= 20) f.kit = null;

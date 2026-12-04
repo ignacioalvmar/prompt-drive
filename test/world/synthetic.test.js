@@ -62,7 +62,7 @@ test('?world=highway selects the endless synthetic highway and persists it', () 
   assert.match(a.label, /^Highway/);
   delete a.label;
   assert.deepEqual(a, {
-    id: 'highway', kind: 'highway', spec: 'highway', guided: true, nodes: null, pose0: null, suffix: '_world-highway', terrain: 'gentle', lanes: true, deco: true,
+    id: 'highway', kind: 'highway', spec: 'highway', guided: true, hand: 'left', nodes: null, pose0: null, suffix: '_world-highway', terrain: 'gentle', lanes: true, deco: true,
   });
   assert.equal(WR._on(), true);
   assert.equal(WR._suffix(), '_world-highway');
@@ -192,7 +192,7 @@ test('rural and test worlds have no generator', () => {
 test('the highway takes no table, lanes, decoration or pose', () => {
   const { WR } = load();
   const ok = host(WR.check('highway'));
-  assert.deepEqual(ok, { ok: true, value: { kind: 'highway' }, spec: 'highway', id: 'highway', suffix: '_world-highway', guided: true, lanes: true, deco: true });
+  assert.deepEqual(ok, { ok: true, value: { kind: 'highway' }, spec: 'highway', id: 'highway', suffix: '_world-highway', guided: true, hand: 'left', lanes: true, deco: true });
   for (const bad of [{ kind: 'highway', test: 'basic' }, { kind: 'highway', segments: [[10, 0]] }, { kind: 'highway', lanes: [[1, { forward: 1, backward: 1 }]] }, { kind: 'highway', deco: [[1, 'urban']] }, { kind: 'highway', pose: { x: 0, z: 0, heading: 0 } }]) {
     assert.equal(WR.check(bad).code, 'bad_config', JSON.stringify(bad));
   }

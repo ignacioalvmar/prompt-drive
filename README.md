@@ -161,7 +161,10 @@ integration map are in
   concrete-barrier median separates it from the mirrored carriageway. Overpasses come every
   1.2-2.5 km, with sign gantries and noise walls in between. The guardrails and the median
   barrier stop the car, and the autopilot cruises its lane at about 128 km/h. The same seed
-  always gives the same highway. The **world** section of the settings
+  always gives the same highway. The highway and the test worlds can also run
+  **right-hand traffic** (`?world=highway;hand:right`, or **Traffic** in the world section):
+  the ego, the autopilot, traffic, the lane markings, warning signs and the highway kit are
+  mirrored, on the same road. The rural road stays left-hand traffic. The **world** section of the settings
   sidebar shows the world running now and loads another one (the highway, a test table or
   a custom spec) or goes back to the rural road; agents use `PromptDrive.world.*` and the
   `world.*` config keys ([`API.md`](API.md#worlds--world)).

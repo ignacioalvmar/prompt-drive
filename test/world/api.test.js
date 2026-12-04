@@ -231,7 +231,8 @@ test('world.position() gives the route coordinate and signed lateral offset', ()
   assert.ok(Math.abs(q.lateral + 0.7) < 1e-9);
   // Telemetry carries the road under the car with its speed limit.
   const t = host(page.PD.telemetry.state());
-  assert.deepEqual(t.road, { node: 5, edge: null, name: null, maxspeedKmh: 50, junction: null, lat: null, lon: null });
+  assert.deepEqual(t.road, { node: 5, hand: 'left', edge: null, name: null, maxspeedKmh: 50, junction: null, lat: null, lon: null });
+  assert.equal(p.value.hand, 'left');
   road.vehicleNode = road.nodes[6];
   assert.equal(host(page.PD.telemetry.state()).road.maxspeedKmh, null);
 });

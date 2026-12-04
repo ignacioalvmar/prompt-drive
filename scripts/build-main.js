@@ -302,7 +302,9 @@ src = replaceOnce(
                 const _lx = _ln.next && _ln.next.laneIsDefault === false && _ln.next.laneEgoRatio != null && _ln.next.laneWidth > 0 ? _ln.next : _ln;
                 const _lt = _mp.t || 0;
                 const _ler = _ln.laneEgoRatio + (_lx.laneEgoRatio - _ln.laneEgoRatio) * _lt;
-                _moff = (_mp.d * _mp.s) - _ler * _mp.w; // signed deviation from ego-lane center
+                // The stamp measures toward the ego's side (the driver's left
+                // in left-hand traffic); d * s is + to the left.
+                _moff = (_mp.d * _mp.s) - WR_hand() * _ler * _mp.w; // signed deviation from ego-lane center
                 _mhalf = (_ln.laneWidth + (_lx.laneWidth - _ln.laneWidth) * _lt) / 2; // lane half-width (center to boundary)
               } else {
                 // Default single carriageway: original behaviour. The engine
@@ -1617,6 +1619,31 @@ src = replaceOnce(
   // Cached WR_on() for hot paths (terrain vertices, walls). Constant for a page.
   let WR_onCache = null;
   const WR_onC = () => (WR_onCache === null ? (WR_onCache = WR_on()) : WR_onCache);
+  // Traffic hand (worlds-plan WP11): 1 left-hand traffic (the engine's own,
+  // always on the rural road), -1 right-hand. Lane stamps measure positions
+  // toward the ego's side of the road; the sites that turn them into the node
+  // normal's direction (autopilot line, lane markings, warning signs, metrics)
+  // multiply by this. Constant for a page.
+  let WR_handCache = 0;
+  const WR_hand = () => {
+    if (WR_handCache === 0) {
+      let h = 1;
+      try {
+        const wr = WR_get();
+        if (WR_onC() && wr._hand && wr._hand() === -1) h = -1;
+      } catch (wrErr) {}
+      WR_handCache = h;
+    }
+    return WR_handCache;
+  };
+  // Warning signs stand on the near side of the road (the driver's left in
+  // left-hand traffic): in right-hand traffic, mirror the spot the engine
+  // chose across the node's centre point.
+  const WR_mirrorSign = (pos, node) => {
+    if (WR_hand() !== -1 || !pos || !node || !node.p) return;
+    pos.x = 2 * node.p.x - pos.x;
+    pos.z = 2 * node.p.z - pos.z;
+  };
   // Decoration (seam S5): true when the world has a decoration table, so the
   // gates below run. Constant for a page; false on the rural road.
   let WR_decoCache = null;
@@ -2378,6 +2405,131 @@ src = replaceOnce(
         i.w += WR_apron(i);
       }`,
   'WorldRoads terrain apron',
+);
+
+// ---------------------------------------------------------------------------
+// Traffic hand (worlds-plan WP11). The lane stamps (laneDivRatio,
+// laneEgoRatio) measure positions toward the ego's side of the road. The
+// engine is left-hand traffic: the ego's side is the driver's left, the -n
+// side of the node normal. In a right-hand world (WorldRoads._hand() === -1)
+// it is the +n side, so every site that turns a stamp into a position along
+// n multiplies by WR_hand(). On the rural road WR_hand() is 1 and nothing
+// changes, except that the lane markings now follow the stamps' side (see
+// the shader patch).
+// ---------------------------------------------------------------------------
+
+// --- Patch (WP11): hand uniform of the lane-marking shader. ---
+src = replaceOnce(
+  src,
+  `  const laneU = { uMarkings: { value: 1 } };`,
+  `  const laneU = { uMarkings: { value: 1 }, uHand: { value: 1 } };`,
+  'WorldRoads hand uniform',
+);
+src = replaceOnce(
+  src,
+  `    e.uniforms.uMarkings = laneU.uMarkings;`,
+  `    e.uniforms.uMarkings = laneU.uMarkings;
+    try {
+      laneU.uHand.value = WR_hand();
+    } catch (wrErr) {}
+    e.uniforms.uHand = laneU.uHand;`,
+  'WorldRoads hand uniform bind',
+);
+// The shader's source is a JS string with escaped newlines ('\\n' below).
+src = replaceOnce(
+  src,
+  'varying vec3 vLaneParam;\\n  uniform float uMarkings;\\n',
+  'varying vec3 vLaneParam;\\n  uniform float uMarkings;\\n  uniform float uHand;\\n',
+  'WorldRoads hand uniform declaration',
+);
+// --- Patch (WP11): the markings' lateral axis points to the ego's side, as
+// the stamps do. The ribbon's uv.x is 1 on the +n edge, so the engine's
+// (vUv.x - 0.5) ran the other way: an asymmetric two-way layout (2+1, 3+2)
+// had its divider and lane lines mirrored about the centre line, the yellow
+// line on the ego's side of where the lanes really split. Symmetric and
+// one-way layouts look the same either way. ---
+src = replaceOnce(
+  src,
+  'float S = (vUv.x - 0.5) * 2.0 * hw;        // signed lateral position (m)',
+  'float S = (0.5 - vUv.x) * 2.0 * hw * uHand; // lateral position (m), + toward the ego side',
+  'WorldRoads hand markings axis',
+);
+
+// --- Patch (WP11): the autopilot's lane line and the reset pose. The side
+// setting (Left / None / Right) is relative to the traffic hand: "Left", the
+// default, keeps to the ego's side in both. ---
+src = replaceOnce(
+  src,
+  `      const adSide = trafficLaneCentred() ? -1 : Fe.value.autodriveSide;`,
+  `      // Right-hand traffic: the ego's side is +n (WR_hand() -1).
+      const adSide = WR_hand() * (trafficLaneCentred() ? -1 : Fe.value.autodriveSide);`,
+  'WorldRoads hand autopilot line',
+);
+src = replaceOnce(
+  src,
+  `        (trafficLaneCentred() ? -1 : Fe.value.autodriveSide);`,
+  `        WR_hand() * (trafficLaneCentred() ? -1 : Fe.value.autodriveSide);`,
+  'WorldRoads hand reset pose',
+);
+// d * s is + to the driver's left; the ego lane centre lies on the right in
+// right-hand traffic.
+src = replaceOnce(
+  src,
+  `      let _egoTarget = _hw * _egoRatio;`,
+  `      let _egoTarget = _hw * _egoRatio * WR_hand();`,
+  'WorldRoads hand autopilot proximity',
+);
+
+// --- Patch (WP11): turn and gradient warning signs on the near side. The
+// engine puts them on the left (-n) and, where the road bends one way, on the
+// right; in right-hand traffic the test and the spot are mirrored. ---
+src = replaceOnce(
+  src,
+  `          if (this.placementNode.da < -0.1) {
+            s = Fa - ((e = this.placementNode.prev)`,
+  `          if (this.placementNode.da * WR_hand() < -0.1) {
+            s = Fa - ((e = this.placementNode.prev)`,
+  'WorldRoads hand turn sign side',
+);
+src = replaceOnce(
+  src,
+  `          }
+          if (this.turnTail.i >= this.lastSignIndex && this.turnTail.i - this.lastSignIndex < 5) {`,
+  `          }
+          WR_mirrorSign(this.placementPos, this.placementNode);
+          if (this.turnTail.i >= this.lastSignIndex && this.turnTail.i - this.lastSignIndex < 5) {`,
+  'WorldRoads hand turn sign mirror',
+);
+src = replaceOnce(
+  src,
+  `          e = Fa - this.placementNode.a;
+          if (this.placementNode.da < -0.1) {`,
+  `          e = Fa - this.placementNode.a;
+          if (this.placementNode.da * WR_hand() < -0.1) {`,
+  'WorldRoads hand gradient sign side',
+);
+src = replaceOnce(
+  src,
+  `          }
+          this.lastSignIndex = this.gradTail.i;`,
+  `          }
+          WR_mirrorSign(this.placementPos, this.placementNode);
+          this.lastSignIndex = this.gradTail.i;`,
+  'WorldRoads hand gradient sign mirror',
+);
+
+// --- Patch (WP11): publish the hand with the resolved lane geometry
+// (LaneRoads.resolved(), traffic's laneGeometry()). ---
+src = replaceOnce(
+  src,
+  `    laneResolved = { halfWidth, laneWidth, forward: fwd, backward: bwd, dividerOffset, egoCenterSigned, egoRatio, isDefault, total, dividerRatio };`,
+  `    laneResolved = { halfWidth, laneWidth, forward: fwd, backward: bwd, dividerOffset, egoCenterSigned, egoRatio, isDefault, total, dividerRatio };
+    try {
+      laneResolved.hand = WR_hand() < 0 ? "right" : "left";
+    } catch (laneHandErr) {
+      laneResolved.hand = "left";
+    }`,
+  'WorldRoads hand lane geometry',
 );
 
 fs.writeFileSync(outPath, src);

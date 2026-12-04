@@ -59,9 +59,12 @@ class WorldScenery {
    * (createHighwayFeatures) for the current seed, or null.
    * opts.featuresKey(): a string that changes when that layout does (the
    * seed); chunks built with another key are rebuilt.
+   * opts.hand: 1 (default) or -1 for right-hand traffic, which reflects the
+   * highway kit's cross-section (kerbs and sidewalks are symmetric).
    */
   constructor(opts) {
     const o = opts || {};
+    this.hand = o.hand === -1 ? -1 : 1;
     this.kitAt = typeof o.kitAt === 'function' ? o.kitAt : () => null;
     this.features = typeof o.features === 'function' ? o.features : () => null;
     this.featuresKey = typeof o.featuresKey === 'function' ? o.featuresKey : () => '';
@@ -297,6 +300,7 @@ class WorldScenery {
     if (frames.some((f) => f.kit && f.kit.highway)) {
       pieces = scHighwayPieces(this.features(), j0, j1);
       hw = buildHighwayArrays(frames, Object.assign({}, caps, {
+        hand: this.hand,
         objects: pieces.objects,
         walls: pieces.walls,
         groundAt: scGroundSampler(this.h && this.h.world),

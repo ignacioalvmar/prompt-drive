@@ -147,22 +147,35 @@ class WorldPanel {
     this.specIn = wpEl('input');
     this.specIn.type = 'text';
     this.specIn.spellcheck = false;
-    this.specIn.placeholder = 'test:seg:40x0,3x-1.13;lanes:20x1+1';
+    this.specIn.placeholder = 'test:seg:40x0,3x-1.13;lanes:20x1+1;hand:right';
     this.specRow.appendChild(this.specIn);
 
+    // Traffic hand (WP11) of a highway or built-in test world; a custom spec
+    // says it itself (;hand:right).
+    this.handRow = wpEl('label', 'pd-wrow');
+    this.handRow.appendChild(wpEl('span', null, 'Traffic'));
+    this.handSel = wpEl('select');
+    for (const [value, text] of [['left', 'left-hand'], ['right', 'right-hand']]) {
+      const o = wpEl('option', null, text);
+      o.value = value;
+      this.handSel.appendChild(o);
+    }
+    this.handRow.appendChild(this.handSel);
+
     this.err = wpEl('div', 'pd-werr');
-    this.content.append(this.kindRow, this.testRow, this.specRow, this.err);
+    this.content.append(this.kindRow, this.testRow, this.specRow, this.handRow, this.err);
 
     const stop = (fn) => (e) => {
       e.stopPropagation();
       fn();
     };
-    for (const ctl of [this.kindSel, this.testSel, this.specIn]) {
+    for (const ctl of [this.kindSel, this.testSel, this.specIn, this.handSel]) {
       ctl.addEventListener('click', (e) => e.stopPropagation());
     }
     this.kindSel.addEventListener('change', () => this._render());
     this.testSel.addEventListener('change', () => this._render());
     this.specIn.addEventListener('input', () => this._render());
+    this.handSel.addEventListener('change', () => this._render());
 
     const btns = wpEl('div', 'pd-wbtns');
     this.loadBtn = wpEl('button', 'apply', 'Load world');
@@ -182,6 +195,7 @@ class WorldPanel {
     const cfg = this.wr.get();
     const spec = this.wr.spec() || 'rural';
     this.kindSel.value = cfg.kind;
+    this.handSel.value = cfg.hand === 'right' ? 'right' : 'left';
     if (cfg.kind === 'test') {
       const builtin = cfg.test && !cfg.pose ? 'test:' + cfg.test : null;
       this.testSel.value = builtin || WP_CUSTOM;
@@ -192,10 +206,17 @@ class WorldPanel {
   /** The world the form describes: a spec string, or null with no input yet. */
   _formSpec() {
     const kind = this.kindSel.value;
-    if (kind !== 'test') return kind;
-    if (this.testSel.value !== WP_CUSTOM) return this.testSel.value;
+    const hand = this._handShown() && this.handSel.value === 'right' ? ';hand:right' : '';
+    if (kind !== 'test') return kind + hand;
+    if (this.testSel.value !== WP_CUSTOM) return this.testSel.value + hand;
     const text = this.specIn.value.trim();
     return text || null;
+  }
+
+  /** Whether the form offers a traffic hand: a highway or a built-in test table. */
+  _handShown() {
+    const kind = this.kindSel.value;
+    return kind === 'highway' || (kind === 'test' && this.testSel.value !== WP_CUSTOM);
   }
 
   _load() {
@@ -247,6 +268,7 @@ class WorldPanel {
       a.terrain ? a.terrain + ' terrain' : null,
       a.lanes ? 'own lanes' : null,
       a.deco ? 'own roadside' : null,
+      a.hand === 'right' ? 'right-hand traffic' : null,
     ].filter(Boolean);
     this.now.innerHTML =
       wpEsc(a.guided ? a.spec : 'Rural (native road)') +
@@ -257,6 +279,7 @@ class WorldPanel {
     const isCustom = isTest && this.testSel.value === WP_CUSTOM;
     this.testRow.classList.toggle('hidden', !isTest);
     this.specRow.classList.toggle('hidden', !isCustom);
+    this.handRow.classList.toggle('hidden', !this._handShown());
 
     const spec = this._formSpec();
     const res = spec ? this.wr.check(spec) : null;

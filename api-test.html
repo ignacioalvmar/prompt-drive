@@ -152,6 +152,8 @@
             <select id="s-world-test"><option>basic</option><option>turns</option><option>loop</option><option>long</option><option>lanes</option><option>deco</option></select></div>
           <div class="row" id="s-world-spec-row" style="display:none"><label id="s-world-spec-label">Spec</label>
             <input type="text" id="s-world-spec" spellcheck="false" /></div>
+          <div class="row" id="s-world-hand-row" style="display:none"><label>Traffic</label>
+            <select id="s-world-hand"><option value="left">Left-hand (default)</option><option value="right">Right-hand</option></select></div>
           <div class="btnrow">
             <button data-call="loadMap" class="go">Load map now</button>
             <button data-call="recover" class="danger" title="Stored rural world, Hills, normal road, a new random seed, start node 0">Recover</button>
@@ -1140,8 +1142,11 @@
   function collectWorld() {
     const w = val('s-world');
     const text = val('s-world-spec').trim();
-    if (w === 'rural' || w === 'highway' || w === 'suburban' || w === 'urban') return { 'world.kind': w };
-    if (w === 'test') return { 'world.test': val('s-world-test') };
+    // Right-hand traffic needs a guided highway or test world.
+    const hand = val('s-world-hand') === 'right' ? { 'world.hand': 'right' } : {};
+    if (w === 'rural') return { 'world.kind': w };
+    if (w === 'highway' || w === 'suburban' || w === 'urban') return Object.assign({ 'world.kind': w }, hand);
+    if (w === 'test') return Object.assign({ 'world.test': val('s-world-test') }, hand);
     if (w === 'spec') return { 'world.spec': text };
     if (w === 'map') return { 'world.map': text.replace(/^map:/, '') };
     return {};
@@ -1164,14 +1169,16 @@
     const w = val('s-world');
     document.getElementById('s-world-test-row').style.display = w === 'test' ? '' : 'none';
     document.getElementById('s-world-spec-row').style.display = w === 'spec' || w === 'map' ? '' : 'none';
+    document.getElementById('s-world-hand-row').style.display = w === 'highway' || w === 'test' ? '' : 'none';
     document.getElementById('s-world-spec-label').textContent = w === 'map' ? 'Map' : 'Spec';
     document.getElementById('s-world-spec').placeholder = w === 'map'
       ? '<mapId>@<version>, e.g. ingolstadt-01@2027.01'
-      : 'test:seg:40x0,3x-1.13;lanes:20x1+1;deco:20xurban';
+      : 'test:seg:40x0,3x-1.13;lanes:20x1+1;deco:20xurban;hand:right';
   }
   function renderWorldNow(a) {
     if (!a) return;
-    const extras = [a.terrain ? a.terrain + ' terrain' : null, a.lanes ? 'own lanes' : null, a.deco ? 'own roadside' : null].filter(Boolean);
+    const extras = [a.terrain ? a.terrain + ' terrain' : null, a.lanes ? 'own lanes' : null, a.deco ? 'own roadside' : null,
+      a.hand === 'right' ? 'right-hand traffic' : null].filter(Boolean);
     document.getElementById('s-world-now').textContent = 'Current world: ' + (a.guided ? a.spec + ' — ' + a.label : 'rural (native road)') +
       (extras.length ? ' · ' + extras.join(', ') : '');
   }

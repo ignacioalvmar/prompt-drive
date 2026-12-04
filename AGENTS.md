@@ -106,6 +106,20 @@ the kit in a Lambert material and its paving in the engine's own road material
 median barrier set `node.lWallDist` / `rWallDist` through the `_walls(k, w)`
 seam in `WR_stamp`. While a guided world sets a limit above the autopilot's
 native target, `WR_cruiseTop` / `WR_VMAX_HOLD` let it cruise at that limit.
+**Traffic hand** (worlds-plan WP11, Appendix N): node normal `n` is the
+driver's right, and the lane stamps (`laneDivRatio`, `laneEgoRatio`, traffic
+`lat`) measure + toward the ego's side, which is −n in left-hand traffic (the
+engine's own) and +n in a right-hand world (`;hand:right`, highway and test
+only). Keep stamps in that frame and multiply by the hand sign H (+1 / −1)
+only where a frame value becomes a physical position: `WR_hand()` in the
+engine patches (autopilot `adSide`, reset pose, `_egoTarget`, metrics
+`_moff`, shader uniform `uHand`, warning-sign side and `WR_mirrorSign`),
+`WorldRoads._hand()` read once by `TrafficManager.readHand` and the nav app,
+and `hand` in `buildHighwayArrays` / `highwayKitWalls`, which reflect the
+kit about the midline. `stamps.js`, `LaneRoads` intent and the steer table
+do not change with the hand. A right-hand world gets id `/rh` and progress
+suffix `-rh`; a left-hand world keeps its old id, so the rural path and
+`synth-town-01` stay untouched.
 A synthetic kind (`highway`) has no table: `WorldRoads` builds its steers
 from the scene seed with `packages/world-plan/src/synth/` (seeded integer
 PRNG, curvature profile, highway rules) and `corridor/steer.js` (quantised

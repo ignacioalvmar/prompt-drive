@@ -848,6 +848,12 @@ function kitFanFlip(positions, base, nx, nz) {
 // w). Offsets on the right from the mirrored carriageway on add its width, 2w
 // (the `dw: 2` of a profile point). Heights are metres above the road surface.
 //
+// Right-hand traffic (WP11, opts.hand -1): the ego drives the lane next to
+// the -n edge, so the whole cross-section is reflected about the centre line,
+// node by node: "left" and "right" below then read "outer" and "median" side,
+// on the driver's right and left. Along the road nothing changes, so gantry
+// signs still face the traffic of their carriageway.
+//
 // This file is bundled into static/js/world.js as is: keep it free of imports.
 
 /** Bump when the kit's geometry or the features a seed gets change. */
@@ -958,12 +964,21 @@ function highwayKitApron(w) {
   return Math.round((o.right.outer - w + HIGHWAY_KIT.apronMargin) * 1000) / 1000;
 }
 
+/** Traffic hand as a sign: -1 for right-hand traffic (-1 or 'right'), else 1. */
+function hkHand(hand) {
+  return hand === -1 || hand === 'right' ? -1 : 1;
+}
+
 /**
- * Collision distances from the centre line ({ left, right }, metres): the
- * guardrail face on the left, the foot of the median barrier on the right.
+ * Collision distances from the centre line ({ left, right }, metres, the
+ * driver's left and right): the guardrail face on the outer side, the foot of
+ * the median barrier on the other. hand: 1 / 'left' (default) puts the
+ * guardrail on the left, -1 / 'right' on the right.
  */
-function highwayKitWalls(w) {
-  return { left: w + HIGHWAY_KIT.left.rail, right: w + HIGHWAY_KIT.right.barrier - HIGHWAY_KIT.barrier[0][0] };
+function highwayKitWalls(w, hand) {
+  const rail = w + HIGHWAY_KIT.left.rail;
+  const barrier = w + HIGHWAY_KIT.right.barrier - HIGHWAY_KIT.barrier[0][0];
+  return hkHand(hand) < 0 ? { left: barrier, right: rail } : { left: rail, right: barrier };
 }
 
 // --- features ------------------------------------------------------------------
@@ -1166,15 +1181,18 @@ function hkFrameBox(m, f, side, d0, d1, dw, y0, y1, half, colour, ox, oz) {
 
 /**
  * Local frame of a node pose { x, y, z, nx, nz }: u along the road (forward
- * is (nz, -nx)), v along +n from the centre line, y absolute.
+ * is (nz, -nx)), v from the centre line toward the median (along +n, or -n
+ * for h -1), y absolute.
  */
-function hkLocal(pose, ox, oz) {
+function hkLocal(pose, ox, oz, h) {
   const tx = pose.nz;
   const tz = -pose.nx;
+  const nx = h * pose.nx;
+  const nz = h * pose.nz;
   return {
-    at: (u, v, y) => [pose.x - ox + tx * u + pose.nx * v, y, pose.z - oz + tz * u + pose.nz * v],
+    at: (u, v, y) => [pose.x - ox + tx * u + nx * v, y, pose.z - oz + tz * u + nz * v],
     t: [tx, 0, tz],
-    n: [pose.nx, 0, pose.nz],
+    n: [nx, 0, nz],
   };
 }
 
@@ -1312,11 +1330,11 @@ function hkRoadStrip(r, frames, i0, i1, side, p0, p1, marked, kBase, ox, oz) {
 
 // --- placed pieces ---------------------------------------------------------------
 
-function hkOverpass(m, pose, groundAt, ox, oz) {
+function hkOverpass(m, pose, groundAt, ox, oz, h) {
   const O = HIGHWAY_KIT.overpass;
   const W = HIGHWAY_KIT.wall;
   const off = highwayKitOffsets(pose.w);
-  const L = hkLocal(pose, ox, oz);
+  const L = hkLocal(pose, ox, oz, h);
   const yU = pose.top + O.clearance;
   const yT = yU + O.deck;
   // Abutment faces toward the road, behind the noise walls.
@@ -1405,11 +1423,11 @@ function hkSign(m, L, node, index, uFace, facing, vc, pose) {
   }
 }
 
-function hkGantry(m, pose, far, ox, oz) {
+function hkGantry(m, pose, far, ox, oz, h) {
   const G = HIGHWAY_KIT.gantry;
   const C = HK_COLOURS;
   const off = highwayKitOffsets(pose.w);
-  const L = hkLocal(pose, ox, oz);
+  const L = hkLocal(pose, ox, oz, h);
   // Posts: behind the left guardrail and in the median for the engine's
   // carriageway; in the median and behind the far guardrail for the other.
   const vA = far ? off.right.barrier : -(pose.w + G.leftPost);
@@ -1438,7 +1456,10 @@ function hkGantry(m, pose, far, ox, oz) {
  *   (node index + sample / 10). Frames whose kit has `highway` get the kit;
  *   the last frame closes the stretch.
  * opts: { originX, originZ, capStart, capEnd,
- *   walls: [{ side, from, to }]  noise walls (whole nodes),
+ *   hand: 1 / 'left' (default) or -1 / 'right': right-hand traffic reflects
+ *     the cross-section about the centre line (see the header),
+ *   walls: [{ side, from, to }]  noise walls (whole nodes; side -1 the
+ *     ego's outer side, 1 beyond the far carriageway),
  *   objects: [{ type: 'overpass' | 'gantry', far, node, pose }]  with pose
  *     { x, y, z, nx, nz, w, top, node } of the node (top: the highest road
  *     surface under the piece),
@@ -1453,6 +1474,8 @@ function buildHighwayArrays(frames, opts) {
   const o = opts || {};
   const ox = o.originX || 0;
   const oz = o.originZ || 0;
+  // Every side below is the side in left-hand traffic; times h, the side of n.
+  const h = hkHand(o.hand);
   const kit = hkMesh();
   const road = { positions: [], normals: [], uvs: [], lanes: [], indices: [] };
   const runs = [];
@@ -1474,16 +1497,16 @@ function buildHighwayArrays(frames, opts) {
   for (let r = 0; r < runs.length; r++) {
     const run = runs[r];
     // Paving and the mirrored carriageway.
-    hkRoadStrip(road, frames, run.s, run.e, -1, { d: 0 }, { d: K.left.shoulder }, false, kBase, ox, oz);
-    hkRoadStrip(road, frames, run.s, run.e, 1, { d: 0 }, { d: K.right.far }, false, kBase, ox, oz);
-    hkRoadStrip(road, frames, run.s, run.e, 1, { d: K.right.far }, { d: K.right.far, dw: 2 }, true, kBase, ox, oz);
-    hkRoadStrip(road, frames, run.s, run.e, 1, { d: K.right.far, dw: 2 }, { d: K.right.farShoulder, dw: 2 }, false, kBase, ox, oz);
+    hkRoadStrip(road, frames, run.s, run.e, -h, { d: 0 }, { d: K.left.shoulder }, false, kBase, ox, oz);
+    hkRoadStrip(road, frames, run.s, run.e, h, { d: 0 }, { d: K.right.far }, false, kBase, ox, oz);
+    hkRoadStrip(road, frames, run.s, run.e, h, { d: K.right.far }, { d: K.right.far, dw: 2 }, true, kBase, ox, oz);
+    hkRoadStrip(road, frames, run.s, run.e, h, { d: K.right.far, dw: 2 }, { d: K.right.farShoulder, dw: 2 }, false, kBase, ox, oz);
 
     const steps = hkSteps(run.s, run.e, stride);
     const capStart = run.s > 0 || o.capStart !== false;
     const capEnd = run.e < n - 1 || o.capEnd !== false;
     // Guardrails: left, and beyond the mirrored carriageway.
-    for (const [side, d, dw] of [[-1, K.left.rail, 0], [1, K.right.rail, 2]]) {
+    for (const [side, d, dw] of [[-h, K.left.rail, 0], [h, K.right.rail, 2]]) {
       for (const face of hkRailFaces(d, dw)) hkSweep(kit, frames, steps, side, face, ox, oz);
       if (capStart) hkCap(kit, frames[run.s], side, hkRailCap(d, dw), -1, HK_COLOURS.rail, ox, oz);
       if (capEnd) hkCap(kit, frames[run.e], side, hkRailCap(d, dw), 1, HK_COLOURS.rail, ox, oz);
@@ -1497,17 +1520,18 @@ function buildHighwayArrays(frames, opts) {
     }
     // Median barrier.
     const bp = hkBarrierPoints();
-    for (const face of hkProfile(bp, () => HK_COLOURS.concrete)) hkSweep(kit, frames, steps, 1, face, ox, oz);
+    for (const face of hkProfile(bp, () => HK_COLOURS.concrete)) hkSweep(kit, frames, steps, h, face, ox, oz);
     for (const cap of hkBarrierCaps()) {
-      if (capStart) hkCap(kit, frames[run.s], 1, cap, -1, HK_COLOURS.concrete, ox, oz);
-      if (capEnd) hkCap(kit, frames[run.e], 1, cap, 1, HK_COLOURS.concrete, ox, oz);
+      if (capStart) hkCap(kit, frames[run.s], h, cap, -1, HK_COLOURS.concrete, ox, oz);
+      if (capEnd) hkCap(kit, frames[run.e], h, cap, 1, HK_COLOURS.concrete, ox, oz);
     }
 
     // Noise walls over the part of their nodes that lies in this run.
     for (const wall of o.walls || []) {
-      const side = wall.side < 0 ? -1 : 1;
-      const d = side < 0 ? K.left.wall : K.right.wall;
-      const dw = side < 0 ? 0 : 2;
+      const outer = wall.side < 0;
+      const side = outer ? -h : h;
+      const d = outer ? K.left.wall : K.right.wall;
+      const dw = outer ? 0 : 2;
       let i0 = -1;
       let i1 = -1;
       for (let i = run.s; i <= run.e; i++) {
@@ -1546,8 +1570,8 @@ function buildHighwayArrays(frames, opts) {
         if (Math.abs(frames[i].k - obj.node) <= 0.8) top = Math.max(top, frames[i].y + 0.01);
       }
       const p = Object.assign({}, pose, { top: top, node: obj.node });
-      if (obj.type === 'overpass') hkOverpass(kit, p, o.groundAt || null, ox, oz);
-      else if (obj.type === 'gantry') hkGantry(kit, p, !!obj.far, ox, oz);
+      if (obj.type === 'overpass') hkOverpass(kit, p, o.groundAt || null, ox, oz, h);
+      else if (obj.type === 'gantry') hkGantry(kit, p, !!obj.far, ox, oz, h);
     }
   }
   return { kit, road, runs, triangles: (kit.indices.length + road.indices.length) / 3 };
@@ -2003,6 +2027,14 @@ function createSteerCorridor(profile, opts) {
  * It brings its own lanes and decoration (HIGHWAY_LANES, HIGHWAY_DECO) and
  * takes no table, lanes, deco or pose.
  *
+ * Every guided world drives on one side of the road (its traffic hand,
+ * worlds-plan.md WP11): `hand: 'left'` (the default: left-hand traffic, the
+ * engine's own) or `hand: 'right'` (right-hand traffic: the ego, the
+ * autopilot, traffic, the markings and the highway kit are mirrored). In the
+ * string form it follows everything else: 'highway;hand:right',
+ * 'test:lanes;hand:right', 'test:seg:300x0;lanes:300x2+1;hand:right'. The
+ * rural road is left-hand traffic; a map world will bring its own hand.
+ *
  * A map world names a pinned route through an OpenStreetMap pack,
  * '<mapId>@<version>' like the content maps under maps/<mapId>/<version>/:
  * { kind: 'map', map: 'ingolstadt-01@2027.01' }, string form
@@ -2017,6 +2049,9 @@ function createSteerCorridor(profile, opts) {
 
 /** Every kind the design knows about (worlds-plan.md §4.4). */
 const WORLD_KINDS = ['rural', 'highway', 'suburban', 'urban', 'map', 'test'];
+
+/** Traffic hands: the side of the road traffic keeps to (see header). */
+const WORLD_HANDS = ['left', 'right'];
 
 /** Kinds this build can load. The rest arrive with WP15-WP19. */
 const WORLD_AVAILABLE = { rural: true, highway: true, test: true };
@@ -2271,7 +2306,30 @@ function parsePoseText(text) {
  * so the caller gets `kind_unavailable` rather than `bad_spec` for them.
  */
 function parseWorldSpec(text) {
-  const spec = String(text == null ? '' : text).trim();
+  const whole = String(text == null ? '' : text).trim();
+  if (!whole) return worldError('bad_spec', 'empty world spec');
+  // A trailing ;hand:<left|right> belongs to every kind: take it out first.
+  let hand;
+  const pieces = whole.split(';');
+  const kept = [pieces[0]];
+  for (let p = 1; p < pieces.length; p++) {
+    const m = /^\s*hand:\s*([a-z]*)\s*$/i.exec(pieces[p]);
+    if (!m) {
+      kept.push(pieces[p]);
+      continue;
+    }
+    if (hand !== undefined) return worldError('bad_spec', ';hand: may be given once');
+    if (p !== pieces.length - 1) return worldError('bad_spec', ';hand:<left|right> comes last');
+    hand = m[1].toLowerCase();
+    if (WORLD_HANDS.indexOf(hand) < 0) return worldError('bad_spec', ';hand: takes left or right');
+  }
+  const parsed = parseWorldBody(kept.join(';').trim());
+  if (parsed.ok && hand !== undefined) parsed.value.hand = hand;
+  return parsed;
+}
+
+// parseWorldSpec without the ;hand: suffix.
+function parseWorldBody(spec) {
   if (!spec) return worldError('bad_spec', 'empty world spec');
   const colon = spec.indexOf(':');
   const kind = (colon < 0 ? spec : spec.slice(0, colon)).toLowerCase();
@@ -2298,12 +2356,12 @@ function parseWorldSpec(text) {
         if (!deco) return worldError('bad_spec', 'deco must look like 100xrural,200xurban');
         value.deco = deco;
       } else {
-        return worldError('bad_spec', 'after the steer table only ;lanes:<count>x<forward>+<backward>,... and ;deco:<count>x<profile>,... may follow, each once');
+        return worldError('bad_spec', 'after the steer table only ;lanes:<count>x<forward>+<backward>,..., ;deco:<count>x<profile>,... and ;hand:<left|right> may follow, each once');
       }
     }
     return { ok: true, value: value };
   }
-  if (rest.indexOf(';') >= 0) return worldError('bad_spec', 'built-in test tables carry their own lanes and decoration; use test:seg:...;lanes:...;deco:...');
+  if (rest.indexOf(';') >= 0) return worldError('bad_spec', 'built-in test tables carry their own lanes and decoration (only ;hand:<left|right> may follow); use test:seg:...;lanes:...;deco:...');
   return { ok: true, value: { kind: 'test', test: rest } };
 }
 
@@ -2330,6 +2388,14 @@ function normaliseWorld(input) {
   if (cfg.map != null && kind !== 'map') {
     return worldError('bad_config', 'only a map world takes map');
   }
+  if (cfg.hand != null && WORLD_HANDS.indexOf(cfg.hand) < 0) {
+    return worldError('bad_config', 'hand must be "left" or "right"');
+  }
+  // Canonical configs carry hand only for right-hand traffic.
+  const right = cfg.hand === 'right';
+  if (kind === 'map' && cfg.hand != null) {
+    return worldError('bad_config', 'a map world brings its own traffic hand');
+  }
   // A named map is looked up before the kind's availability, so a caller
   // learns that this map is missing rather than that no map loads at all.
   if (kind === 'map' && cfg.map != null) {
@@ -2351,13 +2417,14 @@ function normaliseWorld(input) {
     if (cfg.test != null || cfg.segments != null || cfg.lanes != null || cfg.deco != null || cfg.pose != null) {
       return worldError('bad_config', 'the rural world takes no test, segments, lanes, deco or pose');
     }
+    if (right) return worldError('bad_config', 'the rural road is left-hand traffic; right-hand traffic needs a guided world (highway or test)');
     return { ok: true, value: { kind: 'rural' } };
   }
   if (hasOwn(WORLD_SYNTHETIC, kind)) {
     if (cfg.test != null || cfg.segments != null || cfg.lanes != null || cfg.deco != null || cfg.pose != null) {
       return worldError('bad_config', 'the ' + kind + ' world is laid out from the scene seed; it takes no test, segments, lanes, deco or pose');
     }
-    return { ok: true, value: { kind: kind } };
+    return { ok: true, value: right ? { kind: kind, hand: 'right' } : { kind: kind } };
   }
   // kind === 'test'
   const out = { kind: 'test' };
@@ -2392,30 +2459,39 @@ function normaliseWorld(input) {
     if (!pose.ok) return pose;
     out.pose = pose.value;
   }
+  if (right) out.hand = 'right';
   return { ok: true, value: out };
+}
+
+/** Traffic hand of a config: 'right' or 'left'. */
+function worldHand(cfg) {
+  return cfg && cfg.hand === 'right' ? 'right' : 'left';
 }
 
 /** Canonical config -> spec string (pose not included; see `worldPose`). */
 function worldSpec(cfg) {
+  const hand = worldHand(cfg) === 'right' ? ';hand:right' : '';
   if (!cfg || cfg.kind === 'rural') return 'rural';
-  if (cfg.test) return 'test:' + cfg.test;
-  if (cfg.segments) return 'test:seg:' + customText(cfg);
-  return String(cfg.kind);
+  if (cfg.test) return 'test:' + cfg.test + hand;
+  if (cfg.segments) return 'test:seg:' + customText(cfg) + hand;
+  return String(cfg.kind) + hand;
 }
 
 /**
- * Stable id of a canonical config. Different geometry, lane stamps or
- * decoration, different id (a custom table without lanes or decoration keeps
- * its pre-WP5 id, one without decoration its WP5 id).
+ * Stable id of a canonical config. Different geometry, lane stamps,
+ * decoration or traffic hand, different id (a custom table without lanes or
+ * decoration keeps its pre-WP5 id, one without decoration its WP5 id; a
+ * left-hand world keeps its pre-WP11 id, a right-hand one adds '/rh').
  */
 function worldId(cfg) {
   if (!cfg || cfg.kind === 'rural') return 'rural';
+  const hand = worldHand(cfg) === 'right' ? '/rh' : '';
   // A synthetic world is a function of the seed, which the progress key
   // already holds.
-  if (hasOwn(WORLD_SYNTHETIC, cfg.kind)) return cfg.kind;
+  if (hasOwn(WORLD_SYNTHETIC, cfg.kind)) return cfg.kind + hand;
   let id = cfg.test ? 'test:' + cfg.test : 'test:seg:' + fnv1a(customText(cfg));
   if (cfg.pose) id += '@' + fnv1a(cfg.pose.x + ',' + cfg.pose.z + ',' + cfg.pose.a);
-  return id;
+  return id + hand;
 }
 
 /**
@@ -2481,9 +2557,11 @@ function worldLaneWidth(terrain) {
 function resolveWorld(cfg) {
   const id = worldId(cfg);
   if (!cfg || cfg.kind === 'rural') {
-    return { id: id, kind: 'rural', spec: 'rural', label: WORLD_KIND_LABELS.rural, guided: false, generator: null, segments: null, table: null, lanes: null, stamps: null, deco: null, decoCompiled: null, pose0: null, suffix: '', terrain: null };
+    return { id: id, kind: 'rural', spec: 'rural', label: WORLD_KIND_LABELS.rural, guided: false, hand: 'left', generator: null, segments: null, table: null, lanes: null, stamps: null, deco: null, decoCompiled: null, pose0: null, suffix: '', terrain: null };
   }
   const terrain = worldTerrainName(cfg.kind);
+  const hand = worldHand(cfg);
+  const handLabel = hand === 'right' ? ' (right-hand traffic)' : '';
   if (hasOwn(WORLD_SYNTHETIC, cfg.kind)) {
     const syn = WORLD_SYNTHETIC[cfg.kind];
     const lanes = checkLaneSegments(syn.lanes).value;
@@ -2492,8 +2570,9 @@ function resolveWorld(cfg) {
       id: id,
       kind: cfg.kind,
       spec: worldSpec(cfg),
-      label: syn.label,
+      label: syn.label + handLabel,
       guided: true,
+      hand: hand,
       // Steers come from the generator, seeded when the engine starts a road.
       generator: { kind: cfg.kind, version: syn.version },
       segments: null,
@@ -2515,8 +2594,9 @@ function resolveWorld(cfg) {
     id: id,
     kind: cfg.kind,
     spec: worldSpec(cfg),
-    label: cfg.test ? WORLD_TEST_TABLES[cfg.test].label : 'Custom steer table' + (extras.length ? ' with ' + extras.join(' and ') : ''),
+    label: (cfg.test ? WORLD_TEST_TABLES[cfg.test].label : 'Custom steer table' + (extras.length ? ' with ' + extras.join(' and ') : '')) + handLabel,
     guided: true,
+    hand: hand,
     generator: null,
     segments: segments.map((s) => [s[0], s[1]]),
     table: expandWorldSegments(segments),
@@ -2541,6 +2621,8 @@ function listWorlds() {
       // Laid out from the scene seed, endless (no table, no route end).
       synthetic: hasOwn(WORLD_SYNTHETIC, kind) && !!WORLD_AVAILABLE[kind],
     })),
+    // Traffic hands a guided world may take (`hand`); 'left' is the default.
+    hands: WORLD_HANDS.slice(),
     terrains: Object.keys(TERRAIN_PROFILES).map((name) => ({ name: name, label: TERRAIN_PROFILES[name].label })),
     decoProfiles: Object.keys(DECO_PROFILES).map((name) => Object.assign({ name: name }, DECO_PROFILES[name])),
     maps: Object.keys(WORLD_MAPS).map((name) => ({ spec: 'map:' + name, map: name, label: WORLD_MAPS[name].label })),
@@ -2804,22 +2886,35 @@ class WorldPanel {
     this.specIn = wpEl('input');
     this.specIn.type = 'text';
     this.specIn.spellcheck = false;
-    this.specIn.placeholder = 'test:seg:40x0,3x-1.13;lanes:20x1+1';
+    this.specIn.placeholder = 'test:seg:40x0,3x-1.13;lanes:20x1+1;hand:right';
     this.specRow.appendChild(this.specIn);
 
+    // Traffic hand (WP11) of a highway or built-in test world; a custom spec
+    // says it itself (;hand:right).
+    this.handRow = wpEl('label', 'pd-wrow');
+    this.handRow.appendChild(wpEl('span', null, 'Traffic'));
+    this.handSel = wpEl('select');
+    for (const [value, text] of [['left', 'left-hand'], ['right', 'right-hand']]) {
+      const o = wpEl('option', null, text);
+      o.value = value;
+      this.handSel.appendChild(o);
+    }
+    this.handRow.appendChild(this.handSel);
+
     this.err = wpEl('div', 'pd-werr');
-    this.content.append(this.kindRow, this.testRow, this.specRow, this.err);
+    this.content.append(this.kindRow, this.testRow, this.specRow, this.handRow, this.err);
 
     const stop = (fn) => (e) => {
       e.stopPropagation();
       fn();
     };
-    for (const ctl of [this.kindSel, this.testSel, this.specIn]) {
+    for (const ctl of [this.kindSel, this.testSel, this.specIn, this.handSel]) {
       ctl.addEventListener('click', (e) => e.stopPropagation());
     }
     this.kindSel.addEventListener('change', () => this._render());
     this.testSel.addEventListener('change', () => this._render());
     this.specIn.addEventListener('input', () => this._render());
+    this.handSel.addEventListener('change', () => this._render());
 
     const btns = wpEl('div', 'pd-wbtns');
     this.loadBtn = wpEl('button', 'apply', 'Load world');
@@ -2839,6 +2934,7 @@ class WorldPanel {
     const cfg = this.wr.get();
     const spec = this.wr.spec() || 'rural';
     this.kindSel.value = cfg.kind;
+    this.handSel.value = cfg.hand === 'right' ? 'right' : 'left';
     if (cfg.kind === 'test') {
       const builtin = cfg.test && !cfg.pose ? 'test:' + cfg.test : null;
       this.testSel.value = builtin || WP_CUSTOM;
@@ -2849,10 +2945,17 @@ class WorldPanel {
   /** The world the form describes: a spec string, or null with no input yet. */
   _formSpec() {
     const kind = this.kindSel.value;
-    if (kind !== 'test') return kind;
-    if (this.testSel.value !== WP_CUSTOM) return this.testSel.value;
+    const hand = this._handShown() && this.handSel.value === 'right' ? ';hand:right' : '';
+    if (kind !== 'test') return kind + hand;
+    if (this.testSel.value !== WP_CUSTOM) return this.testSel.value + hand;
     const text = this.specIn.value.trim();
     return text || null;
+  }
+
+  /** Whether the form offers a traffic hand: a highway or a built-in test table. */
+  _handShown() {
+    const kind = this.kindSel.value;
+    return kind === 'highway' || (kind === 'test' && this.testSel.value !== WP_CUSTOM);
   }
 
   _load() {
@@ -2904,6 +3007,7 @@ class WorldPanel {
       a.terrain ? a.terrain + ' terrain' : null,
       a.lanes ? 'own lanes' : null,
       a.deco ? 'own roadside' : null,
+      a.hand === 'right' ? 'right-hand traffic' : null,
     ].filter(Boolean);
     this.now.innerHTML =
       wpEsc(a.guided ? a.spec : 'Rural (native road)') +
@@ -2914,6 +3018,7 @@ class WorldPanel {
     const isCustom = isTest && this.testSel.value === WP_CUSTOM;
     this.testRow.classList.toggle('hidden', !isTest);
     this.specRow.classList.toggle('hidden', !isCustom);
+    this.handRow.classList.toggle('hidden', !this._handShown());
 
     const spec = this._formSpec();
     const res = spec ? this.wr.check(spec) : null;
@@ -3298,9 +3403,12 @@ class WorldScenery {
    * (createHighwayFeatures) for the current seed, or null.
    * opts.featuresKey(): a string that changes when that layout does (the
    * seed); chunks built with another key are rebuilt.
+   * opts.hand: 1 (default) or -1 for right-hand traffic, which reflects the
+   * highway kit's cross-section (kerbs and sidewalks are symmetric).
    */
   constructor(opts) {
     const o = opts || {};
+    this.hand = o.hand === -1 ? -1 : 1;
     this.kitAt = typeof o.kitAt === 'function' ? o.kitAt : () => null;
     this.features = typeof o.features === 'function' ? o.features : () => null;
     this.featuresKey = typeof o.featuresKey === 'function' ? o.featuresKey : () => '';
@@ -3536,6 +3644,7 @@ class WorldScenery {
     if (frames.some((f) => f.kit && f.kit.highway)) {
       pieces = scHighwayPieces(this.features(), j0, j1);
       hw = buildHighwayArrays(frames, Object.assign({}, caps, {
+        hand: this.hand,
         objects: pieces.objects,
         walls: pieces.walls,
         groundAt: scGroundSampler(this.h && this.h.world),
@@ -3839,20 +3948,28 @@ function scBoxArrays(size) {
  * The world is read once per page load. `set()` stores the intent for the next
  * load and `apply()` reloads, the same model as `LaneRoads` and the seed.
  *
+ * Traffic hand (WP11). The rural road and every guided world by default keep
+ * left-hand traffic. A highway or test world may set `hand: 'right'` (spec
+ * suffix `;hand:right`): lane positions stay measured toward the ego's side of
+ * the road, and the engine, traffic, metrics and the highway kit turn them to
+ * the driver's right instead of the left (_hand()).
+ *
  * API:
  *   WorldRoads.get()              -> stored world config (applies on next load)
  *   WorldRoads.set(specOrConfig)  -> { ok, value } | { ok: false, code, message }
  *   WorldRoads.reset()            -> back to the rural road (next load)
  *   WorldRoads.apply()            -> reload so the stored world takes effect
  *   WorldRoads.check(specOrConfig)-> validate without storing: { ok, value,
- *                                    spec, id, suffix, lanes, deco } or the
- *                                    error set() would return
+ *                                    spec, id, suffix, guided, hand, lanes,
+ *                                    deco } or the error set() would return
  *   WorldRoads.subscribe(fn)      -> fn(cfg) when the stored world changes
  *   WorldRoads.list()             -> { kinds, terrains, decoProfiles, maps, tests }
  *   WorldRoads.active()           -> the world this page runs (always an object;
  *                                    guided: false and terrain: null for rural;
+ *                                    hand: 'left' | 'right';
  *                                    lanes: true when it stamps its own lanes;
  *                                    deco: true when it decorates its roadside)
+ *   WorldRoads.hand()             -> traffic hand of this page: 'left' | 'right'
  *   WorldRoads.terrain()          -> terrain profile of the active world (a
  *                                    copy), or null for native terrain
  *   WorldRoads.segments()         -> active steer table as [count, steer] pairs
@@ -3896,7 +4013,9 @@ function scBoxArrays(size) {
  *                                    clearTestBox()
  *
  * Query parameters (persisted like ?seed=):
- *   ?world=rural | test:<name> | test:seg:<count>x<steer>,... | map:<id>@<ver>
+ *   ?world=rural | highway | test:<name> | test:seg:<count>x<steer>,... |
+ *          map:<id>@<ver>, a highway or test spec optionally ending in
+ *          ;hand:right (right-hand traffic)
  *   ?map=<id>@<ver>               short for ?world=map:<id>@<ver>
  *   &worldPose=x,z,heading        pose of node 0, test worlds only
  * A later set() / reset() removes them from the address bar, so the reload
@@ -3908,7 +4027,9 @@ function scBoxArrays(size) {
  * Engine contract (underscore members, read by patched engine code; see
  * scripts/build-main.js):
  *   _on()             boolean, constant for the page
- *   _steer(k)         pure function of k (the loader fast-forwards and may
+ *   _hand()           1 left-hand traffic, -1 right-hand; constant for the
+ *                     page (1 on the rural road)
+ *   _steer(k)        pure function of k (the loader fast-forwards and may
  *                     restart); 0 beyond the table, the endless run-out
  *   _pose0()          { x, z, a } of node 0, or null for the native origin
  *   _lanes()          boolean, constant for the page: the world stamps every
@@ -3928,8 +4049,9 @@ function scBoxArrays(size) {
  *                     pavement of its kit, or the highway kit's cross-section,
  *                     plus a margin), 0 where the engine's verge stays
  *   _walls(k, w)      { left, right } collision walls of node k of half-width
- *                     w, metres from the centre line (the highway kit's
- *                     guardrail and median barrier), or null for none
+ *                     w, metres from the centre line on the driver's left and
+ *                     right (the highway kit's guardrail and median barrier,
+ *                     swapped in right-hand traffic), or null for none
  *   _terrain()        fresh { heightmap, roadWidth, smoothWindow } replacing
  *                     the topography's, or null to keep it (Hills scene only)
  *   _suffix()         saved-progress suffix of the active world
@@ -4127,6 +4249,7 @@ function checkWorld(input) {
     id: world.id,
     suffix: world.suffix,
     guided: world.guided,
+    hand: world.hand,
     lanes: !!world.lanes,
     deco: !!world.deco,
   };
@@ -4149,6 +4272,7 @@ function describeActive() {
     spec: worldActive.spec,
     label: worldActive.label,
     guided: worldActive.guided,
+    hand: worldActive.hand,
     nodes: worldTableNodes,
     pose0: worldActive.pose0 ? Object.assign({}, worldActive.pose0) : null,
     suffix: worldActive.suffix,
@@ -4244,15 +4368,25 @@ function apronOf(k, w) {
 }
 
 /**
- * Collision walls at node k, metres from the centre line ({ left, right }:
- * the guardrail face on the driver's left, the foot of the median barrier on
- * the right), or null where the kit has none.
+ * Traffic hand of the active world as a sign: 1 left-hand traffic (rural and
+ * the default), -1 right-hand. Lane positions are measured toward the ego's
+ * side of the road; this sign turns them into the driver's left (+) or right.
+ */
+function handSign() {
+  return worldActive.guided && worldActive.hand === 'right' ? -1 : 1;
+}
+
+/**
+ * Collision walls at node k, metres from the centre line ({ left, right } on
+ * the driver's left and right): the guardrail face on the ego's outer side,
+ * the foot of the median barrier on the other (left and right in left-hand
+ * traffic, swapped in right-hand), or null where the kit has none.
  */
 function wallsOf(k, w) {
   const kit = kitOf(k);
   if (!kit || !kit.highway) return null;
   const hw = widthAt(k, w);
-  return hw ? highwayKitWalls(hw) : null;
+  return hw ? highwayKitWalls(hw, handSign()) : null;
 }
 
 // Scenery layer: kerbs and sidewalks (WP8) and the highway kit (WP10) along
@@ -4286,6 +4420,7 @@ const worldScenery = worldHasKit((kit) => kit.kerb || kit.highway)
     layout: worldHasHighway ? SC_HIGHWAY_LAYOUT : null,
     features: featuresActive,
     featuresKey: () => (worldHasHighway ? 'hk' + HIGHWAY_KIT_VERSION + ':' + worldSeed.seed : ''),
+    hand: handSign(),
   })
   : null;
 
@@ -4326,7 +4461,9 @@ function sceneryFeatures(from, to) {
     seed: worldSeed.seed,
     overpasses: r.overpasses.filter(onKit),
     gantries: r.gantries.filter((g) => onKit(g.node)).map((g) => ({ node: g.node, far: g.far })),
-    walls: r.walls.map((w) => ({ side: w.side < 0 ? 'left' : 'right', from: w.from, to: w.to })),
+    // The layout's sides are toward the ego's outer edge (-1) or the far
+    // carriageway (+1); the API reports the driver's left and right.
+    walls: r.walls.map((w) => ({ side: w.side * handSign() < 0 ? 'left' : 'right', from: w.from, to: w.to })),
   };
 }
 
@@ -4363,6 +4500,8 @@ const WorldRoads = {
     return res.ok ? worldSpec(res.value) : null;
   },
   active: () => describeActive(),
+  /** Traffic hand of the running world: 'left' (rural, default) or 'right'. */
+  hand: () => (handSign() < 0 ? 'right' : 'left'),
   terrain: () => activeTerrain(),
   segments:() => (worldActive.guided && worldActive.segments ? worldActive.segments.map((s) => [s[0], s[1]]) : null),
   steerAt: (k) => steerOf(k),
@@ -4412,6 +4551,7 @@ const WorldRoads = {
 
   // --- engine seam (see header) ---
   _on: () => worldActive.guided,
+  _hand: () => handSign(),
   _steer: (k) => steerOf(k),
   _pose0: () => (worldActive.pose0 ? Object.assign({}, worldActive.pose0) : null),
   _lanes: () => !!(worldActive.guided && worldActive.lanes),

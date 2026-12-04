@@ -58,7 +58,7 @@ test('with nothing stored the engine runs the native rural road', () => {
   const { WR, storage } = load();
   assert.equal(WR._on(), false);
   assert.deepEqual(host(WR.active()), {
-    id: 'rural', kind: 'rural', spec: 'rural', label: 'Rural (native road)', guided: false, nodes: null, pose0: null, suffix: '', terrain: null, lanes: false, deco: false,
+    id: 'rural', kind: 'rural', spec: 'rural', label: 'Rural (native road)', guided: false, hand: 'left', nodes: null, pose0: null, suffix: '', terrain: null, lanes: false, deco: false,
   });
   assert.equal(WR._lanes(), false);
   assert.equal(WR._deco(), false, 'rural keeps the engine decoration');
@@ -305,11 +305,12 @@ test('check() validates like set() without storing', () => {
     id: good.id,
     suffix: '_world-' + good.id.replace(/[^A-Za-z0-9_-]/g, '-'),
     guided: true,
+    hand: 'left',
     lanes: true,
     deco: false,
   });
   assert.deepEqual(host(page.WR.check('rural')), {
-    ok: true, value: { kind: 'rural' }, spec: 'rural', id: 'rural', suffix: '', guided: false, lanes: false, deco: false,
+    ok: true, value: { kind: 'rural' }, spec: 'rural', id: 'rural', suffix: '', guided: false, hand: 'left', lanes: false, deco: false,
   });
   assert.equal(page.WR.check('test:deco').deco, true);
   const bad = host(page.WR.check('map:ingolstadt-01@2027.01'));
