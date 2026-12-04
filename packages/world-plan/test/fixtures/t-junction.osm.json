@@ -1,0 +1,17 @@
+{
+  "version": 0.6,
+  "generator": "prompt-drive world-plan test fixture",
+  "osm3s": {
+    "timestamp_osm_base": "2026-01-01T00:00:00Z",
+    "copyright": "Synthetic test data for Prompt Drive. Not OpenStreetMap data."
+  },
+  "elements": [
+    {"type":"node","id":1,"lat":48.7651,"lon":11.4223397},
+    {"type":"node","id":2,"lat":48.7651,"lon":11.4237},
+    {"type":"node","id":3,"lat":48.7651,"lon":11.4250603},
+    {"type":"node","id":4,"lat":48.7648302,"lon":11.4237},
+    {"type":"node","id":5,"lat":48.7645605,"lon":11.4237},
+    {"type":"way","id":101,"nodes":[1,2,3],"tags":{"highway":"primary","lanes":"2","maxspeed":"50","name":"Hauptstraße"}},
+    {"type":"way","id":102,"nodes":[2,4,5],"tags":{"highway":"residential"}}
+  ]
+}

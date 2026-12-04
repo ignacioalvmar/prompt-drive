@@ -2,7 +2,7 @@
   "name": "@hcis/world-plan",
   "version": "0.1.0",
   "private": true,
-  "description": "World-plan core for Prompt Drive: the engine's midline recurrence, corridor building and (later) OSM import, shared by Node tooling, tests and the browser bundle. Dependency-free; no I/O in src/.",
+  "description": "World-plan core for Prompt Drive: the engine's midline recurrence, corridor building, OSM import and world packs, shared by Node tooling, tests and the browser bundle. Dependency-free; no I/O in src/.",
   "type": "module",
   "main": "index.js",
   "files": ["index.js", "src", "cli"],

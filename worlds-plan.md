@@ -1,6 +1,6 @@
 # Worlds plan — highway, suburban, urban and OpenStreetMap map worlds
 
-**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 onward not started.
+**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 onward not started.
 **Audience:** AI coding agents implementing and verifying the work packages in §6. Every claim is anchored to a file (and line where load-bearing). `D` = `src-extracted/deobfuscated.js`. Verify anchors before patching — line numbers drift.
 
 Companion docs: [`AGENTS.md`](AGENTS.md) (build pipeline, extension pattern, engine symbol map), [`API.md`](API.md) (integration API), [`docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md`](docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md) (content packs; names `wgs84` / OSM as the future extension point).
@@ -161,6 +161,7 @@ First-party changes that go with S3: the metrics patch reads `vehicleNode.laneEg
 - Encoding: JSON, integer decimetres, delta-encoded arrays, string table for names. Budget 5 MB per file; central Ingolstadt (3 × 3 km) is estimated at 2-3 MB total.
 - One world can serve several maps; a map is exactly one pinned chain, which is what the content layer already expects (`src/content/maps.js:40-42`).
 - The loader fails closed (blocking overlay + `worldError`); it never falls back silently.
+- *As built (WP12, O.2):* a text file's hash covers its LF-normalised text; the pack's identity is the SHA-256 of the canonical manifest, which pins every file. Maps pin a world by that id. Packs from a test fixture carry an MIT `LICENSE` instead of ODbL.
 
 ### 4.6 Corridor builder
 
@@ -185,6 +186,7 @@ Fillet at the minimum R = 15 m: a 60° corner sets back 8.7 m and cuts 2.3 m; 90
 - Flat world: tunnels flattened, `layer` stored, engine `bridge` flag not used in v1.
 - Buildings: height from `height`, else `building:levels × 3 m`, else a kit default with hashed variation. Footprints are simplified and **pre-triangulated by the importer** (holes included), so the browser needs no triangulator.
 - Zones for slots: landuse polygon at the slot → `residential | commercial | highway | rural`.
+- *As built (WP12, O.1):* access is read from the most specific of `motorcar`, `motor_vehicle`, `vehicle`, `access`, and `agricultural`, `forestry`, `emergency` and `military` also block a route. A roundabout's size is the radius of a circle of equal area. Restriction `via` nodes, collapsed roundabouts and mini roundabouts are never merged away. Signals, stop and give-way signs are kept as points. Zones keep a finer kind (`residential`, `commercial`, `industrial`, `rural`, `forest`, `green`, `water`, `other`); WP17 maps them to slot zones. A building without a height gets `h: null`, and its default is picked by the scenery (WP16).
 
 ### 4.8 Scenery
 
@@ -333,11 +335,12 @@ Sizes are T-shirt sizes. Every WP ends with `npm run build`, the tests, and the 
 - **Acceptance:** ego, traffic and API semantics mirror in a right-hand world; left-hand worlds are unchanged; pinned fingerprint unchanged.
 - **As built:** a world-level `hand` (`;hand:right`, `world.hand`), highway and test worlds only. Lane stamps keep one frame (+ toward the ego's side); a hand sign H multiplies them only where they become physical positions (`WR_hand()` in the engine, `_hand()` for traffic and the nav app, `hand` in the highway kit, N.1). The marking shader had a mirror bug of its own, fixed here for every road (N.2). Slot sides stay with WP17 (N.4).
 
-### WP12 — OSM importer — **L**
+### WP12 — OSM importer — **L** — done (O)
 
 - **Goal:** §4.7; pack write / read / hash; fixtures.
 - **Files (new):** `packages/world-plan/src/{osm,pack}/*`, `packages/world-plan/test/fixtures/*.osm.json`. **Depends on:** WP2.
 - **Acceptance:** fixture suite green (T-junction, 4-way, small and large roundabout, one-way pair, asymmetric lanes both ways, `oneway=-1`, courtyard multipolygon, layer crossing, private access); pack round-trips; a tampered file is rejected.
+- **As built:** pure modules in `src/osm/` (query, parse, tags, network, areas, import), `src/geom/` (polygon helpers, ear-clipping triangulation) and `src/pack/` (hash, write and read). The ten fixtures are synthetic, generated by `test/fixtures/make-fixtures.js`. A 0.56 × 0.59 km box of central Ingolstadt imports in 31 ms into a 192 KB pack (O.4). Fetching and the CLI are WP13's.
 
 ### WP13 — Router and corridor — **L**
 
@@ -1293,3 +1296,142 @@ The fix changes only the paint, not the geometry, so the rural pin is unaffected
 
 - In the shim, `__t.lat()` is physical (+ = driver's right), and `__t.metricsSummary`'s expected column uses the left-hand formula. For a right-hand world, read `lateralOffset` (`mrows[i][1]`) directly.
 - Traffic positions were measured as `(group.position − node.p) · n`, independent of the manager's own `lat`.
+
+---
+
+## Appendix O — WP12 results (OSM importer and world packs)
+
+WP12 is pure Node work. No engine file and no bundle changed, so the rural pin is untouched.
+
+### O.1 What changed
+
+All new files are in `packages/world-plan/`, exported from `index.js`, free of I/O and dependencies.
+
+| File | Role |
+| --- | --- |
+| `src/osm/query.js` | `overpassQuery(bbox)`: the one query of §4.7 (road ways `out body`, their nodes with tags, restrictions on them, buildings, land use, water, woods, parks with `out geom`). `checkBbox` caps a side at 0.1°. The query text goes into the manifest |
+| `src/osm/parse.js` | `readOverpass`: Overpass JSON into id maps. Duplicates are merged field by field, and everything downstream iterates in id order, so element order does not matter |
+| `src/osm/tags.js` | Tag rules with provenance: class defaults, one-way (`explicit`, `implied` for roundabouts and motorways, `default`), access, lanes (`lanes`, `:forward`, `:backward`, `:both_ways`), width (`width`, `est_width`), speed (numbers, mph, `none`, `walk`, zone codes such as `DE:urban` and `DE:zone30`), layer, bridge, tunnel, height, zones, points |
+| `src/osm/network.js` | Vertices, edges, merges, roundabouts, restrictions, points (rules below) |
+| `src/osm/areas.js` | Building footprints and zones from closed ways and multipolygon relations |
+| `src/osm/import.js` | `importOsm(response, { id, version, source, bbox, origin, query })`: projection at the origin (default: the box centre to 1e-6°), integer decimetres, network, areas, report |
+| `src/geom/polygon.js` | Up-area, orientation, clean, Douglas-Peucker on rings, point in polygon |
+| `src/geom/triangulate.js` | Ear clipping with hole bridges. The result is checked before it is returned: every triangle faces up, and the triangle areas add up exactly to outer minus holes |
+| `src/pack/hash.js` | Canonical JSON and SHA-256, copied from `vehicle-content` with `pk` names. A test checks the copy against `vehicle-content` and `node:crypto` |
+| `src/pack/pack.js` | `encodeWorldPack(world)` and `decodeWorldPack(files, { expect })` |
+| `test/fixtures/make-fixtures.js` + 10 `*.osm.json` | Synthetic fixtures written in local metres. A test fails when a committed file differs from the generator |
+
+**Network rules as built.**
+
+- A vertex is a node used twice or more by the kept ways, or a way end. Piece k of way W is edge `e<W>_<k>`.
+- Edge geometry always starts and ends exactly at its vertices' positions.
+- `oneway=-1` ways are reversed at import, and their directional tags swap with them. `reversible` and `alternating` count as two-way.
+- A degree-2 vertex goes when both edges agree on all 21 edge attributes (`EDGE_ATTRS`) once they run the same way. One-way edges merge only in through one and out through the other. The merged edge keeps the smaller id, that edge's direction, and every way it covers, in travel order.
+- These vertices are never merged away:
+  - restriction `via` nodes;
+  - collapsed roundabouts;
+  - mini roundabouts.
+- **Roundabouts.**
+  - Ways with `junction=roundabout|circular` are grouped by shared nodes. Each group is chained into a ring.
+  - A ring with an equal-area radius under 25 m collapses to vertex `−<smallest way id>` at its centroid. Every road that touched the ring now ends there.
+  - Larger rings stay as one-way edges. A ring that does not close (cut by the box) stays as edges and counts as `open`.
+- **Routing.** Routable classes are `motorway` … `living_street`. `service` is scenery. The most specific access tag decides; blocking values are `no`, `private`, `agricultural`, `forestry`, `emergency`, `military`.
+- **Lanes and width.** Lanes are clamped to 1-5 forward and 1-5 backward on two-way roads. Lane width is the carriageway width divided by the lane count before clamping, then clamped to 2.4-3.75 m.
+- **Speed.** Speeds are in km/h; `null` means no limit. When nothing is tagged, the class default applies: German urban values, motorway `null`.
+
+**Areas.**
+
+- Rings are cleaned of repeated and collinear points, then simplified: 0.2 m for buildings, 1 m for zones.
+- Rings below the smallest kept area are dropped and counted: 2 m² for buildings, 1 m² for holes, 25 m² for zones.
+- Outer rings run counter-clockwise seen from above, holes clockwise. Each hole goes to the smallest outer ring that contains it.
+- Buildings carry `kind`, `h` in dm (`height`, else `building:levels` × 3 m, else `null`), `hSrc`, `levels`, `roof` (from `roof:shape`) and `tri`. Zones carry `kind`, the source `tag` and their rings.
+- Drops are counted by reason: `missing_geometry`, `open_ring`, `no_outer`, `orphan_inner`, `small_building`, `small_zone`, `triangulation_<reason>`.
+
+### O.2 Pack format (`prompt-drive/world`, format version 1)
+
+| File | Contents |
+| --- | --- |
+| `manifest.json` | `format`, `format_version`, `id`, `version`, `importer` (name, version), `source` (`overpass` or `fixture`, OSM base timestamp, generator, copyright line, box, query), `projection` (origin, unit `dm`, axes), `licence`, `files` (`sha256` and `bytes` per file), `report` |
+| `network.json` | `strings`, `vertices`, `edges` (`name` and `ref` as string-table indices, `geom` delta-encoded), `roundabouts`, `restrictions`, `points` |
+| `areas.json` | `strings` (building kinds, roof shapes), `buildings` (`outer` and `holes` delta-encoded, `tri`), `zones` |
+| `LICENSE`, `NOTICE.md` | ODbL 1.0 and DbCL text, with an attribution and provenance note (OSM base, box, what the importer did). Fixture packs say they are synthetic and MIT |
+
+**Encoding.**
+
+- JSON files are written as canonical JSON (sorted keys, no whitespace) plus a newline.
+- A JSON file's hash is taken over its canonical form, so a reformatted or CRLF copy still verifies. A text file's hash is taken over its text with CRLF read as LF.
+- The pack id is the SHA-256 of the canonical manifest, and maps pin a world by it.
+
+**Reading fails closed.** The manifest is checked first, including the pin, and then each file. Error codes:
+
+| Code | When |
+| --- | --- |
+| `missing_file` | A file is missing |
+| `bad_json` | A file is not valid JSON |
+| `bad_format` | Wrong format, a missing file entry, no decimetre origin, or a bad id or version |
+| `unsupported_version` | Any other `format_version` |
+| `pinned_mismatch` | The pack id differs from `expect` |
+| `hash_mismatch` | A file does not match its hash |
+| `bad_content` | The content fails a structural check the writer always satisfies (below) |
+
+The structural check covers:
+
+- known vertices, whose positions match every edge's ends;
+- unique ids;
+- lanes, widths and flags within range;
+- string indices in range;
+- triangle indices in range.
+
+Files the manifest does not list are ignored and returned in `extra`. `encodeWorldPack` refuses a file over the 5 MB budget (`too_large`).
+
+### O.3 Acceptance
+
+| Criterion | Result |
+| --- | --- |
+| T-junction | **Pass.** 3 edges, vertex 2 of degree 3. `lanes=2` on a two-way road is 1 + 1 `derived`. East is +x and south +z, at exact decimetres |
+| 4-way | **Pass.** Degree 4 at the signalled node, which is kept as a point. Two restrictions stored. 203 + 206 merge. The `via` node 11 and the 30 / 50 km/h join at 22 stay vertices |
+| Small roundabout | **Pass.** The 12 m ring (equal-area radius 11.4 m) becomes vertex −301 at (0, 0), with four approaches and no ring edges. A mini roundabout downstream stays a degree-2 vertex |
+| Large roundabout | **Pass.** A 40 m ring drawn as two ways becomes 3 one-way ring edges between the 3 approaches, joined across both seams, counter-clockwise |
+| One-way pair | **Pass.** Each carriageway runs its own direction with 2 + 0 explicit lanes; the cross street splits at both |
+| Asymmetric lanes, both ways | **Pass.** 601 (forward 2 / backward 1) and 602 drawn the other way (forward 1 / backward 2) merge into one edge of 2 / 1 with 3.2 m lanes. Totals only give 2 / 1 `derived`. `lanes:forward=6` clamps to 5, and a 4 m carriageway clamps to 2.4 m lanes; both are flagged |
+| `oneway=-1` | **Pass.** Reversed. `lanes:backward=2` and `maxspeed:backward=30` become the edge's forward values |
+| Courtyard multipolygon | **Pass.** The outer ring, drawn as two ways, is joined; the 16 m courtyard is a clockwise hole; 8 triangles; 1,344 m². A clockwise footprint is reversed. A repeated point and a midpoint are dropped. Two broken outlines and a 1 m² shed are dropped and counted. Zones: park, water, residential relation |
+| Layer crossing | **Pass.** A bridge (layer 1) and a tunnel (layer −1) cross a street without a shared node: 3 edges, all vertices of degree 1 |
+| Private access | **Pass.** `access=private` and `motor_vehicle=private` are blocked. `access=no` + `motor_vehicle=yes` is routable, and so is `access=destination`. `service` is blocked by class |
+| Order independence | **Pass.** Shuffled elements give the same world for every fixture, and so does the real extract reversed |
+| Pack round trip | **Pass.** `decode(encode(world))` deep-equals the world for every fixture, in memory and from disk. Encoding is byte-identical across runs |
+| Tampered file rejected | **Pass.** A changed speed, an added zone or an edited `LICENSE` gives `hash_mismatch`. A changed manifest gives a new pack id (`pinned_mismatch` when pinned). Eight content edits with re-computed hashes give `bad_content` |
+| Tests | `test:world` 169 (was 131), all pass: `geom.test.js` 8 (including 300 seeded star polygons up to 400 points, with and without a hole), `osm.test.js` 18, `pack.test.js` 12 |
+
+### O.4 A real extract
+
+One Overpass query (2026-12-04, OSM base `2026-12-04T05:33:34Z`) covered the box 48.7625-48.7675 N, 11.4205-11.4285 E. That is 0.56 × 0.59 km of the old town.
+
+| | |
+| --- | --- |
+| Response | 673 KB. The first try on overpass-api.de returned 502; a mirror (kumi.systems) answered with an internal error page and HTTP 200; the retry worked |
+| Network | 127 road ways → 132 vertices and 140 edges; 13 merges. 108 edges are routable, 56 one-way. 12 restrictions, 4 points. Degrees: 48 × 1, 26 × 2, 52 × 3, 6 × 4. Classes: 67 residential, 27 unclassified, 21 living street, 25 service |
+| Provenance | Lanes: 26 explicit, 18 derived, 96 heuristic. Width: 7 explicit. Speed: 91 explicit. 2 lane clamps and 6 width clamps |
+| Areas | 663 buildings, with 2,537 triangles and no triangulation failure. The largest footprint has 77 points. 9 zones with 9 holes. Heights: 10 explicit, 92 from levels, 561 none. One zone dropped as too small |
+| Timing (Node) | Import 31 ms, encode 22 ms, decode 15 ms |
+| Pack | 192 KB in total: network 71 KB, areas 118 KB. It round-trips deep-equal from disk |
+
+At this density, a 3 × 3 km pack of central Ingolstadt (27 times the area) would be about 5 MB in total. That is about 3.2 MB of areas and 1.9 MB of network, so each file stays under the 5 MB budget. The total is above §4.5's 2-3 MB estimate. The old town is the densest part, so scaling it up overestimates. WP14 measures the real figure. The response and pack stayed in a scratch folder: no OSM data is committed by WP12.
+
+### O.5 Changes from the plan
+
+1. **Fixtures are synthetic,** written in metres and converted at one Ingolstadt origin, not cut from OSM. They test exact decimetre positions and carry no ODbL obligations. WP14 brings the first real pack.
+2. **Hashing is copied, not imported,** so the package stays dependency-free and the file can join the browser bundle in WP15. The copy has a parity test.
+3. **Only buildings are triangulated.** Zones keep rings: WP17 needs point-in-polygon tests on them, not meshes.
+4. **Text files hash over LF text,** so a Windows checkout with CRLF still verifies (`.gitattributes` forces LF anyway).
+5. **World id and version rules (`WORLD_ID_RE`, `WORLD_VERSION_RE`) live in `pack.js`,** because the reader checks them too. The importer imports them.
+6. **The merge pass tries both orders at a vertex.** Two pieces of a closed one-way way meet head to tail in either order. The first version tried one order only; the gap showed up while designing the large-roundabout fixture, which now covers it.
+
+### O.6 Not verified, known limits
+
+- **No CLI and no fetch with retries yet.** WP13's `import-osm` needs retries, a mirror list, and a check that the body is JSON: the mirror above returned an HTML error with HTTP 200. It should also keep the raw response so a pack can be rebuilt offline.
+- **Bus and PSV lanes are not subtracted** (`lanes:psv`, `lanes:bus`), and `turn:lanes` is not read. A road with a bus lane gets one lane too many.
+- **Restrictions are stored unchecked.** A restriction with a `via` way, or whose ways do not meet at the `via` node, is kept as tagged. The router (WP13) must validate it before use.
+- **Zones that reach past the box are kept whole.** A large land-use relation can extend far outside the pack's box. Nothing clips it.
+- **Self-intersecting footprints** fail the triangulation check and are dropped, counted as `triangulation_<reason>`. The real extract had none.
+- **The 0.1° box cap was not tried against Overpass's limits.** A 3 × 3 km box is about 0.027° × 0.041°.

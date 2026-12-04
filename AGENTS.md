@@ -150,6 +150,22 @@ world active, `content.map.check()` on `synth-town-01` must still pass. Saved
 progress for a guided world lives under `<seed>_<scene>_<topo>_world-<id>_node`,
 never under the rural key. Tests: `npm run test:world`.
 
+**OSM import and world packs** (WP12, worlds-plan Appendix O) are Node-only so
+far, in `packages/world-plan/src/`: `osm/` (Overpass query, parse, tag rules
+with provenance, network, areas, `importOsm`), `geom/` (polygon helpers and
+the ear-clipping triangulator; buildings are triangulated at import) and
+`pack/` (`encodeWorldPack` / `decodeWorldPack`, fail closed; the pack id is the
+SHA-256 of the canonical manifest). `pack/hash.js` is a copy of
+`vehicle-content`'s canonical JSON and SHA-256 with `pk` names, kept equal by
+a parity test. Bump `WORLD_IMPORTER_VERSION` when the importer's output for
+the same input changes, and `WORLD_PACK_FORMAT_VERSION` when the file format
+changes. The fixtures `test/fixtures/*.osm.json` are synthetic (not OSM data)
+and generated: edit `test/fixtures/make-fixtures.js` and rerun it, or a test
+fails on the stale file. Never commit a real Overpass response outside a
+`worlds/<id>/<ver>/` pack with its ODbL `LICENSE` and `NOTICE.md`. These files
+are not bundled yet; when WP15 bundles them, the `poly` / `tri` / `pk` / `PK_`
+prefixes keep their top-level names distinct.
+
 **Script load order matters** (see `index.html`): `cluster → metrics → lanes →
 traffic → world → … → api → content → feedback → main`. The API bundle must
 load after `lanes.js` and `traffic.js` (it delegates lane changes to

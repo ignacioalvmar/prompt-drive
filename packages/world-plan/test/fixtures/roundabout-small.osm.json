@@ -1,0 +1,31 @@
+{
+  "version": 0.6,
+  "generator": "prompt-drive world-plan test fixture",
+  "osm3s": {
+    "timestamp_osm_base": "2026-01-01T00:00:00Z",
+    "copyright": "Synthetic test data for Prompt Drive. Not OpenStreetMap data."
+  },
+  "elements": [
+    {"type":"node","id":31,"lat":48.7651,"lon":11.4238632},
+    {"type":"node","id":32,"lat":48.7651763,"lon":11.4238154},
+    {"type":"node","id":33,"lat":48.7652079,"lon":11.4237},
+    {"type":"node","id":34,"lat":48.7651763,"lon":11.4235846},
+    {"type":"node","id":35,"lat":48.7651,"lon":11.4235368},
+    {"type":"node","id":36,"lat":48.7650237,"lon":11.4235846},
+    {"type":"node","id":37,"lat":48.7649921,"lon":11.4237},
+    {"type":"node","id":38,"lat":48.7650237,"lon":11.4238154},
+    {"type":"node","id":39,"lat":48.7651,"lon":11.4223397},
+    {"type":"node","id":41,"lat":48.7651,"lon":11.4250603},
+    {"type":"node","id":42,"lat":48.7659992,"lon":11.4237},
+    {"type":"node","id":43,"lat":48.7642008,"lon":11.4237},
+    {"type":"node","id":44,"lat":48.7633015,"lon":11.4237,"tags":{"highway":"mini_roundabout"}},
+    {"type":"node","id":45,"lat":48.7624023,"lon":11.4237},
+    {"type":"way","id":301,"nodes":[31,32,33,34,35,36,37,38,31],"tags":{"highway":"secondary","junction":"roundabout"}},
+    {"type":"way","id":302,"nodes":[39,35],"tags":{"highway":"residential"}},
+    {"type":"way","id":303,"nodes":[31,41],"tags":{"highway":"residential"}},
+    {"type":"way","id":304,"nodes":[33,42],"tags":{"highway":"residential"}},
+    {"type":"way","id":305,"nodes":[37,43],"tags":{"highway":"residential"}},
+    {"type":"way","id":306,"nodes":[43,44],"tags":{"highway":"residential"}},
+    {"type":"way","id":307,"nodes":[44,45],"tags":{"highway":"residential"}}
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "version": 0.6,
+  "generator": "prompt-drive world-plan test fixture",
+  "osm3s": {
+    "timestamp_osm_base": "2026-01-01T00:00:00Z",
+    "copyright": "Synthetic test data for Prompt Drive. Not OpenStreetMap data."
+  },
+  "elements": [
+    {"type":"node","id":9001,"lat":48.7651,"lon":11.4223397},
+    {"type":"node","id":9002,"lat":48.7651,"lon":11.4250603},
+    {"type":"node","id":9003,"lat":48.7642008,"lon":11.4237},
+    {"type":"node","id":9004,"lat":48.7659992,"lon":11.4237},
+    {"type":"node","id":9005,"lat":48.7655496,"lon":11.4223397},
+    {"type":"node","id":9006,"lat":48.7655496,"lon":11.4250603},
+    {"type":"way","id":901,"nodes":[9001,9002],"tags":{"highway":"primary","bridge":"yes","layer":"1"}},
+    {"type":"way","id":902,"nodes":[9003,9004],"tags":{"highway":"residential"}},
+    {"type":"way","id":903,"nodes":[9005,9006],"tags":{"highway":"secondary","tunnel":"yes","layer":"-1"}}
+  ]
+}
