@@ -1357,21 +1357,23 @@ src = replaceOnce(
 // --- Patch: per-vehicle autopilot bend speed. The bend target was a fixed
 // 15 m/s blended toward topSpeed·k on straights — above a slow vehicle's top
 // speed, so it would corner faster than it cruises. `metrics.bendSpeed`
-// (default 15, i.e. unchanged for Roadster/Truck) caps it. ---
+// (default 15, i.e. unchanged for Roadster/Truck) caps it. The straight-road
+// speed goes through WR_cruiseTop: a guided world's speed limit (a highway at
+// 130 km/h) raises it; elsewhere it is unchanged. ---
 src = replaceOnce(
   src,
   `      if (Fe.value.autodriveSide == 0) {
         this.lookahead = 15 + this.bendinessVal * (Ae.metrics.topSpeed * 0.8 - 15);`,
   `      const pdBend = Ae.metrics.bendSpeed || 15;
       if (Fe.value.autodriveSide == 0) {
-        this.lookahead = pdBend + this.bendinessVal * (Ae.metrics.topSpeed * 0.8 - pdBend);`,
+        this.lookahead = pdBend + this.bendinessVal * (WR_cruiseTop(Ae.metrics.topSpeed * 0.8, si.vehicleNode, Ae.metrics.topSpeed) - pdBend);`,
   'autopilot bend speed (centre)',
 );
 
 src = replaceOnce(
   src,
   `        this.lookahead = 15 + this.bendinessVal * (Ae.metrics.topSpeed * 0.6 - 15);`,
-  `        this.lookahead = pdBend + this.bendinessVal * (Ae.metrics.topSpeed * 0.6 - pdBend);`,
+  `        this.lookahead = pdBend + this.bendinessVal * (WR_cruiseTop(Ae.metrics.topSpeed * 0.6, si.vehicleNode, Ae.metrics.topSpeed) - pdBend);`,
   'autopilot bend speed (lane)',
 );
 
@@ -1667,12 +1669,23 @@ src = replaceOnce(
       node.wrDeco = null;
     }
     try {
-      // Flat ground beyond the verge under the street kit's pavement (WP8).
-      const ap = WR_get()._apron ? WR_get()._apron(node.i) : 0;
+      // Flat ground beyond the verge under the street kit's pavement (WP8)
+      // or the highway kit's cross-section (WP10).
+      const ap = WR_get()._apron ? WR_get()._apron(node.i, node.w) : 0;
       node.wrApron = typeof ap === "number" && isFinite(ap) && ap > 0 ? Math.min(ap, 20) : 0;
     } catch (wrErr) {
       node.wrApron = 0;
     }
+    try {
+      // The highway kit's guardrail (driver's left) and median barrier
+      // (right) stop the car as the engine's own walls do (WP10). Set before
+      // the engine's wall generators run, which then leave the node alone.
+      const wl = WR_get()._walls ? WR_get()._walls(node.i, node.w) : null;
+      if (wl) {
+        if (typeof wl.left === "number" && isFinite(wl.left) && wl.left > node.w) node.lWallDist = wl.left;
+        if (typeof wl.right === "number" && isFinite(wl.right) && wl.right > node.w) node.rWallDist = wl.right;
+      }
+    } catch (wrErr) {}
   };
   // Apron (WP8) at a road projection l (node l.n, fraction l.t to the next
   // node): metres added to the flat strip of the terrain. 0 on the rural road.
@@ -1805,6 +1818,9 @@ src = replaceOnce(
   const WR_VMAX_DECEL = 2;
   const WR_VMAX_NODES = 40;
   const WR_VMAX_BRAKE = 8;
+  // Share of the limit below it over which the throttle fades out while the
+  // autopilot holds a limit (native: 20% of its target).
+  const WR_VMAX_HOLD = 0.02;
   const WR_vmaxAhead = (node, x, z) => {
     if (!node || !WR_on()) return Infinity;
     let lim = Infinity;
@@ -1824,6 +1840,17 @@ src = replaceOnce(
       node = nx;
     }
     return lim;
+  };
+  // Autopilot cruise speed on a straight (m/s). The engine cruises at a share
+  // of the vehicle's top speed (native: topSpeed * 0.6 in a lane, 0.8 on the
+  // centre line), 97 km/h for the Roadster. Where a guided world sets a limit
+  // at the car's node, the straight-road target is raised to 10% over it (up
+  // to 95% of the top speed), so on a straight the limit binds and the car
+  // holds it (WR_vmaxAhead, WR_VMAX_HOLD): a highway is driven at 130 km/h.
+  // Bends still slow it as before. Rural: the native speed.
+  const WR_cruiseTop = (native, node, topSpeed) => {
+    if (!WR_onC() || !node || !(node.vmax > 0)) return native;
+    return Math.max(native, Math.min(node.vmax * 1.1, topSpeed * 0.95));
   };
   const laneNextWidth = prevW => {`,
   'WorldRoads helpers',
@@ -1988,6 +2015,17 @@ src = replaceOnce(
   `          this.inputs.brake *= this.brakeFactor;
           if (wrVmaxBound) this.inputs.brake = Math.max(this.inputs.brake, (Ae.speed / this.targetSpeed - 1) * WR_VMAX_BRAKE);`,
   'WorldRoads autopilot limit brake gain',
+);
+// The native throttle fades out over the last 20% below the target, so the
+// car settles well short of it (114 km/h for a 130 km/h target). Held at a
+// limit, it fades over the last WR_VMAX_HOLD instead: the car cruises within
+// about 2% of the limit.
+src = replaceOnce(
+  src,
+  `          this.inputs.accel = Ae.metrics.accel * (1 - Math.max(0.1, (Ae.speed - this.targetSpeed * 0.8) / (this.targetSpeed * 0.2)));`,
+  `          this.inputs.accel = Ae.metrics.accel * (1 - Math.max(0.1, (Ae.speed - this.targetSpeed * 0.8) / (this.targetSpeed * 0.2)));
+          if (wrVmaxBound) this.inputs.accel = Ae.metrics.accel * Math.min(1, Math.max(0.1, (this.targetSpeed - Ae.speed) / (this.targetSpeed * WR_VMAX_HOLD)));`,
+  'WorldRoads autopilot limit hold',
 );
 
 // --- Patch (seam S4): in a guided world the Hills scene builds its heightmap,

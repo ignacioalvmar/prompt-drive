@@ -376,7 +376,7 @@ test('list() names every kind and the built-in test tables', () => {
     ['test:lanes', 276, true, false], ['test:deco', 702, true, true],
   ]);
   assert.deepEqual(l.decoProfiles.map((p) => [p.name, p.walls, p.signs, p.grass, p.trees]), [
-    ['rural', true, true, 0, 0], ['motorway', false, false, 1.5, 10], ['suburban', false, false, 12, 45],
+    ['rural', true, true, 0, 0], ['motorway', false, false, 20.5, 27], ['suburban', false, false, 12, 45],
     ['urban', false, false, 25, 120], ['industrial', false, false, 20, 80],
   ]);
 });

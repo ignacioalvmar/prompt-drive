@@ -265,7 +265,7 @@ test('pose chunks are deterministic in any order', () => {
 test('the highway cross-section is a valid lane and decoration table', () => {
   const lanes = checkLaneSegments(HIGHWAY_LANES);
   assert.equal(lanes.ok, true);
-  assert.deepEqual(lanes.value, [[1, { forward: 2, backward: 2, width: 3.5, vmax: 36.1 }]]);
+  assert.deepEqual(lanes.value, [[1, { forward: 3, backward: 0, width: 3.5, vmax: 36.1 }]]);
   assert.equal(Math.round(36.1 * 3.6), 130);
   assert.deepEqual(checkDecoSegments(HIGHWAY_DECO).value, [[1, 'motorway']]);
   assert.equal(HIGHWAY_STREAM, 'highway/layout/v1');

@@ -18,8 +18,10 @@
 // seed. Compose them as createSteerCorridor(createCurvatureProfile(
 // highwayFeatureSource(createSynthRng(seed, HIGHWAY_STREAM)))).
 //
-// HIGHWAY_LANES and HIGHWAY_DECO are the cross-section the facade stamps
-// until the highway kit (WP10) brings its own.
+// HIGHWAY_LANES and HIGHWAY_DECO are what the facade stamps on every node:
+// the engine drives one 3-lane carriageway, and the motorway zone brings the
+// highway kit (hwkit.js, WP10), which builds the median and the oncoming
+// carriageway beside it as scenery.
 //
 // This file is bundled into static/js/world.js as is: keep it free of imports.
 
@@ -44,10 +46,14 @@ export const HIGHWAY_RULES = Object.freeze({
   drift: 60 * HW_DEG,
 });
 
-/** Lanes of the highway until WP10: 2+2 at 3.5 m, 130 km/h (36.1 m/s). */
-export const HIGHWAY_LANES = Object.freeze([[1, Object.freeze({ forward: 2, backward: 2, width: 3.5, vmax: 36.1 })]]);
+/**
+ * Lanes of the highway: one carriageway of three 3.5 m lanes, all forward,
+ * at 130 km/h (36.1 m/s). With no oncoming lanes the engine puts the ego in
+ * the lane next to the +n edge, where the kit's median runs.
+ */
+export const HIGHWAY_LANES = Object.freeze([[1, Object.freeze({ forward: 3, backward: 0, width: 3.5, vmax: 36.1 })]]);
 
-/** Roadside of the highway: the motorway profile everywhere. */
+/** Roadside of the highway: the motorway profile (and the highway kit) everywhere. */
 export const HIGHWAY_DECO = Object.freeze([[1, 'motorway']]);
 
 /** Clothoid length (m) for an arc of radius r. */

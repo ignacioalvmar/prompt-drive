@@ -35,9 +35,11 @@ export const DECO_PROFILES = Object.freeze({
     label: 'Engine decoration: walls, signs, grass and trees as on the rural road',
     walls: true, signs: true, grass: 0, trees: 0,
   }),
+  // Clear of the highway kit (hwkit.js) for a carriageway of up to three
+  // 3.5 m lanes: its far noise wall ends 2w + 8.75 m out (19.25 m).
   motorway: Object.freeze({
-    label: 'Motorway: no engine walls or signs; grass from 1.5 m, trees from 10 m',
-    walls: false, signs: false, grass: 1.5, trees: 10,
+    label: 'Motorway: no engine walls or signs; grass from 20.5 m, trees from 27 m',
+    walls: false, signs: false, grass: 20.5, trees: 27,
   }),
   suburban: Object.freeze({
     label: 'Suburban street: no engine walls or signs; grass from 12 m, trees from 45 m',

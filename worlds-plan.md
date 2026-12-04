@@ -1,6 +1,6 @@
 # Worlds plan — highway, suburban, urban and OpenStreetMap map worlds
 
-**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 onward not started.
+**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 onward not started.
 **Audience:** AI coding agents implementing and verifying the work packages in §6. Every claim is anchored to a file (and line where load-bearing). `D` = `src-extracted/deobfuscated.js`. Verify anchors before patching — line numbers drift.
 
 Companion docs: [`AGENTS.md`](AGENTS.md) (build pipeline, extension pattern, engine symbol map), [`API.md`](API.md) (integration API), [`docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md`](docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md) (content packs; names `wgs84` / OSM as the future extension point).
@@ -189,7 +189,7 @@ Fillet at the minimum R = 15 m: a 60° corner sets back 8.7 m and cuts 2.3 m; 90
 ### 4.8 Scenery
 
 - `src/world/scenery/`: `three.js` (export resolver with behavioural asserts), `env.js` (lights, fog, night factor, `groundY`, road-material clone), `geom.js`, `rng.js`, `kits.js`, `plan.js`, `source-synth.js`, `source-osm.js`, `atlas.js`, `build-ground.js`, `build-buildings.js`, `build-highway.js`, `props.js`, `Scenery.js`.
-- Chunk = 8 corridor nodes (about 80 m), one `Group` per chunk with merged static meshes. Buildings live in `[i−16, i+80]` nodes (capped by fog), ground in `[i−16, i+32]`. Builds are time-sliced on the main thread.
+- Chunk = 8 corridor nodes (about 80 m), one `Group` per chunk with merged static meshes. Buildings live in `[i−16, i+80]` nodes (capped by fog), ground in `[i−16, i+32]`. Builds are time-sliced on the main thread. *Highway as built (WP10, M.1):* 20-node chunks in `[i−12, i+88]`, two meshes each (the kit, and its paving in the engine's road material), one build per pass.
 - Road-adjacent geometry (kerbs, junction patches) is built from **live** node `ps / ns / w`; everything else from `env.groundY`, a replica of `lerpHeight` (D:3595-3622).
 - Junction patch: an unmarked quad over the engine ribbon using a clone of the engine road material, so colours match at every time of day. Decals use `polygonOffset` and a distance cap (depth precision is about 2 cm at 330 m).
 - Buildings: per-floor wall bands, plinth below ground, flat or gable roofs, one Lambert material with a runtime canvas facade atlas and an emissive map for lit windows. No new lights.
@@ -209,6 +209,8 @@ Fillet at the minimum R = 15 m: a 60° corner sets back 8.7 m and cuts 2.3 m; 90
 | rural | Engine default | None | Engine default |
 
 OSM supplies geometry, class and zone; the kit fills widths, heights, style and props.
+
+*Motorway as built (WP10, Appendix M):* the engine carriageway is one-way. Outward on the driver's left: a 2.5 m hard shoulder, a W-beam guardrail, and a noise wall where one is placed. On the driver's right: a 4 m paved median with a concrete barrier, then the mirrored carriageway (as wide as the engine's, with as many lanes), its hard shoulder, guardrail and noise walls. Overpasses, gantries and noise walls are laid out from the scene seed. The guardrail and the median barrier stop the car (node wall distances). Grass grows from 20.5 m, trees from 27 m (M.1).
 
 ### 4.10 Synthetic kinds
 
@@ -317,11 +319,12 @@ Sizes are T-shirt sizes. Every WP ends with `npm run build`, the tests, and the 
 - **Acceptance:** 100k nodes satisfy the self-proximity rule; chunks are deterministic.
 - **As built:** `synth/{rng,profile,highway,build}.js` and `corridor/{steer,poses,proximity}.js`; `?world=highway` is selectable, laid out from the engine's own seed through a new seam (`WR_begin`, L.1). The highway steers straight from its curvature profile; the fillet-and-march builder stays with WP13 (L.4).
 
-### WP10 — Highway kit — **M** — *Milestone A*
+### WP10 — Highway kit — **M** — *Milestone A* — done (M)
 
 - **Goal:** one-way engine carriageway, median, mirrored carriageway as scenery, guardrails, overpasses, gantries, noise walls.
 - **Files (new):** `src/world/scenery/build-highway.js`. **Depends on:** WP4, WP8, WP9.
 - **Acceptance:** endless highway drive; guardrails continuous; overpass every 1.2-2.5 km; autopilot holds its lane at top speed; +≤ 12 draw calls.
+- **As built:** the geometry and the seeded feature layout are pure and tested in Node (`packages/world-plan/src/hwkit.js`); `build-highway.js` holds the engine glue (road material, ground sampler, streaming layout). The highway carries 3+0 lanes. Two engine changes go with it: node wall distances from the kit (`_walls`), and an autopilot that cruises at a guided world's limit (`WR_cruiseTop`, `WR_VMAX_HOLD`, M.1).
 
 ### WP11 — Right-hand traffic — **L**
 
@@ -425,6 +428,9 @@ WP12-WP13 are pure Node work and can run in parallel with WP3-WP10.
 | Self-proximity, same pass | Pairs fewer than `ceil(D / STEP)` nodes apart (4 for 40 m, 7 for 70 m) are one pass, not a return | `SELF_PROXIMITY`, `checkSelfProximity` (WP9, L.4) |
 | `STEER_QUANT` | 1e4: steers are whole multiples of 1e-4 (int16 in chunks) | WP9, L.1 |
 | Synthetic chunk | 1,024 nodes, 16 chunks kept (LRU) | `CORRIDOR_CHUNK_NODES`, WP9 |
+| Highway features | First overpass at node 60-110, then every 120-250 nodes; a gantry per carriageway between two overpasses with chance 0.7 / 0.5, at least 15 nodes from both; a noise wall per side with chance 0.35, 30-110 nodes long | `HIGHWAY_FEATURE_RULES`, WP10 (M.1) |
+| Highway scenery range | 20-node chunks, 12 nodes behind to 88 ahead, 1 build per pass | `SC_HIGHWAY_LAYOUT`, WP10 |
+| Autopilot at a limit | Straight-road target raised to `min(1.1·vmax, 0.95·topSpeed)`; throttle fades over the last 2 % below a binding limit (native: 20 % of its target) | `WR_cruiseTop`, `WR_VMAX_HOLD`, WP10 (M.1) |
 | `LANE_LOOKAHEAD`, `LANE_RAMP` | 60, 9 nodes | D:3028, D:3031 |
 
 ## Appendix B — Horizons by view LOD (nodes)
@@ -1011,7 +1017,7 @@ Done on 2026-12-03, same harness as Appendix E (seed `3b2f86cd`). Worlds used: `
 2. **No `geom.js`, `rng.js`, `build-ground.js`, `env.groundY` or road-material clone yet.** Kerbs follow the live road samples, so they need no ground replica, and nothing random is placed. These come with the first layer that needs them (buildings, junction patches).
 3. **A chunk is one mesh, not a Group.** The root is a single Group (`world-scenery`) in the world container.
 4. **The kerb has no collision.** The car can drive over it; the physics knows only the engine road. Follow-up: a kerb strike or a lateral limit.
-5. **`arterial.urban` and parking lanes** wait for map worlds; `motorway` has no kerb, and its guardrails come with WP10.
+5. **`arterial.urban` and parking lanes** wait for map worlds; `motorway` has no kerb, and its guardrails come with WP10. *Done in WP10 (M.1).*
 6. **The apron covers the pavement plus 0.6 m**, not a building setback; buildings (WP16, WP18, WP19) widen it per kit.
 7. **Range:** 36 nodes ahead (at least 360 m) instead of `[i−16, i+32]`, to meet the 300 m kerb criterion; 2 chunks per pass at about 1 ms each.
 
@@ -1076,12 +1082,12 @@ Done on 2026-12-03, same harness as Appendix E. Seeds: `3b2f86cd` (the stored se
 2. **Clothoid transitions and a turn range** (12-45°) were added to §4.10's rules. Without transitions, the steer would jump from 0 to 0.036 at an arc entry. With them, the steer changes by at most 0.0046 per node.
 3. **The engine's seed is handed over by a new seam** (`WR_begin`, part of S7). The seed lives in a module variable (`Ze`) that `WorldRoads` cannot read, and a live seed change regenerates without reloading the page.
 4. **The self-proximity rule needs a same-pass window.** Neighbouring nodes are always close, so pairs fewer than `ceil(D / STEP)` nodes apart do not count as a return. That is exact for gentle roads; corner-heavy kinds (WP13, WP18) need a turn-aware window.
-5. **Interim cross-section.** The single engine carriageway carries 2+2 lanes at 130 km/h with a `motorway` roadside. WP10 makes it one-way with a mirrored carriageway as scenery, and adds guardrails, median, overpasses and gantries. No guardrails yet: the `motorway` kit has no kerb.
+5. **Interim cross-section.** The single engine carriageway carries 2+2 lanes at 130 km/h with a `motorway` roadside. WP10 makes it one-way with a mirrored carriageway as scenery, and adds guardrails, median, overpasses and gantries. No guardrails yet: the `motorway` kit has no kerb. *Done in WP10: 3+0 lanes and the highway kit (M.1).*
 6. **The highway starts at the engine's origin** (no `pose0`), straight for at least 500 m.
 
 ### L.5 Not verified, known limits
 
-- **The autopilot cruises at 89 km/h** on a 130 km/h road. It holds its lane there, but WP10's "holds its lane at top speed" needs the autopilot to reach the limit.
+- **The autopilot cruises at 89 km/h** on a 130 km/h road. It holds its lane there, but WP10's "holds its lane at top speed" needs the autopilot to reach the limit. *Fixed in WP10: 128 km/h (M.1, M.3).*
 - **The live drive covered 3.3 km and one curve.** The 100k-node claims are offline. The live checks covered chunks 0-1 only; Node tests cover random access to chunk 59.
 - **Upstream: the scene menu's seed change never regenerated live**, on any road. Its `jh` "seed" listener calls `el.recordSeed`, which reads `playerProfile.seeds`. `playerProfile` stays `{}` because `loadPlayerProfile()` is never called (the analytics socket is absent), so the call threw before `regenerateAll()`. `Ve` had already stored the seed, so only the next load, or another regeneration, used it. *Fixed after WP9 (L.7).*
 - Traffic on the highway was not driven; WP5 covers per-node `vmax` for traffic.
@@ -1100,3 +1106,95 @@ Done on 2026-12-03, same harness as Appendix E. Seeds: `3b2f86cd` (the stored se
 - **Highway, `b4e6eba7` → `3b2f86cd` from the menu:** regenerated live with `synth().seed` `3b2f86cd`, `seedSource` `engine`. Nodes 5-2,005 are exact against the replay, and their checksum, 239710680, equals Node's.
 - **Known limit (content layer, pre-existing):** `RoadGraph` records the road once per page load and never resets, so after a live regeneration `content.map.check` still compares the old road. Right after the rural switch above it answered `map_mismatch` at node 50, reporting the previous seed's position, although the live node 50 matched the pin. Live topography changes did the same before this fix. Reload before checking a map again (API.md, *Content layer*). Teaching `RoadGraph` to reset on regeneration is a separate change.
 - `npm run build` changes only the main bundle; `test:build` 6, `test:world` 112, `test:content` 35 pass.
+
+## Appendix M — WP10 results (Milestone A)
+
+Done on 2026-12-04, same harness as Appendix E. Seeds: `3b2f86cd` (the stored seed, browser) and `b4e6eba7` (the content-map seed, Node and the rural gate).
+
+### M.1 What changed
+
+- **Lanes** (`synth/highway.js`): the engine carriageway is one-way, 3+0 lanes of 3.5 m at 36.1 m/s (130 km/h), so `w` is 5.25. With no oncoming lanes the autopilot drives the lane next to the +n edge (the driver's right), 3.5 m from the midline, so the median and the mirrored carriageway go on that side. Lanes are not steers: `HIGHWAY_VERSION` stays 1 and the steer golden hash is unchanged.
+- **Kit table and geometry** (`packages/world-plan/src/hwkit.js`, new, bundled, names `HK_` / `hk`). Offsets are measured from the carriageway edge `w`; from the mirrored carriageway outward, add its width `2w`:
+
+  | Side | Cross-section |
+  | --- | --- |
+  | Driver's left (−n) | hard shoulder to 2.5 m; W-beam guardrail (0.45-0.76 m, posts every 4 m), face at 3 m; noise wall face at 4.5 m where placed |
+  | Driver's right (+n) | inner shoulder to 0.75 m; concrete step barrier 0.85 m high, centred at 2 m; paving to 4 m; the mirrored carriageway, `2w` wide with the same lane count; hard shoulder to 6.5 m + `2w`; guardrail face at 7 m + `2w`; noise wall face at 8.5 m + `2w` |
+
+  - Noise walls are 5 m panels (1 m buried) between posts every 4 m.
+  - An overpass is a single-span deck, 1.3 m deep and 12 m wide, with parapets. It clears the road by 5.3 m and rests on abutments 1 m behind the noise-wall line. 60 m earth ramps run down to the ground on both sides.
+  - A gantry stands over one carriageway: a post behind the guardrail, a post in the median, a box beam at 6.7-7.5 m, and two blue signs of 4.6 × 2.6 m facing the traffic.
+  - `buildHighwayArrays(frames, opts)` sweeps the pieces along the live road samples (`node.ps` / `ns`), like the street kit, in two sets of arrays. The *kit* arrays (one Lambert material with vertex colours) hold rails, posts, barrier, walls, overpasses and gantries. The *road* arrays hold the shoulders, the median and the mirrored carriageway.
+  - The road arrays carry the engine's `laneParam` attribute. The mirrored carriageway gets `[w, lanes, −1]` and real `uv`s, so it shows the engine's own markings, dashes in phase across chunks. Unmarked paving gets a one-lane parameter with `uv.x` kept inside the lane.
+  - Runs end in caps only where the kit starts or stops.
+- **Features** (`createHighwayFeatures(rng)` on stream `highway/kit/v1` of the scene seed):
+  - Layout: the first overpass comes at node 60-110, then one every 120-250 nodes (1.2-2.5 km).
+  - Each block between two overpasses draws eleven numbers in a fixed order. They place at most one gantry per carriageway (chance 0.7 near, 0.5 far, at least 15 nodes from either overpass) and at most one noise wall per side (chance 0.35, 30-110 nodes long).
+  - Blocks are laid out lazily, so the layout is a pure function of the seed whatever order it is asked in.
+  - Constants: `HIGHWAY_KIT_VERSION` 1, `HIGHWAY_FEATURE_RULES`.
+- **Scenery** (`src/world/scenery/`):
+  - `build-highway.js` (new) holds the engine glue:
+    - `scRoadMaterialOf(world)`, the road material of a live `roadController` segment with `laneParam`;
+    - `scGroundSampler(world)`, the near-grid height, else the heightmap, for the ramps;
+    - `scHighwayPieces`;
+    - `SC_HIGHWAY_LAYOUT`: 20-node chunks from 12 nodes behind to 88 ahead (120 m behind, 880 m ahead), one build per pass.
+  - `Scenery.js` is generalised. It takes a kit lookup, a layout and a feature source, merges the kerb and highway-kit arrays into one Lambert mesh per chunk, and adds a second mesh, `world-scenery-paving-<c>`, in the engine's road material (fallback: plain grey `0x3a3a3a`). It reports `layout`, `objects` and `paving` in `state()`.
+  - At most 6 chunks × 2 meshes = 12 draw calls.
+- **Facade** (`src/world/WorldRoads.js`):
+  - The scenery layer is built when a zone has a kerbed *or* a highway kit; the inactive reason is now `no_kit` (was `no_kerbed_zone`).
+  - The feature layout follows the seed the engine names (`_engineBegin`, now in every guided world) and rebuilds when it changes.
+  - New `scenery.features(from, to)` (codes `no_highway`, `bad_range`), and `state().highway` `{ version, seed, seedSource, layout }`.
+  - Engine contract: `_apron(k, w)` now gets the node width, and the new `_walls(k, w)` returns `{ left, right }` for motorway nodes. Left is the guardrail face, `w` + 3 (8.25 m). Right is the foot of the median barrier, `w` + 1.68 (6.93 m). The apron is `2w` + 9.35 (19.85 m, under the stamp's 20 m cap).
+- **Decoration** (`deco.js`, `kits.js`): the `motorway` profile clears grass to 20.5 m and trees to 27 m (was 1.5 / 10), so nothing grows through the median, the far carriageway or the walls. The `motorway` kit gains `highway: true`, and `kitForProfile` reports it.
+- **Engine** (`scripts/build-main.js`). The rural road is unaffected: every change below is gated on an active guided world.
+  - **Walls.** `WR_stamp` writes `_walls` into `node.lWallDist` / `rWallDist` (only finite values wider than `w`) before the engine's wall generators run. The terrain's ground test, the autopilot's steer damping and traffic then treat the guardrail and the median barrier as the road's walls.
+  - **Cruise target.** `WR_cruiseTop(native, node, topSpeed)` raises the autopilot's straight-road target (in the two bend-lookahead patches) to `min(1.1·vmax, 0.95·topSpeed)` where the car's node has a limit above the native target. The native target is `topSpeed · 0.6`, 97 km/h for the Roadster. The limit then binds through `WR_vmaxAhead`.
+  - **Limit hold.** New patch *WorldRoads autopilot limit hold*: while a limit binds, the throttle fades over the last `WR_VMAX_HOLD` = 2 % below it instead of the native 20 %. The car cruises just under the limit instead of 11 % below it. This also tightens the cruise of test worlds whose limit is below the native target, such as `test:lanes` at 90 km/h.
+- **Docs and UI:** registry label (3 lanes each way, median, guardrails, overpasses, gantries), API.md, README, AGENTS.md (bundle list, `HK_` prefix, `_walls`).
+- **Tests:**
+  - `packages/world-plan/test/hwkit.test.js` (8, new): the cross-section, feature spacing and determinism, finite and correctly wound geometry, seamless chunk joins with dashes in phase, overpass clearance and ramps, which way gantries and walls face, and kit runs with caps.
+  - `test/world/scenery.test.js` (+3): the 12-draw-call layout with the road material, features by seed with walls and apron, and the fallback paving.
+  - Updated for 3+0 lanes and the new motorway bands: `synthetic.test.js`, `synth.test.js`, `facade.test.js`, `kits.test.js`.
+
+### M.2 Acceptance
+
+| Criterion | Result |
+| --- | --- |
+| Endless highway drive | **Pass.** One autopilot drive over nodes 1,019-1,927 (9.1 km), with no console error and `scenery.state().failed` null at every sample from 1,019 to 1,686; the drive went on to 1,927 without trouble. Scenery stayed in range: 6 chunks, 12 meshes, about 52k triangles. The kit layout is drawn lazily to any node (Node: 100k nodes) |
+| Guardrails continuous | **Pass.** At 203 samples (nodes 1,019-1,686, one a second), every chunk in range was one unbroken motorway run over all its nodes. In Node, two chunks meet with the same triangles as one chunk and no caps, and caps appear only where the kit starts or stops. Every live node carries the wall distances (8.25 / 6.93 m over 300 nodes ahead) |
+| Overpass every 1.2-2.5 km | **Pass.** Seed `3b2f86cd`, nodes 0-5,000: 29 overpasses, the first at node 73, then gaps of 127-246 nodes (mean 1.74 km). The drive passed overpasses at 1,048, 1,208, 1,386, 1,632 and 1,787 |
+| Autopilot holds its lane at top speed | **Pass**, taking "top speed" as the road's limit (130 km/h; the Roadster could do 162 km/h). Nodes 1,019-1,686: speed 127.9-128.4 km/h, lateral offset 3.46-3.54 m against a lane centre of 3.5 m. Through a curve of about R 1,000 m (heading change 0.01 rad per node) it held 128 km/h at 3.46-3.48 m |
+| +≤ 12 draw calls | **Pass.** +10 to +12 per frame with the layer shown against hidden (draw calls counted between default-framebuffer clears; baseline 82-92). The layout caps it at 12 (6 chunks × 2 meshes; Node test) |
+
+### M.3 Verification in the browser
+
+| Check | Result |
+| --- | --- |
+| Load `?world=highway`, seed `3b2f86cd` | Every live node is 3+0 at `w` 5.25 with `vmax` 36.1. `lWallDist` 8.25, `rWallDist` 6.93 and `wrApron` 19.85 on all 300 nodes ahead of the car. `state().paving` is `roadController`: the paving uses the engine's road material |
+| Look | Shoulders, median and mirrored carriageway match the road's asphalt and markings. Guardrails both sides, the median barrier, and noise walls on both sides at 1,433-1,505. An overpass from 60 m (abutments beyond both guardrails, deck over both carriageways) and a two-sign gantry over the ego carriageway at 1,933 |
+| Streaming | `builds` 60 and `disposed` 54 at node 1,391: chunks are built ahead and dropped behind. `rebuilds` 0, `resets` 0 |
+| Features API | `scenery.features(0, 5000)` lists the overpasses, gantries (`far` for the mirrored carriageway) and walls (`left` / `right`) of the seed. `state().highway` is `{ version: 1, seed: '3b2f86cd', seedSource: 'engine', layout: { laidOut, overpasses, gantries, walls } }` |
+| Rural unchanged | Seed `b4e6eba7`, `normal`, no world: `content.map.check('synth-town-01', '2026.11')` → `{ ok: true }`. `scenery.state()` is `{ active: false, reason: 'rural' }` |
+| Build and tests | WP10 changes `world.js` and the main bundle (`_walls`, the cruise and limit-hold patches); a final full `npm run build` reproduces every bundle byte for byte. `test:world` 123, `test:build` 6, `test:content` 35, all pass |
+
+### M.4 Changes from the plan
+
+1. **The kit is mostly a package.** Geometry and feature layout are pure (`hwkit.js`) and tested in Node. `build-highway.js` holds only what needs the live engine.
+2. **3+0 lanes on the engine road.** The plan's "one-way engine carriageway" is three lanes. The ego drives the lane next to the median: the engine's one-way lane rule puts it there, and handedness is WP11's.
+3. **Collision through node wall distances**, not engine guardrail objects. The engine's own walls stay off (`motorway` decoration), and its ground test, autopilot and traffic read the kit's distances.
+4. **The autopilot had to change.** Reaching the limit needed a higher straight-road target and a tighter throttle fade (`WR_cruiseTop`, `WR_VMAX_HOLD`). Both are inert on the rural road.
+5. **Highway chunks are 20 nodes** with two meshes each, so a draw-call budget of 12 covers 880 m ahead. Street kits keep 8-node chunks.
+6. **The motorway vegetation bands moved** from 1.5 / 10 m to 20.5 / 27 m, to clear the mirrored carriageway.
+7. **No junctions or ramps; overpasses carry no road traffic; signs carry no text.** The mirrored carriageway has no traffic (ghost traffic stays under *Later*).
+
+### M.5 Not verified, known limits
+
+- **The guardrail collision was not driven into.** The node values and the engine paths that read them are verified; a deliberate crash was not.
+- **The hard shoulders and the median are scenery.** The engine treats them as off the road (`onRoad` false, verge grip), as it does any verge.
+- **The ego cruises in the lane next to the median**, the overtaking lane of a left-hand motorway (WP11).
+- **The kit ends about 880 m ahead.** Fog is linear from 700 to 1,400 m, so on a long straight the far end of the kit appears about a quarter fogged.
+- **The cross-section fits the apron cap for `w` ≤ 5.325 m**, and the far wall stays inside the grass band for `w` ≤ 5.875 m. The highway's `w` is fixed at 5.25.
+- **The vegetation band is symmetric.** Beyond the left noise wall about 15 m of ground has no grass blades. The ground colour is green, so it reads as mown verge.
+- **Kit meshes cast no shadows**; the paving receives them.
+- **A `motorway` zone in a custom spec gets the whole kit**, mirrored carriageway included, even if its engine carriageway is two-way.
+- **Traffic on the highway was not driven** (as L.5). The console's 404 for `GET /null` is pre-existing (K.3).

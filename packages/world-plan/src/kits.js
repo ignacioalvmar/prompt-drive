@@ -8,8 +8,9 @@
 // node's half-width w); heights are metres above the road surface.
 //
 // Each decoration profile (deco.js) maps to one kit. `rural` has none: the
-// engine's own verge stays. `motorway` has no kerb; its guardrails and verge
-// come with the highway kit (WP10).
+// engine's own verge stays. `motorway` has no kerb: it is the highway kit
+// (hwkit.js, WP10), whose shoulders, median, mirrored carriageway, guardrails
+// and noise walls are built there (`highway: true`).
 //
 // buildKerbArrays turns a run of road samples into vertex arrays (positions,
 // normals, colours, indices) for one mesh. It is pure so Node tests can check
@@ -48,8 +49,8 @@ export const KITS = Object.freeze({
     kerb: true, verge: 0, sidewalk: 2.0,
   }),
   motorway: Object.freeze({
-    label: 'Motorway: no kerb (guardrails and verge come with the highway kit)',
-    kerb: false, verge: 0, sidewalk: 0,
+    label: 'Motorway: the highway kit (shoulders, median, mirrored carriageway, guardrails, noise walls, overpasses, gantries)',
+    kerb: false, verge: 0, sidewalk: 0, highway: true,
   }),
 });
 
@@ -66,9 +67,10 @@ const kitCache = {};
 
 /**
  * Kit of a decoration profile name (or of a profile object with a `name`):
- * a frozen { name, label, kerb, verge, sidewalk, apron, faces }, or null.
- * The same object is returned for the same kit, so callers may compare kits
- * with ===.
+ * a frozen { name, label, kerb, verge, sidewalk, highway, apron, faces }, or
+ * null. The same object is returned for the same kit, so callers may compare
+ * kits with ===. A highway kit's apron depends on the carriageway width
+ * (highwayKitApron in hwkit.js); `apron` is 0 here.
  */
 export function kitForProfile(profile) {
   const name = profile && typeof profile === 'object' ? profile.name : profile;
@@ -83,6 +85,7 @@ export function kitForProfile(profile) {
       kerb: k.kerb,
       verge: k.verge,
       sidewalk: k.sidewalk,
+      highway: !!k.highway,
       apron: kitApron(k),
       faces: kitFaces(k),
     });

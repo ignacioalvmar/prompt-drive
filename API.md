@@ -1335,14 +1335,17 @@ arrive later. Agents use [`PromptDrive.world.*`](#worlds--world) and the
   motorway laid out from `scene.seed`: straights of 0.5-3 km and curves of
   radius 600-2,000 m turning 12-45°, entered and left on clothoid
   transitions, with the heading kept within ±60° of the first straight, so
-  the road never comes back on itself. It carries 2+2 lanes of 3.5 m at
-  130 km/h (36.1 m/s) and the `motorway` roadside everywhere, on `gentle`
-  terrain; it takes no table, lanes, decoration or pose (`bad_config`). The
-  same seed always gives the same road, node for node; another seed
-  (`scene.seed`, `?seed=`, the scene menu) gives another one. The engine
-  hands its seed over each time it starts a road, so a new seed from the
-  scene menu lays out a new highway live, without a reload. Guardrails,
-  median and overpasses come with the highway kit (worlds-plan.md WP10).
+  the road never comes back on itself. The engine road is one carriageway
+  of 3 lanes of 3.5 m, all one way, at 130 km/h (36.1 m/s), with the
+  `motorway` roadside and the highway kit everywhere, on `gentle` terrain;
+  it takes no table, lanes, decoration or pose (`bad_config`). The
+  autopilot drives the lane next to the median, 3.5 m right of the
+  midline, and cruises at about 128 km/h. The same seed always gives the
+  same road, node for node, and the same overpasses, gantries and noise
+  walls; another seed (`scene.seed`, `?seed=`, the scene menu) gives
+  another one. The engine hands its seed over each time it starts a road,
+  so a new seed from the scene menu lays out a new highway live, without
+  a reload.
   `synth()` reports `{ kind, version, seed, seedSource, features,
   laidOutMetres, corridor, rules }`: `seedSource` is `engine` once the
   engine has started its road (before that `storage` or `default`),
@@ -1390,7 +1393,7 @@ arrive later. Agents use [`PromptDrive.world.*`](#worlds--world) and the
   | Profile | Walls, fences, guardrails | Warning signs | Grass and bushes from | Trees and field walls from |
   | --- | --- | --- | --- | --- |
   | `rural` | yes | yes | 0 | 0 |
-  | `motorway` | no | no | 1.5 | 10 |
+  | `motorway` | no (the highway kit has its own) | no | 20.5 | 27 |
   | `suburban` | no | no | 12 | 45 |
   | `urban` | no | no | 25 | 120 |
   | `industrial` | no | no | 20 | 80 |
@@ -1414,7 +1417,7 @@ arrive later. Agents use [`PromptDrive.world.*`](#worlds--world) and the
   | `urban` | `street.urban` | kerb, 2.2 m sidewalk | 2.95 m |
   | `suburban` | `street.suburban` | kerb, 1 m verge, 1.6 m sidewalk | 3.35 m |
   | `industrial` | `industrial` | kerb, 2 m sidewalk | 2.75 m |
-  | `motorway` | `motorway` | none yet (guardrails and verge come with the highway kit) | 0 |
+  | `motorway` | `motorway` | the highway kit (next item) | `2w` + 9.35 m (19.85 m on the highway) |
   | `rural` | none | the engine's own verge | 0 |
 
   The kerb is 12 cm high and 15 cm wide; the pavement is level with its top.
@@ -1425,18 +1428,37 @@ arrive later. Agents use [`PromptDrive.world.*`](#worlds--world) and the
   capped only where a zone starts or ends. They are lit, darkened at night,
   lit by the headlights and fogged like the rest of the scene. Kerbs are
   visual only: the car can drive over them.
-  `WorldRoads.scenery` reads and checks the layer: `state()` (`active`,
-  `enabled`, `attached`, `failed`, `three` (how each three.js class was
-  found), `range` `{ from, to }` in nodes, `chunks`, `meshes`, `triangles`,
-  `vertices`, `kits` (runs per kit in range), `builds`, `rebuilds`,
-  `disposed`, `resets`, `testBox`, and `env`: the scene's fog and lights);
-  `enabled(on?)` hides or shows it for this page; `testBox({ ahead, side,
-  size, offset })` puts a grey box of `size` m (default 2) on the road
-  `ahead` m from the car (default 30), `side` m to its right, in the
-  kerb material, to check lighting and fog; `clearTestBox()` removes it.
-  On the rural road, or in a world without a kerbed zone, `state()` is
-  `{ active: false, reason: 'rural' | 'no_kerbed_zone' }` and `testBox`
-  answers `no_scenery`; before the car is placed it answers `not_attached`.
+- **Highway kit:** a `motorway` zone gets a motorway around its engine
+  carriageway, which it treats as one way. Distances are from the
+  carriageway edge; from the mirrored carriageway on, add its width `2w`:
+
+  | Side | Cross-section |
+  | --- | --- |
+  | Driver's left | 2.5 m hard shoulder, guardrail (face at 3 m), noise wall (face at 4.5 m) where placed |
+  | Driver's right | 4 m paved median with a 0.85 m concrete barrier (centred at 2 m), the mirrored carriageway (`2w` wide, same lane count and markings), 2.5 m hard shoulder, guardrail, noise wall where placed |
+
+  The shoulders, the median and the mirrored carriageway are drawn in the
+  engine's own road material, so their asphalt and markings match the
+  road at any time of day. Overpasses (5.3 m clear, on abutments with earth
+  ramps), sign gantries and noise walls are laid out from the scene seed.
+  The first overpass is 0.6-1.1 km from the start, then one every
+  1.2-2.5 km. Between two overpasses each carriageway may get a gantry and
+  each side a noise wall of 0.3-1.1 km. The guardrail and the median barrier
+  stop the car: they set each node's wall distances, `w` + 3 m on the left
+  and `w` + 1.68 m on the right. Nothing else does: the shoulders count as
+  off the road, like any verge. The kit streams in 20-node chunks of two
+  meshes each, from 120 m behind the car to 880 m ahead, at most 12 draw
+  calls.
+- **Scenery API:** `WorldRoads.scenery` reads and checks the layer.
+  - `state()` reports:
+    - `active`, `enabled`, `attached`, `failed`, and `three` (how each three.js class was found);
+    - `layout` (`{ chunkNodes, behind, ahead, buildsPerPass }`), `range` `{ from, to }` in nodes, `chunks`, `meshes`, `triangles`, `vertices`, `kits` (runs per kit in range), `objects` (overpasses and gantries in range), `paving` (where the paving material came from: `roadController`, or why it fell back to grey);
+    - `builds`, `rebuilds`, `disposed`, `resets`, `testBox`, and `env` (the scene's fog and lights);
+    - in a highway world, `highway: { version, seed, seedSource, layout }`.
+  - `features(from, to)` lists the highway kit's pieces between two nodes (at most 100,000 apart): `{ ok, from, to, seed, overpasses: [node], gantries: [{ node, far }], walls: [{ side: 'left' | 'right', from, to }] }`. `far` marks a gantry over the mirrored carriageway. It answers `no_highway` in a world without a motorway zone, and `bad_range` for a bad range.
+  - `enabled(on?)` hides or shows the layer for this page.
+  - `testBox({ ahead, side, size, offset })` puts a grey box of `size` m (default 2) on the road `ahead` m from the car (default 30), `side` m to its right, in the kerb material, to check lighting and fog. `clearTestBox()` removes it.
+  - On the rural road, or in a world with no kerbed or highway zone, `state()` is `{ active: false, reason: 'rural' | 'no_kit' }` and `testBox` answers `no_scenery`. Before the car is placed it answers `not_attached`.
   If the engine's three.js classes cannot be found the layer turns itself
   off, logs `WorldRoads scenery disabled: …` once, and `state().failed`
   says why (`testBox` answers `scenery_failed`); the road is unaffected.

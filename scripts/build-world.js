@@ -16,6 +16,7 @@ const files = [
   'packages/world-plan/src/stamps.js',
   'packages/world-plan/src/deco.js',
   'packages/world-plan/src/kits.js',
+  'packages/world-plan/src/hwkit.js',
   'packages/world-plan/src/synth/rng.js',
   'packages/world-plan/src/synth/profile.js',
   'packages/world-plan/src/synth/highway.js',
@@ -25,6 +26,7 @@ const files = [
   'src/world/WorldPanel.js',
   'src/world/scenery/three.js',
   'src/world/scenery/env.js',
+  'src/world/scenery/build-highway.js',
   'src/world/scenery/Scenery.js',
   'src/world/WorldRoads.js',
 ];

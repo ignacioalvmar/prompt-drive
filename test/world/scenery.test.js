@@ -397,6 +397,107 @@ test('real names win over letters; the scene is searched when both are missing',
   assert.equal(WR.scenery.state().failed, null);
 });
 
+// --- highway kit (WP10) ----------------------------------------------------------
+
+function highwayRoad(count) {
+  const road = makeRoad(count, 5.25);
+  for (const n of road.nodes) {
+    n.laneTotal = 3;
+    n.vmax = 36.1;
+  }
+  return road;
+}
+
+function highwayWorld(three, roadMaterial) {
+  const segs = roadMaterial ? [{ mesh: { geometry: { attributes: { laneParam: {}, uv: {} } }, material: roadMaterial } }] : [];
+  return { container: three.container, roadController: { nearSegs: segs, farSegs: [] }, getNearGridHeightAt: () => -1 };
+}
+
+test('a highway streams 20-node chunks of two meshes each: at most 12 draw calls', () => {
+  const { WR, warnings } = load('?world=highway');
+  const three = makeThree();
+  const road = highwayRoad(700);
+  const roadMat = { name: 'engine-road' };
+  road.at(200);
+  WR._engineAttach({ roadState: road.roadState, THREE: three.THREE, world: highwayWorld(three, roadMat) });
+  pump(WR, 1);
+  assert.equal(WR.scenery.state().chunks, 1, 'one chunk per pass');
+  pump(WR, 8);
+  const st = WR.scenery.state();
+  assert.equal(st.failed, null);
+  assert.deepEqual(host(st.layout), { chunkNodes: 20, behind: 12, ahead: 88, buildsPerPass: 1 });
+  // Nodes 188..288: chunks 9-14.
+  assert.deepEqual(host(st.range), { from: 180, to: 300 });
+  assert.equal(st.chunks, 6);
+  assert.equal(st.meshes, 12);
+  assert.equal(sceneryMeshes(three), 12, 'draw-call budget: +12');
+  assert.deepEqual(host(st.kits), { motorway: 6 });
+  assert.equal(st.paving, 'roadController');
+  const root = three.container.children.find((c) => c.name === 'world-scenery');
+  const paving = root.children.filter((m) => /^world-scenery-paving-/.test(m.name));
+  assert.equal(paving.length, 6);
+  for (const m of paving) {
+    assert.equal(m.material, roadMat, 'paving in the engine road material');
+    assert.equal(m.receiveShadow, true);
+    assert.equal(m.geometry.attributes.laneParam.itemSize, 3);
+    assert.equal(m.geometry.attributes.uv.itemSize, 2);
+  }
+  const solid = root.children.filter((m) => !/paving/.test(m.name));
+  assert.equal(new Set(solid.map((m) => m.material)).size, 1, 'one shared Lambert material');
+  // The seeded layout reaches the chunks: features in range are built.
+  const chunks = host(WR.scenery._debugChunks());
+  const f = host(WR.scenery.features(180, 299));
+  assert.equal(f.ok, true);
+  const built = chunks.flatMap((c) => c.objects.filter((o) => o.type === 'overpass').map((o) => o.node));
+  assert.deepEqual(built, f.overpasses);
+  assert.deepEqual(host(st.highway.seed), 'highway', 'no seed stored: the default');
+  assert.deepEqual(warnings, []);
+});
+
+test('highway features follow the engine seed; walls and apron come from the kit', () => {
+  const { WR } = load('?world=highway');
+  const a = host(WR.scenery.features(0, 5000));
+  assert.equal(a.ok, true);
+  assert.equal(a.seed, 'highway');
+  for (let i = 1; i < a.overpasses.length; i++) {
+    const gap = a.overpasses[i] - a.overpasses[i - 1];
+    assert.ok(gap >= 120 && gap <= 250, 'an overpass every 1.2-2.5 km');
+  }
+  assert.ok(a.walls.every((w) => w.side === 'left' || w.side === 'right'));
+  WR._engineBegin({ seed: 'b4e6eba7' });
+  const b = host(WR.scenery.features(0, 5000));
+  assert.equal(b.seed, 'b4e6eba7');
+  assert.notDeepEqual(b.overpasses, a.overpasses);
+  assert.equal(host(WR.scenery.state()).highway.seedSource, 'engine');
+  assert.equal(host(WR.scenery.features(10, 5)).code, 'bad_range');
+  // Street worlds have no highway features and no kit walls.
+  const deco = load('?world=test:deco').WR;
+  assert.equal(host(deco.scenery.features(0, 10)).code, 'no_highway');
+  assert.equal(deco._walls(200, 3.2), null);
+  assert.equal(load('').WR._walls(10, 3.2), null);
+  assert.deepEqual(host(WR._walls(10, 5.25)), { left: 8.25, right: 6.93 });
+});
+
+test('without the engine road material the paving falls back to a grey Lambert', () => {
+  const { WR } = load('?world=highway');
+  const three = makeThree();
+  const road = highwayRoad(700);
+  road.at(200);
+  WR._engineAttach({ roadState: road.roadState, THREE: three.THREE, world: highwayWorld(three, null) });
+  pump(WR, 3);
+  const st = WR.scenery.state();
+  assert.equal(st.failed, null);
+  assert.match(st.paving, /^fallback \(no_road_segment\)$/);
+  const root = three.container.children.find((c) => c.name === 'world-scenery');
+  const paving = root.children.find((m) => /^world-scenery-paving-/.test(m.name));
+  assert.equal(paving.material.isMeshLambertMaterial, true);
+  // A reset disposes every chunk's two geometries.
+  const baseline = three.counts.geometries;
+  assert.ok(baseline >= 6);
+  WR._engineReset();
+  assert.equal(sceneryMeshes(three), 0);
+});
+
 test('missing classes turn the layer off without touching the engine', () => {
   const { WR, warnings } = load('?world=test:deco');
   const three = makeThree();

@@ -1,19 +1,24 @@
-// Scenery layer of guided worlds (worlds-plan.md §4.9, WP8): kerbs and
-// sidewalks streamed along the engine's road.
+// Scenery layer of guided worlds (worlds-plan.md §4.9, WP8 and WP10): kerbs
+// and sidewalks of street kits, and the highway kit, streamed along the
+// engine's road.
 //
-// The road is cut into chunks of SC_CHUNK_NODES nodes. Each chunk is one mesh
-// (one draw call) built from the live road samples (node.ps / node.ns, ten per
-// node, the samples the engine's terrain projects onto) and the kit of each
-// node's decoration zone (kits.js). Chunks from SC_BEHIND nodes behind the car
-// to SC_AHEAD nodes ahead are kept; the rest are disposed. The engine unlinks
-// the road behind the car, so a chunk is built while its nodes lie ahead and
-// kept as built once the car has passed. Neighbouring chunks
-// share their boundary sample, so a kerb runs on with no seam; it is capped
-// only where a kit starts or stops.
+// The road is cut into chunks of `chunkNodes` nodes. Each chunk is built from
+// the live road samples (node.ps / node.ns, ten per node, the samples the
+// engine's terrain projects onto) and the kit of each node's decoration zone
+// (kits.js). Chunks from `behind` nodes behind the car to `ahead` nodes ahead
+// are kept; the rest are disposed. The engine unlinks the road behind the car,
+// so a chunk is built while its nodes lie ahead and kept as built once the car
+// has passed. Neighbouring chunks share their boundary sample, so a kerb or a
+// guardrail runs on with no seam; it is capped only where a kit starts or
+// stops.
 //
-// All chunks share one Lambert material with vertex colours: the engine's
-// standard lights and fog light, darken and fog it (env.js). A test box
-// (testBox) shows that binding in the acceptance checks.
+// A chunk is at most two meshes (two draw calls): the solid pieces (kerbs,
+// sidewalks, guardrails, barrier, noise walls, overpasses, gantries) in one
+// Lambert material with vertex colours shared by all chunks, which the
+// engine's standard lights and fog light, darken and fog (env.js); and the
+// highway's paving (hard shoulders, median, the mirrored carriageway) in the
+// engine's own road material, so asphalt and markings match the road. A test
+// box (testBox) shows the light binding in the acceptance checks.
 //
 // The facade (WorldRoads.js) calls attach / update / reset from the engine
 // seams. Nothing here may throw into the engine: a failure turns the layer
@@ -22,33 +27,53 @@
 // Top-level names carry the SC_ / sc prefix: world.js shares one scope.
 
 import { buildKerbArrays } from '../../../packages/world-plan/src/kits.js';
+import { buildHighwayArrays } from '../../../packages/world-plan/src/hwkit.js';
 
-const SC_CHUNK_NODES = 8;
-// Nodes kept behind / built ahead of the car. 36 nodes is about 360 m: the
-// kerb is continuous 300 m ahead. The range spans at most 7 chunks.
-const SC_BEHIND = 10;
-const SC_AHEAD = 36;
-// Seconds between streaming passes, and chunks built per pass (a chunk is
-// about a millisecond).
+// Streaming of street kits: 8-node chunks, 10 nodes behind to 36 ahead (about
+// 360 m: the kerb is continuous 300 m ahead; at most 7 chunks in range), two
+// builds per pass (a chunk is about a millisecond). A highway world streams
+// with SC_HIGHWAY_LAYOUT (build-highway.js).
+const SC_STREET_LAYOUT = Object.freeze({ chunkNodes: 8, behind: 10, ahead: 36, buildsPerPass: 2 });
+// Seconds between streaming passes.
 const SC_PERIOD = 0.1;
-const SC_BUILDS_PER_PASS = 2;
 const SC_BOX_COLOUR = Object.freeze([0.8, 0.8, 0.8]);
+// Paving colour when the engine's road material cannot be found.
+const SC_PAVING_FALLBACK = 0x3a3a3a;
 
 function scFinite(v) {
   return typeof v === 'number' && isFinite(v);
+}
+
+function scLayoutValue(layout, key) {
+  const v = layout && layout[key];
+  return Number.isInteger(v) && v > 0 ? v : SC_STREET_LAYOUT[key];
 }
 
 class WorldScenery {
   /**
    * opts.kitAt(k): the kit (kits.js, compared with ===) of the segment that
    * starts at node k, or null for none.
+   * opts.layout: { chunkNodes, behind, ahead, buildsPerPass } (default
+   * SC_STREET_LAYOUT).
+   * opts.features(): the highway kit's feature layout
+   * (createHighwayFeatures) for the current seed, or null.
+   * opts.featuresKey(): a string that changes when that layout does (the
+   * seed); chunks built with another key are rebuilt.
    */
   constructor(opts) {
-    this.kitAt = opts && typeof opts.kitAt === 'function' ? opts.kitAt : () => null;
+    const o = opts || {};
+    this.kitAt = typeof o.kitAt === 'function' ? o.kitAt : () => null;
+    this.features = typeof o.features === 'function' ? o.features : () => null;
+    this.featuresKey = typeof o.featuresKey === 'function' ? o.featuresKey : () => '';
+    this.chunkNodes = scLayoutValue(o.layout, 'chunkNodes');
+    this.behind = scLayoutValue(o.layout, 'behind');
+    this.ahead = scLayoutValue(o.layout, 'ahead');
+    this.buildsPerPass = scLayoutValue(o.layout, 'buildsPerPass');
     this.h = null;
     this.three = null;
     this.root = null;
     this.material = null;
+    this.paving = null;
     this.chunks = new Map();
     this.box = null;
     this.on = true;
@@ -88,6 +113,8 @@ class WorldScenery {
     this.clearTestBox();
     this.range = null;
     this.h = null;
+    // The engine's road material is looked up again from the new road.
+    if (this.paving && !this.paving.fallback) this.paving = null;
   }
 
   /** Show or hide the layer (not stored). Hidden chunks are disposed. */
@@ -132,15 +159,16 @@ class WorldScenery {
     const k = road && road.vehicleIndex;
     if (!car || !Number.isInteger(k)) return;
     if (!this.root || !this.root.parent) this._ensureRoot();
-    const c0 = Math.max(0, Math.floor((k - SC_BEHIND) / SC_CHUNK_NODES));
-    const c1 = Math.floor((k + SC_AHEAD) / SC_CHUNK_NODES);
+    const cn = this.chunkNodes;
+    const c0 = Math.max(0, Math.floor((k - this.behind) / cn));
+    const c1 = Math.floor((k + this.ahead) / cn);
     this.range = [c0, c1];
     for (const [c, rec] of this.chunks) {
       if (c < c0 || c > c1) this._dropChunk(c, rec);
     }
     // Nodes of the range by index, walked from the car.
-    const first = c0 * SC_CHUNK_NODES;
-    const last = (c1 + 1) * SC_CHUNK_NODES;
+    const first = c0 * cn;
+    const last = (c1 + 1) * cn;
     const nodes = new Map();
     for (let n = car; n && n.i >= first; n = n.prev) nodes.set(n.i, n);
     for (let n = car.next; n && n.i <= last; n = n.next) nodes.set(n.i, n);
@@ -153,15 +181,15 @@ class WorldScenery {
     // Nearest chunks first.
     const order = [];
     for (let c = c0; c <= c1; c++) order.push(c);
-    const kc = k / SC_CHUNK_NODES;
+    const kc = k / cn;
     order.sort((a, b) => Math.abs(a + 0.5 - kc) - Math.abs(b + 0.5 - kc));
     for (const c of order) {
-      if (builds >= SC_BUILDS_PER_PASS) break;
-      const end = (c + 1) * SC_CHUNK_NODES;
+      if (builds >= this.buildsPerPass) break;
+      const end = (c + 1) * cn;
       // The closing sample of a chunk (ps[0] / ns[0] of node `end`, and the
       // last normal of node end - 1) is final once node `end` is discretised.
       if (end > ready) continue;
-      const start = Math.max(c * SC_CHUNK_NODES, head);
+      const start = Math.max(c * cn, head);
       if (start >= end) continue;
       const rec = this.chunks.get(c);
       // The engine unlinks the road behind the car (its head is the car's
@@ -178,27 +206,32 @@ class WorldScenery {
 
   /**
    * What a chunk's geometry depends on besides the (final) road samples: its
-   * first node, each node's width and kit. A lane change that restamps widths
-   * ahead rebuilds the chunks it touches. null while a node of the chunk is
-   * missing.
+   * first node, each node's width, lane count and kit, and the feature
+   * layout. A lane change that restamps widths ahead rebuilds the chunks it
+   * touches. null while a node of the chunk is missing.
    */
   _signature(c, start, nodes) {
     const prevKit = this.kitAt(start - 1);
-    let sig = start + '|' + (prevKit ? prevKit.name : '-') + '|';
-    for (let j = start; j <= (c + 1) * SC_CHUNK_NODES; j++) {
+    let sig = start + '|' + (prevKit ? prevKit.name : '-') + '|' + this.featuresKey() + '|';
+    for (let j = start; j <= (c + 1) * this.chunkNodes; j++) {
       const kit = this.kitAt(j);
       const n = nodes.get(j);
       if (!n || !scFinite(n.w)) return null;
-      sig += n.w + ':' + (kit ? kit.name : '-') + '|';
+      sig += n.w + ':' + (scFinite(n.laneTotal) ? n.laneTotal : '-') + ':' + (kit ? kit.name : '-') + '|';
     }
     return sig;
   }
 
-  /** Frames for buildKerbArrays: every sample of nodes start .. end of chunk c, plus the closing one. */
+  /**
+   * Frames for the kit builders: every sample of nodes start .. end of chunk
+   * c, plus the closing one. Each { x, y, z, nx, nz, w, lanes, k, kit }: k is
+   * the sample's position in nodes (node + sample / samples per node).
+   */
   _frames(c, start, nodes) {
     const frames = [];
     const j0 = start;
-    const j1 = (c + 1) * SC_CHUNK_NODES;
+    const j1 = (c + 1) * this.chunkNodes;
+    const lanesOf = (n) => (scFinite(n.laneTotal) && n.laneTotal > 0 ? n.laneTotal : 2);
     for (let j = j0; j < j1; j++) {
       const n = nodes.get(j);
       const next = nodes.get(j + 1);
@@ -207,6 +240,8 @@ class WorldScenery {
       const ex = next.p.x - n.p.x;
       const ez = next.p.z - n.p.z;
       const len2 = ex * ex + ez * ez;
+      const la = lanesOf(n);
+      const lb = lanesOf(next);
       for (let s = 0; s < n.ps.length; s++) {
         const p = n.ps[s];
         const q = n.ns[s];
@@ -215,15 +250,30 @@ class WorldScenery {
         // chord from node j to node j + 1.
         let t = len2 > 0 ? ((p.x - n.p.x) * ex + (p.z - n.p.z) * ez) / len2 : 0;
         t = t < 0 ? 0 : t > 1 ? 1 : t;
-        frames.push({ x: p.x, y: p.y, z: p.z, nx: q.x, nz: q.z, w: n.w + t * (next.w - n.w), kit: kit });
+        frames.push({ x: p.x, y: p.y, z: p.z, nx: q.x, nz: q.z, w: n.w + t * (next.w - n.w), lanes: la + t * (lb - la), k: j + s / n.ps.length, kit: kit });
       }
     }
     const end = nodes.get(j1);
     const p = end && end.ps && end.ps[0];
     const q = end && end.ns && end.ns[0];
     if (!p || !q || !scFinite(p.y) || !scFinite(q.x)) return null;
-    frames.push({ x: p.x, y: p.y, z: p.z, nx: q.x, nz: q.z, w: end.w, kit: this.kitAt(j1) });
+    frames.push({ x: p.x, y: p.y, z: p.z, nx: q.x, nz: q.z, w: end.w, lanes: lanesOf(end), k: j1, kit: this.kitAt(j1) });
     return frames;
+  }
+
+  /** The material of the highway's paving: the engine's road material, else a plain grey. */
+  _pavingMaterial() {
+    if (this.paving) return this.paving.material;
+    const found = scRoadMaterialOf(this.h && this.h.world);
+    if (found.material) {
+      this.paving = { material: found.material, source: found.source, fallback: false };
+    } else {
+      const T = this.three.classes;
+      const m = new T.Lambert({ color: SC_PAVING_FALLBACK });
+      m.name = 'world-scenery-paving';
+      this.paving = { material: m, source: 'fallback (' + found.source + ')', fallback: true };
+    }
+    return this.paving.material;
   }
 
   _buildChunk(c, start, nodes, sig) {
@@ -231,46 +281,93 @@ class WorldScenery {
     const frames = this._frames(c, start, nodes);
     if (!frames) return;
     const j0 = start;
-    const j1 = (c + 1) * SC_CHUNK_NODES;
+    const j1 = (c + 1) * this.chunkNodes;
     const ox = Math.round(frames[0].x);
     const oz = Math.round(frames[0].z);
-    const arrays = buildKerbArrays(frames, {
+    const caps = {
       originX: ox,
       originZ: oz,
       // Sealed where the kit changes, and at the start of the road.
-      capStart: j0 > c * SC_CHUNK_NODES || this.kitAt(j0 - 1) !== this.kitAt(j0),
+      capStart: j0 > c * this.chunkNodes || this.kitAt(j0 - 1) !== this.kitAt(j0),
       capEnd: this.kitAt(j1) !== this.kitAt(j1 - 1),
-    });
+    };
+    const kerbs = buildKerbArrays(frames, caps);
+    let hw = null;
+    let pieces = { objects: [], walls: [] };
+    if (frames.some((f) => f.kit && f.kit.highway)) {
+      pieces = scHighwayPieces(this.features(), j0, j1);
+      hw = buildHighwayArrays(frames, Object.assign({}, caps, {
+        objects: pieces.objects,
+        walls: pieces.walls,
+        groundAt: scGroundSampler(this.h && this.h.world),
+      }));
+    }
     if (old) this._dropChunk(c, old, true);
-    const rec = { c: c, start: j0, sig: sig, mesh: null, geometry: null, triangles: arrays.triangles, vertices: arrays.positions.length / 3, runs: arrays.runs.map((r) => ({ kit: r.kit.name, from: j0 + r.s / 10, to: j0 + r.e / 10 })) };
-    if (arrays.triangles > 0) {
-      const T = this.three.classes;
+    const solid = hw ? scMergeArrays(kerbs, hw.kit) : kerbs;
+    const runs = kerbs.runs.concat(hw ? hw.runs : []).map((r) => ({ kit: r.kit.name, from: j0 + r.s / 10, to: j0 + r.e / 10 }));
+    const rec = {
+      c: c,
+      start: j0,
+      sig: sig,
+      meshes: [],
+      geometries: [],
+      triangles: solid.indices.length / 3 + (hw ? hw.road.indices.length / 3 : 0),
+      vertices: solid.positions.length / 3 + (hw ? hw.road.positions.length / 3 : 0),
+      runs: runs,
+      objects: pieces.objects.map((p) => ({ type: p.type, node: p.node, far: !!p.far })),
+      walls: pieces.walls.slice(),
+    };
+    const T = this.three.classes;
+    if (solid.indices.length > 0) {
       const g = new T.BufferGeometry();
-      g.setAttribute('position', new T.BufferAttribute(new Float32Array(arrays.positions), 3));
-      g.setAttribute('normal', new T.BufferAttribute(new Float32Array(arrays.normals), 3));
-      g.setAttribute('color', new T.BufferAttribute(new Float32Array(arrays.colours), 3));
-      g.setIndex(arrays.indices);
+      g.setAttribute('position', new T.BufferAttribute(new Float32Array(solid.positions), 3));
+      g.setAttribute('normal', new T.BufferAttribute(new Float32Array(solid.normals), 3));
+      g.setAttribute('color', new T.BufferAttribute(new Float32Array(solid.colours), 3));
+      g.setIndex(solid.indices);
       g.computeBoundingSphere();
       const mesh = new T.Mesh(g, this.material);
       mesh.name = 'world-scenery-' + c;
       // Strip layout ({ run, side, face, base, count }, kits.js) for checks.
-      mesh.userData.strips = arrays.strips;
-      mesh.position.set(ox, 0, oz);
-      mesh.updateMatrix();
-      mesh.matrixAutoUpdate = false;
-      this.root.add(mesh);
-      rec.mesh = mesh;
-      rec.geometry = g;
+      mesh.userData.strips = kerbs.strips;
+      this._place(mesh, ox, oz);
+      rec.meshes.push(mesh);
+      rec.geometries.push(g);
+    }
+    if (hw && hw.road.indices.length > 0) {
+      const g = new T.BufferGeometry();
+      g.setAttribute('position', new T.BufferAttribute(new Float32Array(hw.road.positions), 3));
+      g.setAttribute('normal', new T.BufferAttribute(new Float32Array(hw.road.normals), 3));
+      g.setAttribute('uv', new T.BufferAttribute(new Float32Array(hw.road.uvs), 2));
+      g.setAttribute('laneParam', new T.BufferAttribute(new Float32Array(hw.road.lanes), 3));
+      g.setIndex(hw.road.indices);
+      // Shaded like the engine's road ribbon, whose normals three.js computes.
+      if (typeof g.computeVertexNormals === 'function') g.computeVertexNormals();
+      g.computeBoundingSphere();
+      const mesh = new T.Mesh(g, this._pavingMaterial());
+      mesh.name = 'world-scenery-paving-' + c;
+      mesh.receiveShadow = true;
+      this._place(mesh, ox, oz);
+      rec.meshes.push(mesh);
+      rec.geometries.push(g);
     }
     this.chunks.set(c, rec);
     this.stats.builds += 1;
   }
 
+  _place(mesh, ox, oz) {
+    mesh.position.set(ox, 0, oz);
+    mesh.updateMatrix();
+    mesh.matrixAutoUpdate = false;
+    this.root.add(mesh);
+  }
+
   _dropChunk(c, rec, replacing) {
-    if (rec.mesh && rec.mesh.parent) rec.mesh.parent.remove(rec.mesh);
-    if (rec.geometry) {
+    for (const mesh of rec.meshes) {
+      if (mesh.parent) mesh.parent.remove(mesh);
+    }
+    for (const g of rec.geometries) {
       try {
-        rec.geometry.dispose();
+        g.dispose();
       } catch (_e) {
         /* disposed anyway */
       }
@@ -376,11 +473,13 @@ class WorldScenery {
     let vertices = 0;
     let meshes = 0;
     const kits = {};
+    const objects = { overpass: 0, gantry: 0 };
     for (const rec of this.chunks.values()) {
       triangles += rec.triangles;
       vertices += rec.vertices;
-      if (rec.mesh) meshes += 1;
+      meshes += rec.meshes.length;
       for (const r of rec.runs) kits[r.kit] = (kits[r.kit] || 0) + 1;
+      for (const o of rec.objects) objects[o.type] = (objects[o.type] || 0) + 1;
     }
     const scene = this.root ? scSceneOf(this.root) : null;
     return {
@@ -389,13 +488,17 @@ class WorldScenery {
       attached: !!this.h,
       failed: this.failed,
       three: this.three ? Object.assign({}, this.three.sources) : null,
-      chunkNodes: SC_CHUNK_NODES,
-      range: this.range ? { from: this.range[0] * SC_CHUNK_NODES, to: (this.range[1] + 1) * SC_CHUNK_NODES } : null,
+      chunkNodes: this.chunkNodes,
+      layout: { chunkNodes: this.chunkNodes, behind: this.behind, ahead: this.ahead, buildsPerPass: this.buildsPerPass },
+      range: this.range ? { from: this.range[0] * this.chunkNodes, to: (this.range[1] + 1) * this.chunkNodes } : null,
       chunks: this.chunks.size,
+      // Meshes in the scene: one draw call each.
       meshes: meshes + (this.box ? 1 : 0),
       triangles: triangles,
       vertices: vertices,
       kits: kits,
+      objects: objects,
+      paving: this.paving ? this.paving.source : null,
       builds: this.stats.builds,
       rebuilds: this.stats.rebuilds,
       disposed: this.stats.disposed,
@@ -407,14 +510,40 @@ class WorldScenery {
 
   /**
    * Chunks for tests and debugging: [{ c, nodes: [from, to], runs, triangles,
-   * vertices, mesh }], mesh being the name of the chunk's mesh in the scene
-   * (null for a chunk with no kerb).
+   * vertices, mesh, meshes, objects, walls }], mesh being the name of the
+   * chunk's solid mesh in the scene (null for a chunk with none), meshes the
+   * names of all its meshes.
    */
   _debugChunks() {
+    const cn = this.chunkNodes;
     return Array.from(this.chunks.values())
       .sort((a, b) => a.c - b.c)
-      .map((r) => ({ c: r.c, nodes: [r.c * SC_CHUNK_NODES, (r.c + 1) * SC_CHUNK_NODES], runs: r.runs.slice(), triangles: r.triangles, vertices: r.vertices, mesh: r.mesh ? r.mesh.name : null }));
+      .map((r) => {
+        const solid = r.meshes.find((m) => m.material === this.material);
+        return {
+          c: r.c,
+          nodes: [r.c * cn, (r.c + 1) * cn],
+          runs: r.runs.slice(),
+          triangles: r.triangles,
+          vertices: r.vertices,
+          mesh: solid ? solid.name : null,
+          meshes: r.meshes.map((m) => m.name),
+          objects: r.objects.map((o) => Object.assign({}, o)),
+          walls: r.walls.map((w) => Object.assign({}, w)),
+        };
+      });
   }
+}
+
+/** One mesh's arrays from two (positions, normals, colours, indices). */
+function scMergeArrays(a, b) {
+  const base = a.positions.length / 3;
+  return {
+    positions: a.positions.concat(b.positions),
+    normals: a.normals.concat(b.normals),
+    colours: a.colours.concat(b.colours),
+    indices: a.indices.concat(b.indices.map((i) => i + base)),
+  };
 }
 
 /** A box of edge `size` centred on the origin: 6 faces of 4 vertices, outward normals. */

@@ -71,7 +71,7 @@ const WORLD_AVAILABLE = { rural: true, highway: true, test: true };
 const WORLD_SYNTHETIC = {
   highway: {
     version: HIGHWAY_VERSION,
-    label: 'Highway: endless, laid out from the scene seed; 2+2 lanes at 130 km/h, motorway roadside',
+    label: 'Highway: endless, laid out from the scene seed; 3 lanes each way at 130 km/h, median, guardrails, overpasses, gantries',
     lanes: HIGHWAY_LANES,
     deco: HIGHWAY_DECO,
   },

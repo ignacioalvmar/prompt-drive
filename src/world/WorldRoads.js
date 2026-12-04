@@ -69,8 +69,11 @@
  *                                    'steerError' (first one per load); returns
  *                                    an unsubscribe function
  *   WorldRoads.scenery            -> the scenery layer (WP8: kerbs and
- *                                    sidewalks of kerbed zones, streamed along
- *                                    the road): state(), enabled(on?),
+ *                                    sidewalks of kerbed zones; WP10: the
+ *                                    highway kit of motorway zones; streamed
+ *                                    along the road): state(), enabled(on?),
+ *                                    features(from, to) (overpasses, gantries
+ *                                    and noise walls by node),
  *                                    testBox({ ahead, side, size, offset }),
  *                                    clearTestBox()
  *
@@ -102,9 +105,13 @@
  *                     adds the segment two nodes back (both normals final) to
  *                     the clear raster; returns _decoAt(node.i)
  *   _clearAt(x, z)    trees and field walls cleared at world (x, z)
- *   _apron(k)         metres beyond the engine's verge where the terrain is
- *                     held at road level at node k (the pavement of its kit
+ *   _apron(k, w)      metres beyond the engine's verge where the terrain is
+ *                     held at road level at node k of half-width w (the
+ *                     pavement of its kit, or the highway kit's cross-section,
  *                     plus a margin), 0 where the engine's verge stays
+ *   _walls(k, w)      { left, right } collision walls of node k of half-width
+ *                     w, metres from the centre line (the highway kit's
+ *                     guardrail and median barrier), or null for none
  *   _terrain()        fresh { heightmap, roadWidth, smoothWindow } replacing
  *                     the topography's, or null to keep it (Hills scene only)
  *   _suffix()         saved-progress suffix of the active world
@@ -124,6 +131,7 @@ import { terrainProfile } from '../../packages/world-plan/src/terrain.js';
 import { stampAt } from '../../packages/world-plan/src/stamps.js';
 import { decoAt, isNativeDeco, createClearRaster } from '../../packages/world-plan/src/deco.js';
 import { kitForProfile } from '../../packages/world-plan/src/kits.js';
+import { HIGHWAY_KIT_VERSION, HIGHWAY_KIT_STREAM, createHighwayFeatures, highwayKitApron, highwayKitWalls } from '../../packages/world-plan/src/hwkit.js';
 import { createSynthRng } from '../../packages/world-plan/src/synth/rng.js';
 import { createCurvatureProfile } from '../../packages/world-plan/src/synth/profile.js';
 import { HIGHWAY_STREAM, HIGHWAY_RULES, highwayFeatureSource } from '../../packages/world-plan/src/synth/highway.js';
@@ -395,35 +403,120 @@ function kitOf(k) {
   return kitForProfile(decoOf(k));
 }
 
-/** Metres of extra flat ground beyond the engine's verge at node k (seam S5 apron). */
-function apronOf(k) {
-  const kit = kitOf(k);
-  return kit ? kit.apron : 0;
+/** Half-width w if usable, else the stamped one of node k, else null. */
+function widthAt(k, w) {
+  if (typeof w === 'number' && isFinite(w) && w > 0) return w;
+  const s = stampOf(k);
+  return s && s.w > 0 ? s.w : null;
 }
 
-// Scenery layer (WP8): kerbs and sidewalks along the road of a world with a
-// decoration table. Built only when one of its zones has a kerbed kit.
-function worldHasKerbs() {
+/**
+ * Metres of extra flat ground beyond the engine's verge at node k (seam S5
+ * apron), for a carriageway of half-width w there (the highway kit's
+ * cross-section grows with it).
+ */
+function apronOf(k, w) {
+  const kit = kitOf(k);
+  if (!kit) return 0;
+  if (kit.highway) {
+    const hw = widthAt(k, w);
+    return hw ? highwayKitApron(hw) : 0;
+  }
+  return kit.apron;
+}
+
+/**
+ * Collision walls at node k, metres from the centre line ({ left, right }:
+ * the guardrail face on the driver's left, the foot of the median barrier on
+ * the right), or null where the kit has none.
+ */
+function wallsOf(k, w) {
+  const kit = kitOf(k);
+  if (!kit || !kit.highway) return null;
+  const hw = widthAt(k, w);
+  return hw ? highwayKitWalls(hw) : null;
+}
+
+// Scenery layer: kerbs and sidewalks (WP8) and the highway kit (WP10) along
+// the road of a world with a decoration table. Built only when one of its
+// zones has a kerbed or a highway kit.
+function worldHasKit(test) {
   if (!worldActive.guided || !worldActive.deco) return false;
   return worldActive.deco.some((s) => {
     const kit = kitForProfile(s[1]);
-    return !!(kit && kit.kerb);
+    return !!(kit && test(kit));
   });
 }
-const worldScenery = worldHasKerbs() ? new WorldScenery({ kitAt: kitOf }) : null;
+const worldHasHighway = worldHasKit((kit) => kit.highway);
+
+// The scene seed the engine named (_engineBegin), or the one read at load.
+// The highway kit lays its overpasses, gantries and noise walls out from it.
+let worldSeed = { seed: worldBootSeed || 'highway', source: worldBootSeed ? 'storage' : 'default' };
+let worldFeatures = null;
+
+function featuresActive() {
+  if (!worldHasHighway) return null;
+  if (!worldFeatures || worldFeatures.seed !== worldSeed.seed) {
+    worldFeatures = { seed: worldSeed.seed, layout: createHighwayFeatures(createSynthRng(worldSeed.seed, HIGHWAY_KIT_STREAM)) };
+  }
+  return worldFeatures.layout;
+}
+
+const worldScenery = worldHasKit((kit) => kit.kerb || kit.highway)
+  ? new WorldScenery({
+    kitAt: kitOf,
+    layout: worldHasHighway ? SC_HIGHWAY_LAYOUT : null,
+    features: featuresActive,
+    featuresKey: () => (worldHasHighway ? 'hk' + HIGHWAY_KIT_VERSION + ':' + worldSeed.seed : ''),
+  })
+  : null;
 
 function sceneryState() {
-  if (worldScenery) return worldScenery.state();
-  return { active: false, reason: worldActive.guided ? 'no_kerbed_zone' : 'rural' };
+  if (worldScenery) {
+    const st = worldScenery.state();
+    if (worldHasHighway) {
+      const f = featuresActive();
+      st.highway = { version: HIGHWAY_KIT_VERSION, seed: worldSeed.seed, seedSource: worldSeed.source, layout: f ? f.stats() : null };
+    }
+    return st;
+  }
+  return { active: false, reason: worldActive.guided ? 'no_kit' : 'rural' };
 }
 
 function sceneryRefusal() {
-  return { ok: false, code: 'no_scenery', message: worldActive.guided ? 'this world has no kerbed zone, so no scenery layer' : 'the rural road has no scenery layer' };
+  return { ok: false, code: 'no_scenery', message: worldActive.guided ? 'this world has no kerbed or highway zone, so no scenery layer' : 'the rural road has no scenery layer' };
+}
+
+/** Overpasses, gantries and noise walls of nodes from..to (the highway kit). */
+function sceneryFeatures(from, to) {
+  const f = featuresActive();
+  if (!f) return { ok: false, code: 'no_highway', message: 'this world has no highway zone' };
+  const a = Math.max(0, Math.floor(Number(from)));
+  const b = Math.floor(Number(to));
+  if (!isFinite(a) || !isFinite(b) || b < a) return { ok: false, code: 'bad_range', message: 'from and to must be node indices with from <= to' };
+  if (b - a > 100000) return { ok: false, code: 'bad_range', message: 'at most 100000 nodes at a time' };
+  const r = f.inRange(a, b);
+  // Only where the node's zone has the highway kit.
+  const onKit = (k) => {
+    const kit = kitOf(k);
+    return !!(kit && kit.highway);
+  };
+  return {
+    ok: true,
+    from: a,
+    to: b,
+    seed: worldSeed.seed,
+    overpasses: r.overpasses.filter(onKit),
+    gantries: r.gantries.filter((g) => onKit(g.node)).map((g) => ({ node: g.node, far: g.far })),
+    walls: r.walls.map((w) => ({ side: w.side < 0 ? 'left' : 'right', from: w.from, to: w.to })),
+  };
 }
 
 const worldSceneryApi = {
   /** Streaming state, kits in range, environment the material answers to. */
   state: () => sceneryState(),
+  /** Overpasses, gantries and noise walls of the highway kit between two nodes. */
+  features: (from, to) => sceneryFeatures(from, to),
   /** Show (default) or hide the layer for this page; returns whether it is shown. */
   enabled(on) {
     if (!worldScenery) return false;
@@ -513,14 +606,18 @@ const WorldRoads = {
     return engineDecoOf(node.i);
   },
   _clearAt: (x, z) => worldClear.clearedAt(x, z),
-  _apron: (k) => apronOf(k),
+  _apron: (k, w) => apronOf(k, w),
+  _walls: (k, w) => wallsOf(k, w),
   _terrain: () => activeTerrain(),
   _suffix:() => worldActive.suffix,
   _engineBegin(info) {
     // The engine starts a road from this seed (every load and every live
-    // regeneration). A synthetic world lays its road out from it.
-    if (!worldActive.generator || !info || info.seed == null) return;
+    // regeneration). A synthetic world lays its road out from it, and the
+    // highway kit its overpasses, gantries and noise walls.
+    if (!worldActive.guided || !info || info.seed == null) return;
     const seed = String(info.seed);
+    worldSeed = { seed: seed, source: 'engine' };
+    if (!worldActive.generator) return;
     if (worldSynth && worldSynth.seed === seed) {
       worldSynth.source = 'engine';
       return;

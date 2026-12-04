@@ -85,7 +85,9 @@ test('kits: every decoration profile has a kit or none, and kerbed kits flatten 
   close(kitForProfile('industrial').apron, 0.15 + 2 + KIT_LIMITS.apronMargin, 1e-9, 'industrial apron');
   const motorway = kitForProfile('motorway');
   assert.equal(motorway.kerb, false);
-  assert.equal(motorway.apron, 0);
+  assert.equal(motorway.highway, true, 'the highway kit (hwkit.js)');
+  assert.equal(urban.highway, false);
+  assert.equal(motorway.apron, 0, 'its apron depends on the width: highwayKitApron');
   assert.deepEqual(kitFaces(motorway), []);
   assert.deepEqual(kitCaps(motorway), []);
   assert.equal(kitApron(null), 0);

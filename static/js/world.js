@@ -299,9 +299,11 @@ const DECO_PROFILES = Object.freeze({
     label: 'Engine decoration: walls, signs, grass and trees as on the rural road',
     walls: true, signs: true, grass: 0, trees: 0,
   }),
+  // Clear of the highway kit (hwkit.js) for a carriageway of up to three
+  // 3.5 m lanes: its far noise wall ends 2w + 8.75 m out (19.25 m).
   motorway: Object.freeze({
-    label: 'Motorway: no engine walls or signs; grass from 1.5 m, trees from 10 m',
-    walls: false, signs: false, grass: 1.5, trees: 10,
+    label: 'Motorway: no engine walls or signs; grass from 20.5 m, trees from 27 m',
+    walls: false, signs: false, grass: 20.5, trees: 27,
   }),
   suburban: Object.freeze({
     label: 'Suburban street: no engine walls or signs; grass from 12 m, trees from 45 m',
@@ -520,8 +522,9 @@ function createClearRaster(cellSize) {
 // node's half-width w); heights are metres above the road surface.
 //
 // Each decoration profile (deco.js) maps to one kit. `rural` has none: the
-// engine's own verge stays. `motorway` has no kerb; its guardrails and verge
-// come with the highway kit (WP10).
+// engine's own verge stays. `motorway` has no kerb: it is the highway kit
+// (hwkit.js, WP10), whose shoulders, median, mirrored carriageway, guardrails
+// and noise walls are built there (`highway: true`).
 //
 // buildKerbArrays turns a run of road samples into vertex arrays (positions,
 // normals, colours, indices) for one mesh. It is pure so Node tests can check
@@ -558,8 +561,8 @@ const KITS = Object.freeze({
     kerb: true, verge: 0, sidewalk: 2.0,
   }),
   motorway: Object.freeze({
-    label: 'Motorway: no kerb (guardrails and verge come with the highway kit)',
-    kerb: false, verge: 0, sidewalk: 0,
+    label: 'Motorway: the highway kit (shoulders, median, mirrored carriageway, guardrails, noise walls, overpasses, gantries)',
+    kerb: false, verge: 0, sidewalk: 0, highway: true,
   }),
 });
 
@@ -576,9 +579,10 @@ const kitCache = {};
 
 /**
  * Kit of a decoration profile name (or of a profile object with a `name`):
- * a frozen { name, label, kerb, verge, sidewalk, apron, faces }, or null.
- * The same object is returned for the same kit, so callers may compare kits
- * with ===.
+ * a frozen { name, label, kerb, verge, sidewalk, highway, apron, faces }, or
+ * null. The same object is returned for the same kit, so callers may compare
+ * kits with ===. A highway kit's apron depends on the carriageway width
+ * (highwayKitApron in hwkit.js); `apron` is 0 here.
  */
 function kitForProfile(profile) {
   const name = profile && typeof profile === 'object' ? profile.name : profile;
@@ -593,6 +597,7 @@ function kitForProfile(profile) {
       kerb: k.kerb,
       verge: k.verge,
       sidewalk: k.sidewalk,
+      highway: !!k.highway,
       apron: kitApron(k),
       faces: kitFaces(k),
     });
@@ -816,6 +821,739 @@ function kitFanFlip(positions, base, nx, nz) {
 }
 
 
+/* --- hwkit.js --- */
+// Highway kit (worlds-plan.md §4.9, WP10): the motorway around the engine's
+// one-way carriageway.
+//
+// The engine drives the highway on a single one-way carriageway (the lane
+// table of synth/highway.js). With no oncoming lanes the ego drives the lane
+// next to the +n edge (the driver's right), so the median and the oncoming
+// carriageway lie on that side, as on a left-hand-traffic motorway. This kit
+// builds the rest of the motorway as scenery swept along the live road
+// samples, like the street kits (kits.js):
+//
+//   driver's left (-n)   hard shoulder, guardrail, noise wall where placed
+//   driver's right (+n)  inner shoulder and a paved median with a concrete
+//                        barrier, the mirrored carriageway (as wide as the
+//                        engine's, with the same lane count), its hard
+//                        shoulder, guardrail, and a noise wall where placed
+//
+// and overpasses, sign gantries and noise walls placed along the road from the
+// scene seed (createHighwayFeatures). The paved strips and the mirrored
+// carriageway are drawn with the engine's own road material, so asphalt,
+// markings, light and fog match the road; everything else is one Lambert mesh
+// with vertex colours.
+//
+// Offsets are metres outward from the carriageway edge (the node's half-width
+// w). Offsets on the right from the mirrored carriageway on add its width, 2w
+// (the `dw: 2` of a profile point). Heights are metres above the road surface.
+//
+// This file is bundled into static/js/world.js as is: keep it free of imports.
+
+/** Bump when the kit's geometry or the features a seed gets change. */
+const HIGHWAY_KIT_VERSION = 1;
+
+/** Random stream of the kit's features (a stream of the scene seed). */
+const HIGHWAY_KIT_STREAM = 'highway/kit/v1';
+const HIGHWAY_KIT = Object.freeze({
+  // Driver's left: hard shoulder to 2.5 m, guardrail face at 3 m, noise wall
+  // face at 4.5 m.
+  left: Object.freeze({ shoulder: 2.5, rail: 3.0, wall: 4.5 }),
+  // Driver's right: inner shoulder to 0.75 m, median barrier centred at 2 m,
+  // paving to 4 m where the mirrored carriageway starts; from `farShoulder`
+  // on, add 2w: hard shoulder to 6.5 + 2w, guardrail face at 7 + 2w, noise
+  // wall face at 8.5 + 2w.
+  right: Object.freeze({ shoulder: 0.75, barrier: 2.0, far: 4.0, farShoulder: 6.5, rail: 7.0, wall: 8.5 }),
+  // W-beam guardrail on posts every 4 m.
+  rail: Object.freeze({
+    bottom: 0.45, top: 0.76, depth: 0.12, groove: 0.05, grooveBottom: 0.56, grooveTop: 0.65,
+    postEvery: 4, post: 0.12, postBottom: -0.3, postTop: 0.72,
+  }),
+  // Concrete step barrier: [half-width, height] from its foot to its top.
+  barrier: Object.freeze([
+    Object.freeze([0.32, -0.05]),
+    Object.freeze([0.27, 0.08]),
+    Object.freeze([0.12, 0.33]),
+    Object.freeze([0.1, 0.85]),
+  ]),
+  // Noise wall panels between posts every 4 m.
+  wall: Object.freeze({ bottom: -1.0, top: 4.0, thick: 0.25, postEvery: 4, postWidth: 0.2, postDepth: 0.12 }),
+  // Overpass: a single-span deck 5.3 m clear above the road, on abutments
+  // set back 1 m behind the noise walls, with earth ramps down to the ground.
+  overpass: Object.freeze({
+    clearance: 5.3, deck: 1.3, halfWidth: 6, parapet: 1.0, parapetThick: 0.3,
+    abutment: 1.5, abutmentHalf: 7, setback: 1.0, ramp: 60, rampHalf: 6, roadHalf: 4, slope: 1.5, bury: 1.5,
+  }),
+  // Sign gantry over one carriageway: posts behind the guardrail and in the
+  // median, a box beam, two blue signs facing the traffic.
+  gantry: Object.freeze({
+    post: 0.5, top: 7.6, beamBottom: 6.7, beamTop: 7.5, beamDepth: 0.8, leftPost: 3.6, farPost: 0.6,
+    signWidth: 4.6, signHeight: 2.6, signBottom: 5.6, border: 0.12, signThick: 0.08,
+  }),
+  // Flat ground kept beyond the outermost piece (m).
+  apronMargin: 0.6,
+  // Samples between rail, barrier and wall cross-sections (samples are ~1 m).
+  stride: 2,
+});
+
+/** Where the features go. Node counts (a node is 10 m). */
+const HIGHWAY_FEATURE_RULES = Object.freeze({
+  // The first overpass, then one every 1.2-2.5 km.
+  firstOverpass: Object.freeze({ min: 60, max: 110 }),
+  overpassGap: Object.freeze({ min: 120, max: 250 }),
+  // Chance of a gantry over each carriageway between two overpasses, at least
+  // `clear` nodes from both.
+  gantry: 0.7,
+  farGantry: 0.5,
+  clear: 15,
+  // Chance of a noise wall on each side between two overpasses, and its length.
+  wall: 0.35,
+  wallLength: Object.freeze({ min: 30, max: 110 }),
+});
+
+// Linear vertex colours (the material multiplies them with the light).
+const HK_COLOURS = Object.freeze({
+  rail: Object.freeze([0.56, 0.58, 0.59]),
+  railDark: Object.freeze([0.36, 0.38, 0.39]),
+  post: Object.freeze([0.42, 0.43, 0.44]),
+  concrete: Object.freeze([0.6, 0.59, 0.56]),
+  concreteDark: Object.freeze([0.36, 0.36, 0.34]),
+  panel: Object.freeze([0.44, 0.52, 0.46]),
+  wallBack: Object.freeze([0.5, 0.49, 0.46]),
+  wallPost: Object.freeze([0.24, 0.25, 0.26]),
+  earth: Object.freeze([0.2, 0.29, 0.12]),
+  asphalt: Object.freeze([0.2, 0.2, 0.2]),
+  steel: Object.freeze([0.5, 0.52, 0.54]),
+  signBlue: Object.freeze([0.03, 0.12, 0.45]),
+  signWhite: Object.freeze([0.88, 0.88, 0.88]),
+});
+
+/**
+ * Offsets of the cross-section from the centre line for a carriageway of
+ * half-width w (metres, all positive; left pieces lie on the -n side).
+ */
+function highwayKitOffsets(w) {
+  const K = HIGHWAY_KIT;
+  return {
+    left: { shoulder: w + K.left.shoulder, rail: w + K.left.rail, wall: w + K.left.wall, outer: w + K.left.wall + K.wall.thick },
+    right: {
+      shoulder: w + K.right.shoulder,
+      barrier: w + K.right.barrier,
+      far: w + K.right.far,
+      farEnd: 3 * w + K.right.far,
+      farShoulder: 3 * w + K.right.farShoulder,
+      rail: 3 * w + K.right.rail,
+      wall: 3 * w + K.right.wall,
+      outer: 3 * w + K.right.wall + K.wall.thick,
+    },
+  };
+}
+
+/**
+ * Metres of flat ground beyond the carriageway edge the kit needs (the
+ * terrain apron): the outer face of the right noise wall plus a margin.
+ */
+function highwayKitApron(w) {
+  const o = highwayKitOffsets(w);
+  return Math.round((o.right.outer - w + HIGHWAY_KIT.apronMargin) * 1000) / 1000;
+}
+
+/**
+ * Collision distances from the centre line ({ left, right }, metres): the
+ * guardrail face on the left, the foot of the median barrier on the right.
+ */
+function highwayKitWalls(w) {
+  return { left: w + HIGHWAY_KIT.left.rail, right: w + HIGHWAY_KIT.right.barrier - HIGHWAY_KIT.barrier[0][0] };
+}
+
+// --- features ------------------------------------------------------------------
+
+/**
+ * Overpasses, gantries and noise walls of a highway, laid out from rng (a
+ * createSynthRng on HIGHWAY_KIT_STREAM of the scene seed) in blocks between
+ * consecutive overpasses. Every block draws the same eleven numbers in the
+ * same order, so the layout is a pure function of the seed, whatever order
+ * the road is asked for in.
+ *
+ * Returns { inRange(from, to), stats() }. inRange gives the features touching
+ * nodes from..to: { overpasses: [node], gantries: [{ node, far }], walls:
+ * [{ side, from, to }] } (side -1 left, 1 right; walls run over whole nodes).
+ */
+function createHighwayFeatures(rng) {
+  const R = HIGHWAY_FEATURE_RULES;
+  const overpasses = [];
+  const gantries = [];
+  const walls = [];
+  let end = 0;
+  const int = (lo, hi, u) => lo + Math.min(hi - lo, Math.floor(u * (hi - lo + 1)));
+  function block() {
+    const start = end;
+    const first = overpasses.length === 0;
+    const len = first ? int(R.firstOverpass.min, R.firstOverpass.max, rng.next()) : int(R.overpassGap.min, R.overpassGap.max, rng.next());
+    const u = [];
+    for (let i = 0; i < 10; i++) u.push(rng.next());
+    const stop = start + len;
+    const room = len - 2 * R.clear;
+    const here = [];
+    if (room > 0) {
+      if (u[0] < R.gantry) here.push({ node: start + R.clear + Math.floor(u[1] * room), far: false });
+      // A gantry over the other carriageway, kept two nodes from the first
+      // (their median posts would meet).
+      if (u[2] < R.farGantry) {
+        const node = start + R.clear + Math.floor(u[3] * room);
+        if (!here.length || Math.abs(here[0].node - node) >= 2) here.push({ node: node, far: true });
+      }
+    }
+    here.sort((a, b) => a.node - b.node);
+    for (const g of here) gantries.push(Object.freeze(g));
+    for (const [side, p, a, b] of [[-1, u[4], u[5], u[6]], [1, u[7], u[8], u[9]]]) {
+      if (p >= R.wall) continue;
+      const length = Math.min(len, int(R.wallLength.min, R.wallLength.max, b));
+      const from = start + Math.floor(a * (len - length + 1));
+      walls.push(Object.freeze({ side: side, from: from, to: from + length }));
+    }
+    overpasses.push(stop);
+    end = stop;
+  }
+  function upTo(node) {
+    while (end <= node) block();
+  }
+  return {
+    inRange(from, to) {
+      upTo(to + 1);
+      return {
+        overpasses: overpasses.filter((k) => k >= from && k <= to),
+        gantries: gantries.filter((g) => g.node >= from && g.node <= to),
+        walls: walls.filter((w) => w.to >= from && w.from <= to),
+      };
+    },
+    stats: () => ({ laidOut: end, overpasses: overpasses.length, gantries: gantries.length, walls: walls.length }),
+  };
+}
+
+// --- geometry helpers --------------------------------------------------------
+
+function hkMesh() {
+  return { positions: [], normals: [], colours: [], indices: [] };
+}
+
+function hkCross(a, b, c) {
+  const u0 = b[0] - a[0];
+  const u1 = b[1] - a[1];
+  const u2 = b[2] - a[2];
+  const v0 = c[0] - a[0];
+  const v1 = c[1] - a[1];
+  const v2 = c[2] - a[2];
+  return [u1 * v2 - u2 * v1, u2 * v0 - u0 * v2, u0 * v1 - u1 * v0];
+}
+
+/** One flat quad c0..c3 (in order around it), facing n (unit), one colour. */
+function hkQuad(m, c0, c1, c2, c3, n, colour) {
+  const base = m.positions.length / 3;
+  for (const c of [c0, c1, c2, c3]) {
+    m.positions.push(c[0], c[1], c[2]);
+    m.normals.push(n[0], n[1], n[2]);
+    m.colours.push(colour[0], colour[1], colour[2]);
+  }
+  const x = hkCross(c0, c1, c2);
+  if (x[0] * n[0] + x[1] * n[1] + x[2] * n[2] < 0) m.indices.push(base, base + 2, base + 1, base, base + 3, base + 2);
+  else m.indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+}
+
+/** Unit normal of quad c0..c2 turned to agree with `hint`. */
+function hkFaceNormal(c0, c1, c2, hint) {
+  let x = hkCross(c0, c1, c2);
+  const l = Math.hypot(x[0], x[1], x[2]) || 1;
+  x = [x[0] / l, x[1] / l, x[2] / l];
+  return x[0] * hint[0] + x[1] * hint[1] + x[2] * hint[2] < 0 ? [-x[0], -x[1], -x[2]] : x;
+}
+
+/** World point (origin-relative) at offset p { d, dw, y } on `side` of frame f. */
+function hkAt(f, side, p, ox, oz) {
+  const off = side * (f.w * (1 + (p.dw || 0)) + p.d);
+  return [f.x - ox + f.nx * off, f.y + (p.y || 0), f.z - oz + f.nz * off];
+}
+
+/** Frame indices i0..i1 every `stride`, always ending on i1. */
+function hkSteps(i0, i1, stride) {
+  const out = [];
+  for (let i = i0; i < i1; i += stride) out.push(i);
+  out.push(i1);
+  return out;
+}
+
+/**
+ * Sweep one face (a -> b in the cross-section, 2D normal n = [outward, up])
+ * along the frames `steps` on `side`.
+ */
+function hkSweep(m, frames, steps, side, face, ox, oz) {
+  const base = m.positions.length / 3;
+  for (const i of steps) {
+    const f = frames[i];
+    const A = hkAt(f, side, face.a, ox, oz);
+    const B = hkAt(f, side, face.b, ox, oz);
+    const nx = side * face.n[0] * f.nx;
+    const nz = side * face.n[0] * f.nz;
+    m.positions.push(A[0], A[1], A[2], B[0], B[1], B[2]);
+    m.normals.push(nx, face.n[1], nz, nx, face.n[1], nz);
+    m.colours.push(face.colour[0], face.colour[1], face.colour[2], face.colour[0], face.colour[1], face.colour[2]);
+  }
+  // Winding from the first quad: (A0, B0, A1) must face the normal.
+  const p = (i) => [m.positions[3 * i], m.positions[3 * i + 1], m.positions[3 * i + 2]];
+  const x = hkCross(p(base), p(base + 1), p(base + 2));
+  const flip = x[0] * m.normals[3 * base] + x[1] * m.normals[3 * base + 1] + x[2] * m.normals[3 * base + 2] < 0;
+  for (let q = 0; q < steps.length - 1; q++) {
+    const a0 = base + 2 * q;
+    if (flip) m.indices.push(a0, a0 + 2, a0 + 1, a0 + 1, a0 + 2, a0 + 3);
+    else m.indices.push(a0, a0 + 1, a0 + 2, a0 + 1, a0 + 3, a0 + 2);
+  }
+}
+
+/**
+ * Faces of a closed cross-section polygon (points { d, dw, y } wound
+ * counter-clockwise with d to the right and y up), each with its outward 2D
+ * normal. colourOf(i) gives the colour of the edge from point i.
+ */
+function hkProfile(points, colourOf) {
+  const faces = [];
+  for (let i = 0; i < points.length; i++) {
+    const a = points[i];
+    const b = points[(i + 1) % points.length];
+    const ed = b.d - a.d;
+    const ey = b.y - a.y;
+    const l = Math.hypot(ed, ey) || 1;
+    faces.push({ a: a, b: b, n: [ey / l, -ed / l], colour: colourOf(i) });
+  }
+  return faces;
+}
+
+/** Cap of a convex cross-section polygon at frame f, facing dir (-1 back, 1 ahead). */
+function hkCap(m, f, side, points, dir, colour, ox, oz) {
+  const n = [dir * f.nz, 0, -dir * f.nx];
+  const base = m.positions.length / 3;
+  const c = points.map((p) => hkAt(f, side, p, ox, oz));
+  for (const q of c) {
+    m.positions.push(q[0], q[1], q[2]);
+    m.normals.push(n[0], n[1], n[2]);
+    m.colours.push(colour[0], colour[1], colour[2]);
+  }
+  // Fan from the first point, wound to face n (the polygon is convex).
+  const x = hkCross(c[0], c[1], c[2]);
+  const flip = x[0] * n[0] + x[1] * n[1] + x[2] * n[2] < 0;
+  for (let k = 1; k < c.length - 1; k++) {
+    if (flip) m.indices.push(base, base + k + 1, base + k);
+    else m.indices.push(base, base + k, base + k + 1);
+  }
+}
+
+/** Box at frame f on `side`: offsets d0..d1 (+ dw * w), heights y0..y1, `half` metres along the road each way. */
+function hkFrameBox(m, f, side, d0, d1, dw, y0, y1, half, colour, ox, oz) {
+  const tx = f.nz;
+  const tz = -f.nx;
+  const at = (d, u, y) => {
+    const q = hkAt(f, side, { d: d, dw: dw, y: y }, ox, oz);
+    return [q[0] + tx * u, q[1], q[2] + tz * u];
+  };
+  const out = [side * f.nx, 0, side * f.nz];
+  const fwd = [tx, 0, tz];
+  // Inner and outer faces, back and front faces, top.
+  hkQuad(m, at(d0, -half, y0), at(d0, half, y0), at(d0, half, y1), at(d0, -half, y1), [-out[0], 0, -out[2]], colour);
+  hkQuad(m, at(d1, -half, y0), at(d1, half, y0), at(d1, half, y1), at(d1, -half, y1), out, colour);
+  hkQuad(m, at(d0, -half, y0), at(d1, -half, y0), at(d1, -half, y1), at(d0, -half, y1), [-fwd[0], 0, -fwd[2]], colour);
+  hkQuad(m, at(d0, half, y0), at(d1, half, y0), at(d1, half, y1), at(d0, half, y1), fwd, colour);
+  hkQuad(m, at(d0, -half, y1), at(d1, -half, y1), at(d1, half, y1), at(d0, half, y1), [0, 1, 0], colour);
+}
+
+/**
+ * Local frame of a node pose { x, y, z, nx, nz }: u along the road (forward
+ * is (nz, -nx)), v along +n from the centre line, y absolute.
+ */
+function hkLocal(pose, ox, oz) {
+  const tx = pose.nz;
+  const tz = -pose.nx;
+  return {
+    at: (u, v, y) => [pose.x - ox + tx * u + pose.nx * v, y, pose.z - oz + tz * u + pose.nz * v],
+    t: [tx, 0, tz],
+    n: [pose.nx, 0, pose.nz],
+  };
+}
+
+/**
+ * Box in a local frame: u0..u1, v0..v1, y0..y1. colours: { u0, u1, v0, v1,
+ * top, bottom } (missing: `colour`); skip: faces left out.
+ */
+function hkLocalBox(m, L, u0, u1, v0, v1, y0, y1, colour, colours, skip) {
+  const c = colours || {};
+  const s = skip || {};
+  const col = (k) => c[k] || colour;
+  const neg = (a) => [-a[0], -a[1], -a[2]];
+  if (!s.u0) hkQuad(m, L.at(u0, v0, y0), L.at(u0, v1, y0), L.at(u0, v1, y1), L.at(u0, v0, y1), neg(L.t), col('u0'));
+  if (!s.u1) hkQuad(m, L.at(u1, v0, y0), L.at(u1, v1, y0), L.at(u1, v1, y1), L.at(u1, v0, y1), L.t, col('u1'));
+  if (!s.v0) hkQuad(m, L.at(u0, v0, y0), L.at(u1, v0, y0), L.at(u1, v0, y1), L.at(u0, v0, y1), neg(L.n), col('v0'));
+  if (!s.v1) hkQuad(m, L.at(u0, v1, y0), L.at(u1, v1, y0), L.at(u1, v1, y1), L.at(u0, v1, y1), L.n, col('v1'));
+  if (!s.top) hkQuad(m, L.at(u0, v0, y1), L.at(u1, v0, y1), L.at(u1, v1, y1), L.at(u0, v1, y1), [0, 1, 0], col('top'));
+  if (!s.bottom) hkQuad(m, L.at(u0, v0, y0), L.at(u1, v0, y0), L.at(u1, v1, y0), L.at(u0, v1, y0), [0, -1, 0], col('bottom'));
+}
+
+/** Small integer hash of (a, b) in [0, 1), for sign text that never changes. */
+function hkHash(a, b) {
+  let h = Math.imul((a | 0) ^ 0x9e3779b9, 0x85ebca6b) ^ Math.imul((b | 0) + 0x632be5ab, 0xc2b2ae35);
+  h ^= h >>> 15;
+  h = Math.imul(h, 0x2c1b3c6d);
+  h ^= h >>> 12;
+  return (h >>> 0) / 4294967296;
+}
+
+// --- cross-section -------------------------------------------------------------
+
+function hkRailPoints(d, dw) {
+  const R = HIGHWAY_KIT.rail;
+  const P = (dd, y) => ({ d: d + dd, dw: dw, y: y });
+  return [
+    P(0, R.bottom), P(R.depth, R.bottom), P(R.depth, R.top), P(0, R.top),
+    P(0, R.grooveTop), P(R.groove, R.grooveTop), P(R.groove, R.grooveBottom), P(0, R.grooveBottom),
+  ];
+}
+
+function hkRailFaces(d, dw) {
+  // Edge 5 is the groove face, set back from the beam's face.
+  return hkProfile(hkRailPoints(d, dw), (i) => (i === 5 ? HK_COLOURS.railDark : HK_COLOURS.rail));
+}
+
+function hkRailCap(d, dw) {
+  const R = HIGHWAY_KIT.rail;
+  return [{ d: d, dw: dw, y: R.bottom }, { d: d + R.depth, dw: dw, y: R.bottom }, { d: d + R.depth, dw: dw, y: R.top }, { d: d, dw: dw, y: R.top }];
+}
+
+function hkBarrierPoints() {
+  const B = HIGHWAY_KIT.barrier;
+  const c = HIGHWAY_KIT.right.barrier;
+  const pts = [];
+  // Counter-clockwise: the foot left to right, up the outer flank, along the
+  // top, down the inner flank.
+  pts.push({ d: c - B[0][0], dw: 0, y: B[0][1] });
+  for (let i = 0; i < B.length; i++) pts.push({ d: c + B[i][0], dw: 0, y: B[i][1] });
+  for (let i = B.length - 1; i > 0; i--) pts.push({ d: c - B[i][0], dw: 0, y: B[i][1] });
+  return pts;
+}
+
+/** End caps of the barrier: its profile is concave, so one trapezoid per step. */
+function hkBarrierCaps() {
+  const B = HIGHWAY_KIT.barrier;
+  const c = HIGHWAY_KIT.right.barrier;
+  const caps = [];
+  for (let i = 0; i < B.length - 1; i++) {
+    caps.push([
+      { d: c - B[i][0], dw: 0, y: B[i][1] },
+      { d: c + B[i][0], dw: 0, y: B[i][1] },
+      { d: c + B[i + 1][0], dw: 0, y: B[i + 1][1] },
+      { d: c - B[i + 1][0], dw: 0, y: B[i + 1][1] },
+    ]);
+  }
+  return caps;
+}
+
+function hkWallPoints(d, dw) {
+  const W = HIGHWAY_KIT.wall;
+  return [{ d: d, dw: dw, y: W.bottom }, { d: d + W.thick, dw: dw, y: W.bottom }, { d: d + W.thick, dw: dw, y: W.top }, { d: d, dw: dw, y: W.top }];
+}
+
+function hkWallFaces(d, dw) {
+  // Bottom (buried), back, top, front (the panels face the road).
+  const cols = [HK_COLOURS.wallBack, HK_COLOURS.wallBack, HK_COLOURS.concrete, HK_COLOURS.panel];
+  return hkProfile(hkWallPoints(d, dw), (i) => cols[i]).filter((f, i) => i !== 0);
+}
+
+/** Every `every` metres along the road (sample positions are k * 10 m). */
+function hkPostAt(f, every) {
+  const m = Math.round(f.k * 10);
+  return Math.abs(f.k * 10 - m) < 1e-6 && m % every === 0;
+}
+
+// --- road strips (engine road material) ---------------------------------------
+
+// laneParam of paving with no markings: a half-width so large that the
+// marking shader's lines fall outside the u range used (0.3-0.4).
+const HK_PLAIN = Object.freeze([100, 1, 0]);
+
+function hkRoadStrip(r, frames, i0, i1, side, p0, p1, marked, kBase, ox, oz) {
+  const base = r.positions.length / 3;
+  const phase = (((8 * kBase) % 10) + 10) % 10 / 5;
+  for (let i = i0; i <= i1; i++) {
+    const f = frames[i];
+    const A = hkAt(f, side, p0, ox, oz);
+    const B = hkAt(f, side, p1, ox, oz);
+    // The engine's road surface is 1 cm above its centre samples.
+    A[1] += 0.01;
+    B[1] += 0.01;
+    // 16 v per 10 nodes, as the engine's road ribbon; the dash pattern repeats
+    // every 2 v, so a chunk continues its neighbour's phase.
+    const v = 1.6 * (f.k - kBase) + phase;
+    r.positions.push(A[0], A[1], A[2], B[0], B[1], B[2]);
+    r.normals.push(0, 1, 0, 0, 1, 0);
+    if (marked) {
+      r.uvs.push(0, v, 1, v);
+      const lanes = f.lanes > 0 ? f.lanes : 2;
+      r.lanes.push(f.w, lanes, -1, f.w, lanes, -1);
+    } else {
+      r.uvs.push(0.3, v, 0.4, v);
+      r.lanes.push(HK_PLAIN[0], HK_PLAIN[1], HK_PLAIN[2], HK_PLAIN[0], HK_PLAIN[1], HK_PLAIN[2]);
+    }
+  }
+  const p = (i) => [r.positions[3 * i], r.positions[3 * i + 1], r.positions[3 * i + 2]];
+  const x = hkCross(p(base), p(base + 1), p(base + 2));
+  const flip = x[1] < 0;
+  for (let q = 0; q < i1 - i0; q++) {
+    const a0 = base + 2 * q;
+    if (flip) r.indices.push(a0, a0 + 2, a0 + 1, a0 + 1, a0 + 2, a0 + 3);
+    else r.indices.push(a0, a0 + 1, a0 + 2, a0 + 1, a0 + 3, a0 + 2);
+  }
+}
+
+// --- placed pieces ---------------------------------------------------------------
+
+function hkOverpass(m, pose, groundAt, ox, oz) {
+  const O = HIGHWAY_KIT.overpass;
+  const W = HIGHWAY_KIT.wall;
+  const off = highwayKitOffsets(pose.w);
+  const L = hkLocal(pose, ox, oz);
+  const yU = pose.top + O.clearance;
+  const yT = yU + O.deck;
+  // Abutment faces toward the road, behind the noise walls.
+  const vL = -(off.left.wall + W.thick + O.setback);
+  const vR = off.right.wall + W.thick + O.setback;
+  const ground = (v) => {
+    let g = null;
+    if (groundAt) {
+      const q = L.at(0, v, 0);
+      try {
+        g = groundAt(q[0] + ox, q[2] + oz);
+      } catch (_e) {
+        g = null;
+      }
+    }
+    return typeof g === 'number' && isFinite(g) ? g : pose.y;
+  };
+  const C = HK_COLOURS;
+  // Deck, from abutment to abutment, and its parapets.
+  hkLocalBox(m, L, -O.halfWidth, O.halfWidth, vL - O.abutment, vR + O.abutment, yU, yT, C.concrete, { bottom: C.concreteDark, top: C.asphalt });
+  for (const [u0, u1] of [[-O.halfWidth, -O.halfWidth + O.parapetThick], [O.halfWidth - O.parapetThick, O.halfWidth]]) {
+    hkLocalBox(m, L, u0, u1, vL - O.abutment, vR + O.abutment, yT, yT + O.parapet, C.concrete, null, { bottom: true });
+  }
+  for (const dir of [-1, 1]) {
+    const v0 = dir < 0 ? vL - O.abutment : vR + O.abutment;
+    const face = dir < 0 ? vL : vR;
+    const g0 = ground(v0);
+    // Abutment wall under the deck end.
+    const a0 = Math.min(face, v0);
+    const a1 = Math.max(face, v0);
+    hkLocalBox(m, L, -O.abutmentHalf, O.abutmentHalf, a0, a1, Math.min(g0, pose.y) - O.bury, yU, C.concrete, null, { bottom: true });
+    // Earth ramp from the deck top down to the ground, outward.
+    const v1 = v0 + dir * O.ramp;
+    const g1 = ground(v1);
+    const gm = ground(v0 + dir * O.ramp * 0.5);
+    const yb = Math.min(g0, gm, g1, pose.y) - O.bury;
+    const h0 = yT;
+    const h1 = Math.max(g1, yb + 0.5);
+    const half = (h) => O.rampHalf + O.slope * (h - yb);
+    const s0 = [L.at(-half(h0), v0, yb), L.at(-O.rampHalf, v0, h0), L.at(O.rampHalf, v0, h0), L.at(half(h0), v0, yb)];
+    const s1 = [L.at(-half(h1), v1, yb), L.at(-O.rampHalf, v1, h1), L.at(O.rampHalf, v1, h1), L.at(half(h1), v1, yb)];
+    const out = [dir * L.n[0], 0, dir * L.n[2]];
+    const up = [0, 1, 0];
+    // Top: earth edges and the crossing road.
+    const road0 = [L.at(-O.roadHalf, v0, h0), L.at(O.roadHalf, v0, h0)];
+    const road1 = [L.at(-O.roadHalf, v1, h1), L.at(O.roadHalf, v1, h1)];
+    hkQuad(m, s0[1], road0[0], road1[0], s1[1], hkFaceNormal(s0[1], road0[0], road1[0], up), C.earth);
+    hkQuad(m, road0[0], road0[1], road1[1], road1[0], hkFaceNormal(road0[0], road0[1], road1[1], up), C.asphalt);
+    hkQuad(m, road0[1], s0[2], s1[2], road1[1], hkFaceNormal(road0[1], s0[2], s1[2], up), C.earth);
+    // Flanks.
+    const minusT = [-L.t[0], 0, -L.t[2]];
+    hkQuad(m, s0[0], s0[1], s1[1], s1[0], hkFaceNormal(s0[0], s0[1], s1[1], [minusT[0], 0.5, minusT[2]]), C.earth);
+    hkQuad(m, s0[2], s0[3], s1[3], s1[2], hkFaceNormal(s0[2], s0[3], s1[3], [L.t[0], 0.5, L.t[2]]), C.earth);
+    // Wing wall at the abutment (facing the road) and the far end.
+    hkQuad(m, s0[0], s0[1], s0[2], s0[3], [-out[0], 0, -out[2]], C.concrete);
+    hkQuad(m, s1[0], s1[1], s1[2], s1[3], out, C.earth);
+  }
+}
+
+function hkSign(m, L, node, index, uFace, facing, vc, pose) {
+  const G = HIGHWAY_KIT.gantry;
+  const C = HK_COLOURS;
+  // facing -1: the sign faces -u (traffic driving +u sees it).
+  const y0 = pose.y + G.signBottom;
+  const y1 = y0 + G.signHeight;
+  const v0 = vc - G.signWidth / 2;
+  const v1 = vc + G.signWidth / 2;
+  const back = uFace;
+  const front = uFace + facing * G.signThick;
+  const u0 = Math.min(back, front);
+  const u1 = Math.max(back, front);
+  const frontKey = facing < 0 ? 'u0' : 'u1';
+  const cols = { [frontKey]: C.signWhite };
+  hkLocalBox(m, L, u0, u1, v0, v1, y0, y1, C.steel, cols);
+  const n = facing < 0 ? [-L.t[0], 0, -L.t[2]] : L.t;
+  const b = G.border;
+  const uBlue = front + facing * 0.04;
+  hkQuad(m, L.at(uBlue, v0 + b, y0 + b), L.at(uBlue, v1 - b, y0 + b), L.at(uBlue, v1 - b, y1 - b), L.at(uBlue, v0 + b, y1 - b), n, C.signBlue);
+  // Three lines of "text", the same for this gantry on every load.
+  const uText = uBlue + facing * 0.03;
+  for (let line = 0; line < 3; line++) {
+    const w = (0.45 + 0.4 * hkHash(node * 4 + index, line)) * (G.signWidth - 2 * b - 0.6);
+    const ty = y1 - b - 0.5 - line * 0.65;
+    const tv = v0 + b + 0.3;
+    hkQuad(m, L.at(uText, tv, ty - 0.22), L.at(uText, tv + w, ty - 0.22), L.at(uText, tv + w, ty), L.at(uText, tv, ty), n, C.signWhite);
+  }
+}
+
+function hkGantry(m, pose, far, ox, oz) {
+  const G = HIGHWAY_KIT.gantry;
+  const C = HK_COLOURS;
+  const off = highwayKitOffsets(pose.w);
+  const L = hkLocal(pose, ox, oz);
+  // Posts: behind the left guardrail and in the median for the engine's
+  // carriageway; in the median and behind the far guardrail for the other.
+  const vA = far ? off.right.barrier : -(pose.w + G.leftPost);
+  const vB = far ? off.right.rail + G.farPost : off.right.barrier;
+  const hp = G.post / 2;
+  for (const v of [vA, vB]) hkLocalBox(m, L, -hp, hp, v - hp, v + hp, pose.y - 0.5, pose.y + G.top, C.steel, null, { bottom: true });
+  const hb = G.beamDepth / 2;
+  hkLocalBox(m, L, -hb, hb, vA - hp, vB + hp, pose.y + G.beamBottom, pose.y + G.beamTop, C.steel);
+  // Signs on the beam's face toward the traffic: -u for the engine's
+  // carriageway (driven +u), +u for the other (driven -u).
+  const facing = far ? 1 : -1;
+  const centre = far ? (off.right.far + off.right.farEnd) / 2 : 0;
+  const half = pose.w / 2;
+  hkSign(m, L, pose.node, 0, facing * hb, facing, centre - half, pose);
+  hkSign(m, L, pose.node, 1, facing * hb, facing, centre + half, pose);
+}
+
+// --- builder -------------------------------------------------------------------
+
+/**
+ * Vertex arrays of the highway kit along one stretch of road.
+ *
+ * frames: road samples in order, as for buildKerbArrays, each { x, y, z, nx,
+ *   nz, w, lanes, k, kit }: lanes the carriageway's lane count there (the
+ *   mirrored carriageway's markings) and k the sample's position in nodes
+ *   (node index + sample / 10). Frames whose kit has `highway` get the kit;
+ *   the last frame closes the stretch.
+ * opts: { originX, originZ, capStart, capEnd,
+ *   walls: [{ side, from, to }]  noise walls (whole nodes),
+ *   objects: [{ type: 'overpass' | 'gantry', far, node, pose }]  with pose
+ *     { x, y, z, nx, nz, w, top, node } of the node (top: the highest road
+ *     surface under the piece),
+ *   groundAt(x, z)  ground height in world coordinates, or null }
+ *
+ * Returns { kit: { positions, normals, colours, indices }, road: { positions,
+ * normals, uvs, lanes, indices }, runs, triangles } (plain arrays): kit for
+ * the Lambert mesh, road for the engine's road material (uv and the
+ * laneParam attribute as the engine's ribbon has them).
+ */
+function buildHighwayArrays(frames, opts) {
+  const o = opts || {};
+  const ox = o.originX || 0;
+  const oz = o.originZ || 0;
+  const kit = hkMesh();
+  const road = { positions: [], normals: [], uvs: [], lanes: [], indices: [] };
+  const runs = [];
+  const n = Array.isArray(frames) ? frames.length : 0;
+  if (n < 2) return { kit, road, runs, triangles: 0 };
+
+  let s = 0;
+  while (s < n - 1) {
+    const k0 = frames[s].kit || null;
+    let e = s + 1;
+    while (e < n - 1 && (frames[e].kit || null) === k0) e++;
+    if (k0 && k0.highway) runs.push({ kit: k0, s, e });
+    s = e;
+  }
+
+  const K = HIGHWAY_KIT;
+  const kBase = Math.floor(frames[0].k);
+  const stride = Math.max(1, K.stride | 0);
+  for (let r = 0; r < runs.length; r++) {
+    const run = runs[r];
+    // Paving and the mirrored carriageway.
+    hkRoadStrip(road, frames, run.s, run.e, -1, { d: 0 }, { d: K.left.shoulder }, false, kBase, ox, oz);
+    hkRoadStrip(road, frames, run.s, run.e, 1, { d: 0 }, { d: K.right.far }, false, kBase, ox, oz);
+    hkRoadStrip(road, frames, run.s, run.e, 1, { d: K.right.far }, { d: K.right.far, dw: 2 }, true, kBase, ox, oz);
+    hkRoadStrip(road, frames, run.s, run.e, 1, { d: K.right.far, dw: 2 }, { d: K.right.farShoulder, dw: 2 }, false, kBase, ox, oz);
+
+    const steps = hkSteps(run.s, run.e, stride);
+    const capStart = run.s > 0 || o.capStart !== false;
+    const capEnd = run.e < n - 1 || o.capEnd !== false;
+    // Guardrails: left, and beyond the mirrored carriageway.
+    for (const [side, d, dw] of [[-1, K.left.rail, 0], [1, K.right.rail, 2]]) {
+      for (const face of hkRailFaces(d, dw)) hkSweep(kit, frames, steps, side, face, ox, oz);
+      if (capStart) hkCap(kit, frames[run.s], side, hkRailCap(d, dw), -1, HK_COLOURS.rail, ox, oz);
+      if (capEnd) hkCap(kit, frames[run.e], side, hkRailCap(d, dw), 1, HK_COLOURS.rail, ox, oz);
+      // Posts on frames run.s .. run.e, but not on the closing frame of the
+      // stretch: the next chunk starts there and places it.
+      for (let i = run.s; i <= Math.min(run.e, n - 2); i++) {
+        if (hkPostAt(frames[i], K.rail.postEvery)) {
+          hkFrameBox(kit, frames[i], side, d + K.rail.depth, d + K.rail.depth + K.rail.post, dw, K.rail.postBottom, K.rail.postTop, K.rail.post / 2, HK_COLOURS.post, ox, oz);
+        }
+      }
+    }
+    // Median barrier.
+    const bp = hkBarrierPoints();
+    for (const face of hkProfile(bp, () => HK_COLOURS.concrete)) hkSweep(kit, frames, steps, 1, face, ox, oz);
+    for (const cap of hkBarrierCaps()) {
+      if (capStart) hkCap(kit, frames[run.s], 1, cap, -1, HK_COLOURS.concrete, ox, oz);
+      if (capEnd) hkCap(kit, frames[run.e], 1, cap, 1, HK_COLOURS.concrete, ox, oz);
+    }
+
+    // Noise walls over the part of their nodes that lies in this run.
+    for (const wall of o.walls || []) {
+      const side = wall.side < 0 ? -1 : 1;
+      const d = side < 0 ? K.left.wall : K.right.wall;
+      const dw = side < 0 ? 0 : 2;
+      let i0 = -1;
+      let i1 = -1;
+      for (let i = run.s; i <= run.e; i++) {
+        const k = frames[i].k;
+        if (k >= wall.from - 1e-6 && k <= wall.to + 1e-6) {
+          if (i0 < 0) i0 = i;
+          i1 = i;
+        }
+      }
+      if (i0 < 0 || i1 - i0 < 1) continue;
+      for (const face of hkWallFaces(d, dw)) hkSweep(kit, frames, hkSteps(i0, i1, stride), side, face, ox, oz);
+      if (Math.abs(frames[i0].k - wall.from) < 1e-6) hkCap(kit, frames[i0], side, hkWallPoints(d, dw), -1, HK_COLOURS.concrete, ox, oz);
+      if (Math.abs(frames[i1].k - wall.to) < 1e-6) hkCap(kit, frames[i1], side, hkWallPoints(d, dw), 1, HK_COLOURS.concrete, ox, oz);
+      for (let i = i0; i <= Math.min(i1, n - 2); i++) {
+        if (hkPostAt(frames[i], K.wall.postEvery)) {
+          hkFrameBox(kit, frames[i], side, d - K.wall.postDepth, d, dw, K.wall.bottom, K.wall.top + 0.1, K.wall.postWidth / 2, HK_COLOURS.wallPost, ox, oz);
+        }
+      }
+    }
+
+    // Overpasses and gantries whose node lies in this run (from its first
+    // frame up to, not including, its last: a neighbouring run or chunk
+    // starts there).
+    for (const obj of o.objects || []) {
+      if (!(obj.node >= frames[run.s].k - 1e-6 && obj.node < frames[run.e].k - 1e-6)) continue;
+      // The pose of the node: given, or the frame on it.
+      let pose = obj.pose || null;
+      for (let i = run.s; !pose && i <= run.e; i++) {
+        const f = frames[i];
+        if (Math.abs(f.k - obj.node) < 1e-6) pose = { x: f.x, y: f.y, z: f.z, nx: f.nx, nz: f.nz, w: f.w };
+      }
+      if (!pose) continue;
+      // The highest road surface within 8 m of the node, from the samples.
+      let top = typeof pose.top === 'number' && isFinite(pose.top) ? pose.top : pose.y + 0.01;
+      for (let i = run.s; i <= run.e; i++) {
+        if (Math.abs(frames[i].k - obj.node) <= 0.8) top = Math.max(top, frames[i].y + 0.01);
+      }
+      const p = Object.assign({}, pose, { top: top, node: obj.node });
+      if (obj.type === 'overpass') hkOverpass(kit, p, o.groundAt || null, ox, oz);
+      else if (obj.type === 'gantry') hkGantry(kit, p, !!obj.far, ox, oz);
+    }
+  }
+  return { kit, road, runs, triangles: (kit.indices.length + road.indices.length) / 3 };
+}
+
+
 /* --- rng.js --- */
 // Seeded random numbers for synthetic worlds (worlds-plan.md §4.10, WP9).
 //
@@ -1016,8 +1754,10 @@ function createCurvatureProfile(next, opts) {
 // seed. Compose them as createSteerCorridor(createCurvatureProfile(
 // highwayFeatureSource(createSynthRng(seed, HIGHWAY_STREAM)))).
 //
-// HIGHWAY_LANES and HIGHWAY_DECO are the cross-section the facade stamps
-// until the highway kit (WP10) brings its own.
+// HIGHWAY_LANES and HIGHWAY_DECO are what the facade stamps on every node:
+// the engine drives one 3-lane carriageway, and the motorway zone brings the
+// highway kit (hwkit.js, WP10), which builds the median and the oncoming
+// carriageway beside it as scenery.
 //
 // This file is bundled into static/js/world.js as is: keep it free of imports.
 
@@ -1041,10 +1781,14 @@ const HIGHWAY_RULES = Object.freeze({
   drift: 60 * HW_DEG,
 });
 
-/** Lanes of the highway until WP10: 2+2 at 3.5 m, 130 km/h (36.1 m/s). */
-const HIGHWAY_LANES = Object.freeze([[1, Object.freeze({ forward: 2, backward: 2, width: 3.5, vmax: 36.1 })]]);
+/**
+ * Lanes of the highway: one carriageway of three 3.5 m lanes, all forward,
+ * at 130 km/h (36.1 m/s). With no oncoming lanes the engine puts the ego in
+ * the lane next to the +n edge, where the kit's median runs.
+ */
+const HIGHWAY_LANES = Object.freeze([[1, Object.freeze({ forward: 3, backward: 0, width: 3.5, vmax: 36.1 })]]);
 
-/** Roadside of the highway: the motorway profile everywhere. */
+/** Roadside of the highway: the motorway profile (and the highway kit) everywhere. */
 const HIGHWAY_DECO = Object.freeze([[1, 'motorway']]);
 
 /** Clothoid length (m) for an arc of radius r. */
@@ -1284,7 +2028,7 @@ const WORLD_AVAILABLE = { rural: true, highway: true, test: true };
 const WORLD_SYNTHETIC = {
   highway: {
     version: HIGHWAY_VERSION,
-    label: 'Highway: endless, laid out from the scene seed; 2+2 lanes at 130 km/h, motorway roadside',
+    label: 'Highway: endless, laid out from the scene seed; 3 lanes each way at 130 km/h, median, guardrails, overpasses, gantries',
     lanes: HIGHWAY_LANES,
     deco: HIGHWAY_DECO,
   },
@@ -2407,23 +3151,113 @@ function scEnvState(scene) {
 }
 
 
+/* --- build-highway.js --- */
+// Highway kit in the scenery layer (worlds-plan.md §4.9, WP10).
+//
+// The kit's geometry is pure (packages/world-plan/src/hwkit.js). This file is
+// what it needs from the live engine:
+//
+//   scRoadMaterialOf(world)  the engine's road material (asphalt texture,
+//                            lane-marking shader, lights and fog), found on a
+//                            live road segment, so the hard shoulders, the
+//                            median paving and the mirrored carriageway look
+//                            like the road the car drives on
+//   scGroundSampler(world)   ground height at (x, z): the near terrain the
+//                            engine renders, else its heightmap (where the
+//                            overpass ramps meet the ground)
+//   scHighwayPieces(...)     the overpasses, gantries and noise walls of a
+//                            chunk, from the seeded layout (createHighwayFeatures)
+//
+// and SC_HIGHWAY_LAYOUT, the streaming range of a highway world: longer chunks,
+// two meshes each (kit and paving), at most six chunks in range, so the
+// layer adds at most 12 draw calls.
+//
+// Top-level names carry the SC_ / sc prefix: world.js shares one scope.
+
+/** Streaming of a highway world: 20-node chunks, 120 m behind to 880 m ahead. */
+const SC_HIGHWAY_LAYOUT = Object.freeze({ chunkNodes: 20, behind: 12, ahead: 88, buildsPerPass: 1 });
+
+/**
+ * The engine's road material: the material of a road segment mesh whose
+ * geometry has the laneParam attribute (the marking shader reads it).
+ * Returns { material, source } or { material: null, source: why }.
+ */
+function scRoadMaterialOf(world) {
+  try {
+    const rc = world && world.roadController;
+    const segs = rc ? [].concat(rc.nearSegs || [], rc.farSegs || []) : [];
+    for (const seg of segs) {
+      const mesh = seg && seg.mesh;
+      const g = mesh && mesh.geometry;
+      const mat = mesh && mesh.material;
+      if (mat && !Array.isArray(mat) && g && g.attributes && g.attributes.laneParam && g.attributes.uv) {
+        return { material: mat, source: 'roadController' };
+      }
+    }
+    return { material: null, source: rc ? 'no_road_segment' : 'no_road_controller' };
+  } catch (e) {
+    return { material: null, source: 'error: ' + (e && e.message ? e.message : e) };
+  }
+}
+
+/** Ground height at world (x, z), or null: the near terrain, else the heightmap. */
+function scGroundSampler(world) {
+  return function scGroundAt(x, z) {
+    try {
+      if (world && typeof world.getNearGridHeightAt === 'function') {
+        const h = world.getNearGridHeightAt(x, z);
+        if (typeof h === 'number' && isFinite(h)) return h;
+      }
+      const hm = world && world.heightmap;
+      if (hm && typeof hm.getXZ === 'function') {
+        const h = hm.getXZ(x, z);
+        if (typeof h === 'number' && isFinite(h)) return h;
+      }
+    } catch (_e) {
+      /* no ground: the caller uses the road's height */
+    }
+    return null;
+  };
+}
+
+/**
+ * Pieces of the highway kit for the chunk that covers nodes start .. end
+ * (frames from start to end, the last one closing the chunk): objects whose
+ * node is in [start, end) and walls that touch it. features is a
+ * createHighwayFeatures, or null for none.
+ */
+function scHighwayPieces(features, start, end) {
+  if (!features) return { objects: [], walls: [] };
+  const r = features.inRange(start, end);
+  const objects = [];
+  for (const k of r.overpasses) if (k < end) objects.push({ type: 'overpass', node: k });
+  for (const g of r.gantries) if (g.node < end) objects.push({ type: 'gantry', node: g.node, far: g.far });
+  return { objects: objects, walls: r.walls.map((w) => ({ side: w.side, from: w.from, to: w.to })) };
+}
+
+
 /* --- Scenery.js --- */
-// Scenery layer of guided worlds (worlds-plan.md §4.9, WP8): kerbs and
-// sidewalks streamed along the engine's road.
+// Scenery layer of guided worlds (worlds-plan.md §4.9, WP8 and WP10): kerbs
+// and sidewalks of street kits, and the highway kit, streamed along the
+// engine's road.
 //
-// The road is cut into chunks of SC_CHUNK_NODES nodes. Each chunk is one mesh
-// (one draw call) built from the live road samples (node.ps / node.ns, ten per
-// node, the samples the engine's terrain projects onto) and the kit of each
-// node's decoration zone (kits.js). Chunks from SC_BEHIND nodes behind the car
-// to SC_AHEAD nodes ahead are kept; the rest are disposed. The engine unlinks
-// the road behind the car, so a chunk is built while its nodes lie ahead and
-// kept as built once the car has passed. Neighbouring chunks
-// share their boundary sample, so a kerb runs on with no seam; it is capped
-// only where a kit starts or stops.
+// The road is cut into chunks of `chunkNodes` nodes. Each chunk is built from
+// the live road samples (node.ps / node.ns, ten per node, the samples the
+// engine's terrain projects onto) and the kit of each node's decoration zone
+// (kits.js). Chunks from `behind` nodes behind the car to `ahead` nodes ahead
+// are kept; the rest are disposed. The engine unlinks the road behind the car,
+// so a chunk is built while its nodes lie ahead and kept as built once the car
+// has passed. Neighbouring chunks share their boundary sample, so a kerb or a
+// guardrail runs on with no seam; it is capped only where a kit starts or
+// stops.
 //
-// All chunks share one Lambert material with vertex colours: the engine's
-// standard lights and fog light, darken and fog it (env.js). A test box
-// (testBox) shows that binding in the acceptance checks.
+// A chunk is at most two meshes (two draw calls): the solid pieces (kerbs,
+// sidewalks, guardrails, barrier, noise walls, overpasses, gantries) in one
+// Lambert material with vertex colours shared by all chunks, which the
+// engine's standard lights and fog light, darken and fog (env.js); and the
+// highway's paving (hard shoulders, median, the mirrored carriageway) in the
+// engine's own road material, so asphalt and markings match the road. A test
+// box (testBox) shows the light binding in the acceptance checks.
 //
 // The facade (WorldRoads.js) calls attach / update / reset from the engine
 // seams. Nothing here may throw into the engine: a failure turns the layer
@@ -2433,32 +3267,52 @@ function scEnvState(scene) {
 
 
 
-const SC_CHUNK_NODES = 8;
-// Nodes kept behind / built ahead of the car. 36 nodes is about 360 m: the
-// kerb is continuous 300 m ahead. The range spans at most 7 chunks.
-const SC_BEHIND = 10;
-const SC_AHEAD = 36;
-// Seconds between streaming passes, and chunks built per pass (a chunk is
-// about a millisecond).
+
+// Streaming of street kits: 8-node chunks, 10 nodes behind to 36 ahead (about
+// 360 m: the kerb is continuous 300 m ahead; at most 7 chunks in range), two
+// builds per pass (a chunk is about a millisecond). A highway world streams
+// with SC_HIGHWAY_LAYOUT (build-highway.js).
+const SC_STREET_LAYOUT = Object.freeze({ chunkNodes: 8, behind: 10, ahead: 36, buildsPerPass: 2 });
+// Seconds between streaming passes.
 const SC_PERIOD = 0.1;
-const SC_BUILDS_PER_PASS = 2;
 const SC_BOX_COLOUR = Object.freeze([0.8, 0.8, 0.8]);
+// Paving colour when the engine's road material cannot be found.
+const SC_PAVING_FALLBACK = 0x3a3a3a;
 
 function scFinite(v) {
   return typeof v === 'number' && isFinite(v);
+}
+
+function scLayoutValue(layout, key) {
+  const v = layout && layout[key];
+  return Number.isInteger(v) && v > 0 ? v : SC_STREET_LAYOUT[key];
 }
 
 class WorldScenery {
   /**
    * opts.kitAt(k): the kit (kits.js, compared with ===) of the segment that
    * starts at node k, or null for none.
+   * opts.layout: { chunkNodes, behind, ahead, buildsPerPass } (default
+   * SC_STREET_LAYOUT).
+   * opts.features(): the highway kit's feature layout
+   * (createHighwayFeatures) for the current seed, or null.
+   * opts.featuresKey(): a string that changes when that layout does (the
+   * seed); chunks built with another key are rebuilt.
    */
   constructor(opts) {
-    this.kitAt = opts && typeof opts.kitAt === 'function' ? opts.kitAt : () => null;
+    const o = opts || {};
+    this.kitAt = typeof o.kitAt === 'function' ? o.kitAt : () => null;
+    this.features = typeof o.features === 'function' ? o.features : () => null;
+    this.featuresKey = typeof o.featuresKey === 'function' ? o.featuresKey : () => '';
+    this.chunkNodes = scLayoutValue(o.layout, 'chunkNodes');
+    this.behind = scLayoutValue(o.layout, 'behind');
+    this.ahead = scLayoutValue(o.layout, 'ahead');
+    this.buildsPerPass = scLayoutValue(o.layout, 'buildsPerPass');
     this.h = null;
     this.three = null;
     this.root = null;
     this.material = null;
+    this.paving = null;
     this.chunks = new Map();
     this.box = null;
     this.on = true;
@@ -2498,6 +3352,8 @@ class WorldScenery {
     this.clearTestBox();
     this.range = null;
     this.h = null;
+    // The engine's road material is looked up again from the new road.
+    if (this.paving && !this.paving.fallback) this.paving = null;
   }
 
   /** Show or hide the layer (not stored). Hidden chunks are disposed. */
@@ -2542,15 +3398,16 @@ class WorldScenery {
     const k = road && road.vehicleIndex;
     if (!car || !Number.isInteger(k)) return;
     if (!this.root || !this.root.parent) this._ensureRoot();
-    const c0 = Math.max(0, Math.floor((k - SC_BEHIND) / SC_CHUNK_NODES));
-    const c1 = Math.floor((k + SC_AHEAD) / SC_CHUNK_NODES);
+    const cn = this.chunkNodes;
+    const c0 = Math.max(0, Math.floor((k - this.behind) / cn));
+    const c1 = Math.floor((k + this.ahead) / cn);
     this.range = [c0, c1];
     for (const [c, rec] of this.chunks) {
       if (c < c0 || c > c1) this._dropChunk(c, rec);
     }
     // Nodes of the range by index, walked from the car.
-    const first = c0 * SC_CHUNK_NODES;
-    const last = (c1 + 1) * SC_CHUNK_NODES;
+    const first = c0 * cn;
+    const last = (c1 + 1) * cn;
     const nodes = new Map();
     for (let n = car; n && n.i >= first; n = n.prev) nodes.set(n.i, n);
     for (let n = car.next; n && n.i <= last; n = n.next) nodes.set(n.i, n);
@@ -2563,15 +3420,15 @@ class WorldScenery {
     // Nearest chunks first.
     const order = [];
     for (let c = c0; c <= c1; c++) order.push(c);
-    const kc = k / SC_CHUNK_NODES;
+    const kc = k / cn;
     order.sort((a, b) => Math.abs(a + 0.5 - kc) - Math.abs(b + 0.5 - kc));
     for (const c of order) {
-      if (builds >= SC_BUILDS_PER_PASS) break;
-      const end = (c + 1) * SC_CHUNK_NODES;
+      if (builds >= this.buildsPerPass) break;
+      const end = (c + 1) * cn;
       // The closing sample of a chunk (ps[0] / ns[0] of node `end`, and the
       // last normal of node end - 1) is final once node `end` is discretised.
       if (end > ready) continue;
-      const start = Math.max(c * SC_CHUNK_NODES, head);
+      const start = Math.max(c * cn, head);
       if (start >= end) continue;
       const rec = this.chunks.get(c);
       // The engine unlinks the road behind the car (its head is the car's
@@ -2588,27 +3445,32 @@ class WorldScenery {
 
   /**
    * What a chunk's geometry depends on besides the (final) road samples: its
-   * first node, each node's width and kit. A lane change that restamps widths
-   * ahead rebuilds the chunks it touches. null while a node of the chunk is
-   * missing.
+   * first node, each node's width, lane count and kit, and the feature
+   * layout. A lane change that restamps widths ahead rebuilds the chunks it
+   * touches. null while a node of the chunk is missing.
    */
   _signature(c, start, nodes) {
     const prevKit = this.kitAt(start - 1);
-    let sig = start + '|' + (prevKit ? prevKit.name : '-') + '|';
-    for (let j = start; j <= (c + 1) * SC_CHUNK_NODES; j++) {
+    let sig = start + '|' + (prevKit ? prevKit.name : '-') + '|' + this.featuresKey() + '|';
+    for (let j = start; j <= (c + 1) * this.chunkNodes; j++) {
       const kit = this.kitAt(j);
       const n = nodes.get(j);
       if (!n || !scFinite(n.w)) return null;
-      sig += n.w + ':' + (kit ? kit.name : '-') + '|';
+      sig += n.w + ':' + (scFinite(n.laneTotal) ? n.laneTotal : '-') + ':' + (kit ? kit.name : '-') + '|';
     }
     return sig;
   }
 
-  /** Frames for buildKerbArrays: every sample of nodes start .. end of chunk c, plus the closing one. */
+  /**
+   * Frames for the kit builders: every sample of nodes start .. end of chunk
+   * c, plus the closing one. Each { x, y, z, nx, nz, w, lanes, k, kit }: k is
+   * the sample's position in nodes (node + sample / samples per node).
+   */
   _frames(c, start, nodes) {
     const frames = [];
     const j0 = start;
-    const j1 = (c + 1) * SC_CHUNK_NODES;
+    const j1 = (c + 1) * this.chunkNodes;
+    const lanesOf = (n) => (scFinite(n.laneTotal) && n.laneTotal > 0 ? n.laneTotal : 2);
     for (let j = j0; j < j1; j++) {
       const n = nodes.get(j);
       const next = nodes.get(j + 1);
@@ -2617,6 +3479,8 @@ class WorldScenery {
       const ex = next.p.x - n.p.x;
       const ez = next.p.z - n.p.z;
       const len2 = ex * ex + ez * ez;
+      const la = lanesOf(n);
+      const lb = lanesOf(next);
       for (let s = 0; s < n.ps.length; s++) {
         const p = n.ps[s];
         const q = n.ns[s];
@@ -2625,15 +3489,30 @@ class WorldScenery {
         // chord from node j to node j + 1.
         let t = len2 > 0 ? ((p.x - n.p.x) * ex + (p.z - n.p.z) * ez) / len2 : 0;
         t = t < 0 ? 0 : t > 1 ? 1 : t;
-        frames.push({ x: p.x, y: p.y, z: p.z, nx: q.x, nz: q.z, w: n.w + t * (next.w - n.w), kit: kit });
+        frames.push({ x: p.x, y: p.y, z: p.z, nx: q.x, nz: q.z, w: n.w + t * (next.w - n.w), lanes: la + t * (lb - la), k: j + s / n.ps.length, kit: kit });
       }
     }
     const end = nodes.get(j1);
     const p = end && end.ps && end.ps[0];
     const q = end && end.ns && end.ns[0];
     if (!p || !q || !scFinite(p.y) || !scFinite(q.x)) return null;
-    frames.push({ x: p.x, y: p.y, z: p.z, nx: q.x, nz: q.z, w: end.w, kit: this.kitAt(j1) });
+    frames.push({ x: p.x, y: p.y, z: p.z, nx: q.x, nz: q.z, w: end.w, lanes: lanesOf(end), k: j1, kit: this.kitAt(j1) });
     return frames;
+  }
+
+  /** The material of the highway's paving: the engine's road material, else a plain grey. */
+  _pavingMaterial() {
+    if (this.paving) return this.paving.material;
+    const found = scRoadMaterialOf(this.h && this.h.world);
+    if (found.material) {
+      this.paving = { material: found.material, source: found.source, fallback: false };
+    } else {
+      const T = this.three.classes;
+      const m = new T.Lambert({ color: SC_PAVING_FALLBACK });
+      m.name = 'world-scenery-paving';
+      this.paving = { material: m, source: 'fallback (' + found.source + ')', fallback: true };
+    }
+    return this.paving.material;
   }
 
   _buildChunk(c, start, nodes, sig) {
@@ -2641,46 +3520,93 @@ class WorldScenery {
     const frames = this._frames(c, start, nodes);
     if (!frames) return;
     const j0 = start;
-    const j1 = (c + 1) * SC_CHUNK_NODES;
+    const j1 = (c + 1) * this.chunkNodes;
     const ox = Math.round(frames[0].x);
     const oz = Math.round(frames[0].z);
-    const arrays = buildKerbArrays(frames, {
+    const caps = {
       originX: ox,
       originZ: oz,
       // Sealed where the kit changes, and at the start of the road.
-      capStart: j0 > c * SC_CHUNK_NODES || this.kitAt(j0 - 1) !== this.kitAt(j0),
+      capStart: j0 > c * this.chunkNodes || this.kitAt(j0 - 1) !== this.kitAt(j0),
       capEnd: this.kitAt(j1) !== this.kitAt(j1 - 1),
-    });
+    };
+    const kerbs = buildKerbArrays(frames, caps);
+    let hw = null;
+    let pieces = { objects: [], walls: [] };
+    if (frames.some((f) => f.kit && f.kit.highway)) {
+      pieces = scHighwayPieces(this.features(), j0, j1);
+      hw = buildHighwayArrays(frames, Object.assign({}, caps, {
+        objects: pieces.objects,
+        walls: pieces.walls,
+        groundAt: scGroundSampler(this.h && this.h.world),
+      }));
+    }
     if (old) this._dropChunk(c, old, true);
-    const rec = { c: c, start: j0, sig: sig, mesh: null, geometry: null, triangles: arrays.triangles, vertices: arrays.positions.length / 3, runs: arrays.runs.map((r) => ({ kit: r.kit.name, from: j0 + r.s / 10, to: j0 + r.e / 10 })) };
-    if (arrays.triangles > 0) {
-      const T = this.three.classes;
+    const solid = hw ? scMergeArrays(kerbs, hw.kit) : kerbs;
+    const runs = kerbs.runs.concat(hw ? hw.runs : []).map((r) => ({ kit: r.kit.name, from: j0 + r.s / 10, to: j0 + r.e / 10 }));
+    const rec = {
+      c: c,
+      start: j0,
+      sig: sig,
+      meshes: [],
+      geometries: [],
+      triangles: solid.indices.length / 3 + (hw ? hw.road.indices.length / 3 : 0),
+      vertices: solid.positions.length / 3 + (hw ? hw.road.positions.length / 3 : 0),
+      runs: runs,
+      objects: pieces.objects.map((p) => ({ type: p.type, node: p.node, far: !!p.far })),
+      walls: pieces.walls.slice(),
+    };
+    const T = this.three.classes;
+    if (solid.indices.length > 0) {
       const g = new T.BufferGeometry();
-      g.setAttribute('position', new T.BufferAttribute(new Float32Array(arrays.positions), 3));
-      g.setAttribute('normal', new T.BufferAttribute(new Float32Array(arrays.normals), 3));
-      g.setAttribute('color', new T.BufferAttribute(new Float32Array(arrays.colours), 3));
-      g.setIndex(arrays.indices);
+      g.setAttribute('position', new T.BufferAttribute(new Float32Array(solid.positions), 3));
+      g.setAttribute('normal', new T.BufferAttribute(new Float32Array(solid.normals), 3));
+      g.setAttribute('color', new T.BufferAttribute(new Float32Array(solid.colours), 3));
+      g.setIndex(solid.indices);
       g.computeBoundingSphere();
       const mesh = new T.Mesh(g, this.material);
       mesh.name = 'world-scenery-' + c;
       // Strip layout ({ run, side, face, base, count }, kits.js) for checks.
-      mesh.userData.strips = arrays.strips;
-      mesh.position.set(ox, 0, oz);
-      mesh.updateMatrix();
-      mesh.matrixAutoUpdate = false;
-      this.root.add(mesh);
-      rec.mesh = mesh;
-      rec.geometry = g;
+      mesh.userData.strips = kerbs.strips;
+      this._place(mesh, ox, oz);
+      rec.meshes.push(mesh);
+      rec.geometries.push(g);
+    }
+    if (hw && hw.road.indices.length > 0) {
+      const g = new T.BufferGeometry();
+      g.setAttribute('position', new T.BufferAttribute(new Float32Array(hw.road.positions), 3));
+      g.setAttribute('normal', new T.BufferAttribute(new Float32Array(hw.road.normals), 3));
+      g.setAttribute('uv', new T.BufferAttribute(new Float32Array(hw.road.uvs), 2));
+      g.setAttribute('laneParam', new T.BufferAttribute(new Float32Array(hw.road.lanes), 3));
+      g.setIndex(hw.road.indices);
+      // Shaded like the engine's road ribbon, whose normals three.js computes.
+      if (typeof g.computeVertexNormals === 'function') g.computeVertexNormals();
+      g.computeBoundingSphere();
+      const mesh = new T.Mesh(g, this._pavingMaterial());
+      mesh.name = 'world-scenery-paving-' + c;
+      mesh.receiveShadow = true;
+      this._place(mesh, ox, oz);
+      rec.meshes.push(mesh);
+      rec.geometries.push(g);
     }
     this.chunks.set(c, rec);
     this.stats.builds += 1;
   }
 
+  _place(mesh, ox, oz) {
+    mesh.position.set(ox, 0, oz);
+    mesh.updateMatrix();
+    mesh.matrixAutoUpdate = false;
+    this.root.add(mesh);
+  }
+
   _dropChunk(c, rec, replacing) {
-    if (rec.mesh && rec.mesh.parent) rec.mesh.parent.remove(rec.mesh);
-    if (rec.geometry) {
+    for (const mesh of rec.meshes) {
+      if (mesh.parent) mesh.parent.remove(mesh);
+    }
+    for (const g of rec.geometries) {
       try {
-        rec.geometry.dispose();
+        g.dispose();
       } catch (_e) {
         /* disposed anyway */
       }
@@ -2786,11 +3712,13 @@ class WorldScenery {
     let vertices = 0;
     let meshes = 0;
     const kits = {};
+    const objects = { overpass: 0, gantry: 0 };
     for (const rec of this.chunks.values()) {
       triangles += rec.triangles;
       vertices += rec.vertices;
-      if (rec.mesh) meshes += 1;
+      meshes += rec.meshes.length;
       for (const r of rec.runs) kits[r.kit] = (kits[r.kit] || 0) + 1;
+      for (const o of rec.objects) objects[o.type] = (objects[o.type] || 0) + 1;
     }
     const scene = this.root ? scSceneOf(this.root) : null;
     return {
@@ -2799,13 +3727,17 @@ class WorldScenery {
       attached: !!this.h,
       failed: this.failed,
       three: this.three ? Object.assign({}, this.three.sources) : null,
-      chunkNodes: SC_CHUNK_NODES,
-      range: this.range ? { from: this.range[0] * SC_CHUNK_NODES, to: (this.range[1] + 1) * SC_CHUNK_NODES } : null,
+      chunkNodes: this.chunkNodes,
+      layout: { chunkNodes: this.chunkNodes, behind: this.behind, ahead: this.ahead, buildsPerPass: this.buildsPerPass },
+      range: this.range ? { from: this.range[0] * this.chunkNodes, to: (this.range[1] + 1) * this.chunkNodes } : null,
       chunks: this.chunks.size,
+      // Meshes in the scene: one draw call each.
       meshes: meshes + (this.box ? 1 : 0),
       triangles: triangles,
       vertices: vertices,
       kits: kits,
+      objects: objects,
+      paving: this.paving ? this.paving.source : null,
       builds: this.stats.builds,
       rebuilds: this.stats.rebuilds,
       disposed: this.stats.disposed,
@@ -2817,14 +3749,40 @@ class WorldScenery {
 
   /**
    * Chunks for tests and debugging: [{ c, nodes: [from, to], runs, triangles,
-   * vertices, mesh }], mesh being the name of the chunk's mesh in the scene
-   * (null for a chunk with no kerb).
+   * vertices, mesh, meshes, objects, walls }], mesh being the name of the
+   * chunk's solid mesh in the scene (null for a chunk with none), meshes the
+   * names of all its meshes.
    */
   _debugChunks() {
+    const cn = this.chunkNodes;
     return Array.from(this.chunks.values())
       .sort((a, b) => a.c - b.c)
-      .map((r) => ({ c: r.c, nodes: [r.c * SC_CHUNK_NODES, (r.c + 1) * SC_CHUNK_NODES], runs: r.runs.slice(), triangles: r.triangles, vertices: r.vertices, mesh: r.mesh ? r.mesh.name : null }));
+      .map((r) => {
+        const solid = r.meshes.find((m) => m.material === this.material);
+        return {
+          c: r.c,
+          nodes: [r.c * cn, (r.c + 1) * cn],
+          runs: r.runs.slice(),
+          triangles: r.triangles,
+          vertices: r.vertices,
+          mesh: solid ? solid.name : null,
+          meshes: r.meshes.map((m) => m.name),
+          objects: r.objects.map((o) => Object.assign({}, o)),
+          walls: r.walls.map((w) => Object.assign({}, w)),
+        };
+      });
   }
+}
+
+/** One mesh's arrays from two (positions, normals, colours, indices). */
+function scMergeArrays(a, b) {
+  const base = a.positions.length / 3;
+  return {
+    positions: a.positions.concat(b.positions),
+    normals: a.normals.concat(b.normals),
+    colours: a.colours.concat(b.colours),
+    indices: a.indices.concat(b.indices.map((i) => i + base)),
+  };
 }
 
 /** A box of edge `size` centred on the origin: 6 faces of 4 vertices, outward normals. */
@@ -2929,8 +3887,11 @@ function scBoxArrays(size) {
  *                                    'steerError' (first one per load); returns
  *                                    an unsubscribe function
  *   WorldRoads.scenery            -> the scenery layer (WP8: kerbs and
- *                                    sidewalks of kerbed zones, streamed along
- *                                    the road): state(), enabled(on?),
+ *                                    sidewalks of kerbed zones; WP10: the
+ *                                    highway kit of motorway zones; streamed
+ *                                    along the road): state(), enabled(on?),
+ *                                    features(from, to) (overpasses, gantries
+ *                                    and noise walls by node),
  *                                    testBox({ ahead, side, size, offset }),
  *                                    clearTestBox()
  *
@@ -2962,9 +3923,13 @@ function scBoxArrays(size) {
  *                     adds the segment two nodes back (both normals final) to
  *                     the clear raster; returns _decoAt(node.i)
  *   _clearAt(x, z)    trees and field walls cleared at world (x, z)
- *   _apron(k)         metres beyond the engine's verge where the terrain is
- *                     held at road level at node k (the pavement of its kit
+ *   _apron(k, w)      metres beyond the engine's verge where the terrain is
+ *                     held at road level at node k of half-width w (the
+ *                     pavement of its kit, or the highway kit's cross-section,
  *                     plus a margin), 0 where the engine's verge stays
+ *   _walls(k, w)      { left, right } collision walls of node k of half-width
+ *                     w, metres from the centre line (the highway kit's
+ *                     guardrail and median barrier), or null for none
  *   _terrain()        fresh { heightmap, roadWidth, smoothWindow } replacing
  *                     the topography's, or null to keep it (Hills scene only)
  *   _suffix()         saved-progress suffix of the active world
@@ -2979,6 +3944,7 @@ function scBoxArrays(size) {
  *   _engineReset()    the engine is regenerating the road
  *   _engineSteerError(k, detail)  a steer was unusable; the engine went straight
  */
+
 
 
 
@@ -3255,35 +4221,120 @@ function kitOf(k) {
   return kitForProfile(decoOf(k));
 }
 
-/** Metres of extra flat ground beyond the engine's verge at node k (seam S5 apron). */
-function apronOf(k) {
-  const kit = kitOf(k);
-  return kit ? kit.apron : 0;
+/** Half-width w if usable, else the stamped one of node k, else null. */
+function widthAt(k, w) {
+  if (typeof w === 'number' && isFinite(w) && w > 0) return w;
+  const s = stampOf(k);
+  return s && s.w > 0 ? s.w : null;
 }
 
-// Scenery layer (WP8): kerbs and sidewalks along the road of a world with a
-// decoration table. Built only when one of its zones has a kerbed kit.
-function worldHasKerbs() {
+/**
+ * Metres of extra flat ground beyond the engine's verge at node k (seam S5
+ * apron), for a carriageway of half-width w there (the highway kit's
+ * cross-section grows with it).
+ */
+function apronOf(k, w) {
+  const kit = kitOf(k);
+  if (!kit) return 0;
+  if (kit.highway) {
+    const hw = widthAt(k, w);
+    return hw ? highwayKitApron(hw) : 0;
+  }
+  return kit.apron;
+}
+
+/**
+ * Collision walls at node k, metres from the centre line ({ left, right }:
+ * the guardrail face on the driver's left, the foot of the median barrier on
+ * the right), or null where the kit has none.
+ */
+function wallsOf(k, w) {
+  const kit = kitOf(k);
+  if (!kit || !kit.highway) return null;
+  const hw = widthAt(k, w);
+  return hw ? highwayKitWalls(hw) : null;
+}
+
+// Scenery layer: kerbs and sidewalks (WP8) and the highway kit (WP10) along
+// the road of a world with a decoration table. Built only when one of its
+// zones has a kerbed or a highway kit.
+function worldHasKit(test) {
   if (!worldActive.guided || !worldActive.deco) return false;
   return worldActive.deco.some((s) => {
     const kit = kitForProfile(s[1]);
-    return !!(kit && kit.kerb);
+    return !!(kit && test(kit));
   });
 }
-const worldScenery = worldHasKerbs() ? new WorldScenery({ kitAt: kitOf }) : null;
+const worldHasHighway = worldHasKit((kit) => kit.highway);
+
+// The scene seed the engine named (_engineBegin), or the one read at load.
+// The highway kit lays its overpasses, gantries and noise walls out from it.
+let worldSeed = { seed: worldBootSeed || 'highway', source: worldBootSeed ? 'storage' : 'default' };
+let worldFeatures = null;
+
+function featuresActive() {
+  if (!worldHasHighway) return null;
+  if (!worldFeatures || worldFeatures.seed !== worldSeed.seed) {
+    worldFeatures = { seed: worldSeed.seed, layout: createHighwayFeatures(createSynthRng(worldSeed.seed, HIGHWAY_KIT_STREAM)) };
+  }
+  return worldFeatures.layout;
+}
+
+const worldScenery = worldHasKit((kit) => kit.kerb || kit.highway)
+  ? new WorldScenery({
+    kitAt: kitOf,
+    layout: worldHasHighway ? SC_HIGHWAY_LAYOUT : null,
+    features: featuresActive,
+    featuresKey: () => (worldHasHighway ? 'hk' + HIGHWAY_KIT_VERSION + ':' + worldSeed.seed : ''),
+  })
+  : null;
 
 function sceneryState() {
-  if (worldScenery) return worldScenery.state();
-  return { active: false, reason: worldActive.guided ? 'no_kerbed_zone' : 'rural' };
+  if (worldScenery) {
+    const st = worldScenery.state();
+    if (worldHasHighway) {
+      const f = featuresActive();
+      st.highway = { version: HIGHWAY_KIT_VERSION, seed: worldSeed.seed, seedSource: worldSeed.source, layout: f ? f.stats() : null };
+    }
+    return st;
+  }
+  return { active: false, reason: worldActive.guided ? 'no_kit' : 'rural' };
 }
 
 function sceneryRefusal() {
-  return { ok: false, code: 'no_scenery', message: worldActive.guided ? 'this world has no kerbed zone, so no scenery layer' : 'the rural road has no scenery layer' };
+  return { ok: false, code: 'no_scenery', message: worldActive.guided ? 'this world has no kerbed or highway zone, so no scenery layer' : 'the rural road has no scenery layer' };
+}
+
+/** Overpasses, gantries and noise walls of nodes from..to (the highway kit). */
+function sceneryFeatures(from, to) {
+  const f = featuresActive();
+  if (!f) return { ok: false, code: 'no_highway', message: 'this world has no highway zone' };
+  const a = Math.max(0, Math.floor(Number(from)));
+  const b = Math.floor(Number(to));
+  if (!isFinite(a) || !isFinite(b) || b < a) return { ok: false, code: 'bad_range', message: 'from and to must be node indices with from <= to' };
+  if (b - a > 100000) return { ok: false, code: 'bad_range', message: 'at most 100000 nodes at a time' };
+  const r = f.inRange(a, b);
+  // Only where the node's zone has the highway kit.
+  const onKit = (k) => {
+    const kit = kitOf(k);
+    return !!(kit && kit.highway);
+  };
+  return {
+    ok: true,
+    from: a,
+    to: b,
+    seed: worldSeed.seed,
+    overpasses: r.overpasses.filter(onKit),
+    gantries: r.gantries.filter((g) => onKit(g.node)).map((g) => ({ node: g.node, far: g.far })),
+    walls: r.walls.map((w) => ({ side: w.side < 0 ? 'left' : 'right', from: w.from, to: w.to })),
+  };
 }
 
 const worldSceneryApi = {
   /** Streaming state, kits in range, environment the material answers to. */
   state: () => sceneryState(),
+  /** Overpasses, gantries and noise walls of the highway kit between two nodes. */
+  features: (from, to) => sceneryFeatures(from, to),
   /** Show (default) or hide the layer for this page; returns whether it is shown. */
   enabled(on) {
     if (!worldScenery) return false;
@@ -3373,14 +4424,18 @@ const WorldRoads = {
     return engineDecoOf(node.i);
   },
   _clearAt: (x, z) => worldClear.clearedAt(x, z),
-  _apron: (k) => apronOf(k),
+  _apron: (k, w) => apronOf(k, w),
+  _walls: (k, w) => wallsOf(k, w),
   _terrain: () => activeTerrain(),
   _suffix:() => worldActive.suffix,
   _engineBegin(info) {
     // The engine starts a road from this seed (every load and every live
-    // regeneration). A synthetic world lays its road out from it.
-    if (!worldActive.generator || !info || info.seed == null) return;
+    // regeneration). A synthetic world lays its road out from it, and the
+    // highway kit its overpasses, gantries and noise walls.
+    if (!worldActive.guided || !info || info.seed == null) return;
     const seed = String(info.seed);
+    worldSeed = { seed: seed, source: 'engine' };
+    if (!worldActive.generator) return;
     if (worldSynth && worldSynth.seed === seed) {
       worldSynth.source = 'engine';
       return;

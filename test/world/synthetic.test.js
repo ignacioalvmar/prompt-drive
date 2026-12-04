@@ -128,23 +128,34 @@ test('the seed the engine names when it starts a road decides the layout', async
   assert.equal(WR.synth().seed, '1733220000000');
 });
 
-test('the highway stamps 2+2 lanes at 130 km/h and a motorway roadside', () => {
+test('the highway stamps one 3-lane carriageway at 130 km/h and the highway kit', () => {
   const { WR } = load({ search: '?world=highway' });
-  assert.deepEqual(host(WR.lanes()), [[1, { forward: 2, backward: 2, width: 3.5, vmax: 36.1 }]]);
+  assert.deepEqual(host(WR.lanes()), [[1, { forward: 3, backward: 0, width: 3.5, vmax: 36.1 }]]);
   assert.equal(WR._lanes(), true);
   for (const k of [1, 2, 500, 123456]) {
     const st = host(WR._stamp(k));
-    assert.equal(st.laneTotal, 4);
+    assert.equal(st.laneTotal, 3);
     assert.equal(st.laneWidth, 3.5);
-    assert.equal(st.w, 7);
+    assert.equal(st.w, 5.25);
+    assert.equal(st.laneDivRatio, -1, 'no oncoming lanes');
+    // The ego drives the lane next to the +n edge, where the median runs:
+    // its offset along n is laneEgoRatio * w * -1 = +3.5 m.
+    assert.ok(Math.abs(st.laneEgoRatio - -2 / 3) < 1e-12);
     assert.equal(st.vmax, 36.1);
   }
   assert.deepEqual(host(WR.deco()), [[1, 'motorway']]);
   assert.equal(WR._deco(), true);
   assert.equal(host(WR.decoAt(99999)).name, 'motorway');
   assert.equal(host(WR._decoAt(10)).walls, false, 'no engine walls on the motorway');
-  assert.equal(WR._apron(10), 0, 'no kerb, so no apron');
-  assert.deepEqual(host(WR.scenery.state()), { active: false, reason: 'no_kerbed_zone' });
+  // Flat ground out to the far noise wall plus 0.6 m: 2w + 9.35.
+  assert.equal(WR._apron(10, 5.25), 19.85);
+  assert.equal(WR._apron(10), 19.85, 'the stamped width when the engine gives none');
+  // Guardrail face on the left, median barrier foot on the right.
+  assert.deepEqual(host(WR._walls(10, 5.25)), { left: 8.25, right: 6.93 });
+  const st = host(WR.scenery.state());
+  assert.equal(st.active, true);
+  assert.deepEqual(st.layout, { chunkNodes: 20, behind: 12, ahead: 88, buildsPerPass: 1 });
+  assert.equal(st.highway.version, 1);
   assert.equal(WR.stampsLanes(), true);
   assert.equal(WR.stampsLanes('highway'), true);
 });
