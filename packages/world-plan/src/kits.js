@@ -173,10 +173,12 @@ function kitPush3(arr, x, y, z) {
  *   carriageway half-width there, and the kit of the segment that starts at
  *   that sample (null: none). The last frame closes the stretch: its kit is
  *   the kit of whatever follows, so a run of one kit covers its frames and the
- *   next one.
+ *   next one. Optional gapL / gapR (WP16): the segment that starts at that
+ *   sample has no kit on the driver's left / right (a side street's mouth).
  * opts: { originX, originZ, capStart, capEnd } — positions are relative to the
  *   origin; capStart / capEnd seal a run that touches the first / last frame
- *   (false when the neighbouring stretch continues the same kit).
+ *   (false when the neighbouring stretch continues the same kit). Either may
+ *   be [left, right] to decide per side.
  *
  * Both sides of the road get the kit. Returns { positions, normals, colours,
  * indices, runs, strips, triangles } (plain arrays; the caller wraps them in
@@ -197,15 +199,20 @@ export function buildKerbArrays(frames, opts) {
   const n = Array.isArray(frames) ? frames.length : 0;
   if (n < 2) return { positions, normals, colours, indices, runs, strips, triangles: 0 };
 
-  // Runs: frames s .. e-1 share a kit; the run's geometry spans s .. e.
+  // Runs: frames s .. e-1 share a kit and gaps; the run's geometry spans s .. e.
+  const gapKey = (f) => (f.gapL ? 1 : 0) + (f.gapR ? 2 : 0);
+  // Kit on one side of a frame's segment (null in a gap).
+  const kitOn = (f, side) => (f && !(side < 0 ? f.gapL : f.gapR) ? f.kit || null : null);
   let s = 0;
   while (s < n - 1) {
     const kit = frames[s].kit || null;
+    const gk = gapKey(frames[s]);
     let e = s + 1;
-    while (e < n - 1 && (frames[e].kit || null) === kit) e++;
-    if (kit && kit.kerb) runs.push({ kit, s, e });
+    while (e < n - 1 && (frames[e].kit || null) === kit && gapKey(frames[e]) === gk) e++;
+    if (kit && kit.kerb && gk !== 3) runs.push({ kit, s, e, gapL: !!frames[s].gapL, gapR: !!frames[s].gapR });
     s = e;
   }
+  const capOpt = (v, side) => (Array.isArray(v) ? v[side < 0 ? 0 : 1] !== false : v !== false);
 
   const sideOf = (f, side, d, y) => ({
     x: f.x - ox + side * f.nx * (f.w + d),
@@ -222,6 +229,7 @@ export function buildKerbArrays(frames, opts) {
     const run = runs[r];
     const faces = run.kit.faces || kitFaces(run.kit);
     for (const side of [-1, 1]) {
+      if (side < 0 ? run.gapL : run.gapR) continue;
       for (let fi = 0; fi < faces.length; fi++) {
         const face = faces[fi];
         const base = positions.length / 3;
@@ -249,8 +257,10 @@ export function buildKerbArrays(frames, opts) {
           else indices.push(a0, b0, a1, b0, b1, a1);
         }
       }
-      const capStart = run.s > 0 || o.capStart !== false;
-      const capEnd = run.e < n - 1 || o.capEnd !== false;
+      // Sealed where this side's kit changes (a kit or a gap), and at the
+      // stretch's ends unless the neighbour continues it.
+      const capStart = run.s > 0 ? kitOn(frames[run.s - 1], side) !== run.kit : capOpt(o.capStart, side);
+      const capEnd = run.e < n - 1 ? kitOn(frames[run.e], side) !== run.kit : capOpt(o.capEnd, side);
       if (capStart) kitCap(frames[run.s], run.kit, side, -1, sideOf, positions, normals, colours, indices);
       if (capEnd) kitCap(frames[run.e], run.kit, side, 1, sideOf, positions, normals, colours, indices);
     }

@@ -374,8 +374,9 @@ test('list() names every kind and the built-in test tables', () => {
   assert.deepEqual(l.kinds.map((k) => k.kind), ['rural', 'highway', 'suburban', 'urban', 'map', 'test']);
   assert.deepEqual(l.kinds.filter((k) => k.available).map((k) => k.kind), ['rural', 'highway', 'map', 'test']);
   assert.deepEqual(l.kinds.filter((k) => k.synthetic).map((k) => k.kind), ['highway']);
-  assert.deepEqual(l.kinds.map((k) => k.terrain), [null, 'gentle', 'gentle', 'gentle', 'gentle', 'gentle']);
-  assert.deepEqual(l.terrains.map((t) => t.name), ['gentle']);
+  // Map worlds stand on level ground (WP16: buildings and side streets beside the road).
+  assert.deepEqual(l.kinds.map((k) => k.terrain), [null, 'gentle', 'gentle', 'gentle', 'flat', 'gentle']);
+  assert.deepEqual(l.terrains.map((t) => t.name), ['gentle', 'flat']);
   assert.deepEqual(l.maps.map((m) => [m.spec, m.map, m.hand, m.world]), [['map:ingolstadt-01@2026.12', 'ingolstadt-01@2026.12', 'right', 'ingolstadt-01@2026.12']]);
   assert.deepEqual(l.tests.map((t) => [t.spec, t.nodes, t.lanes, t.deco]), [
     ['test:basic', 162, false, false], ['test:turns', 114, false, false], ['test:loop', 85, false, false], ['test:long', 5000, false, false],

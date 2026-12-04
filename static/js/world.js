@@ -53,6 +53,23 @@ const TERRAIN_PROFILES = Object.freeze({
     roadWidth: 3,
     smoothWindow: 7,
   }),
+  // Map worlds (WP16): OpenStreetMap has no elevation, and buildings and side
+  // streets stand on the ground beside the road, so the ground is level
+  // (heightScale 0: every bump is 0 and the ground is heightOffset) at the
+  // gentle profile's mean height. A DEM may replace it later (S4).
+  flat: Object.freeze({
+    label: 'Level ground, no water (map worlds)',
+    heightmap: Object.freeze({
+      heightScale: 0,
+      heightOffset: 50,
+      resolutions: Object.freeze([2, 6]),
+      compound: false,
+      squared: true,
+      depthHeightFactor: 0.5,
+    }),
+    roadWidth: 3,
+    smoothWindow: 7,
+  }),
 });
 
 /**
@@ -484,9 +501,67 @@ function createClearRaster(cellSize) {
     return marked;
   }
 
+  /**
+   * Clear every cell a closed ring [x0, z0, x1, z1, ...] (m) may touch, grown
+   * by `pad` metres: a cell whose centre lies inside the ring, or within half
+   * a diagonal plus `pad` of its edge. A map world's building footprints
+   * (WP16) keep trees and field walls out this way. `node` as for add.
+   */
+  function addRing(ring, node, pad) {
+    const n = Array.isArray(ring) ? ring.length >> 1 : 0;
+    if (n < 3) return 0;
+    const p = pad > 0 ? pad : 0;
+    const reach = halfDiag + p;
+    let x0 = Infinity;
+    let z0 = Infinity;
+    let x1 = -Infinity;
+    let z1 = -Infinity;
+    for (let i = 0; i < n; i++) {
+      const x = ring[2 * i];
+      const z = ring[2 * i + 1];
+      if (!isFinite(x) || !isFinite(z)) return 0;
+      if (x < x0) x0 = x;
+      if (x > x1) x1 = x;
+      if (z < z0) z0 = z;
+      if (z > z1) z1 = z;
+    }
+    const nodeIdx = node | 0;
+    let marked = 0;
+    for (let cx = Math.floor((x0 - p) / cell); cx <= Math.floor((x1 + p) / cell); cx++) {
+      const x = cx * cell + half;
+      for (let cz = Math.floor((z0 - p) / cell); cz <= Math.floor((z1 + p) / cell); cz++) {
+        const z = cz * cell + half;
+        let inside = false;
+        let near = false;
+        for (let i = 0, j = n - 1; i < n; j = i++) {
+          const ax = ring[2 * j];
+          const az = ring[2 * j + 1];
+          const bx = ring[2 * i];
+          const bz = ring[2 * i + 1];
+          if ((bz > z) !== (az > z) && x < ((ax - bx) * (z - bz)) / (az - bz) + bx) inside = !inside;
+          const dx = bx - ax;
+          const dz = bz - az;
+          const l2 = dx * dx + dz * dz;
+          let t = l2 > 0 ? ((x - ax) * dx + (z - az) * dz) / l2 : 0;
+          t = t < 0 ? 0 : t > 1 ? 1 : t;
+          const ex = ax + t * dx - x;
+          const ez = az + t * dz - z;
+          if (ex * ex + ez * ez <= reach * reach) near = true;
+        }
+        if (!inside && !near) continue;
+        const key = keyOf(cx, cz);
+        const prev = cells.get(key);
+        if (prev === undefined || prev < nodeIdx) cells.set(key, nodeIdx);
+        marked++;
+      }
+    }
+    return marked;
+  }
+
   return {
     cell: cell,
     add: add,
+    addRing: addRing,
     /** True when trees and field walls are cleared at (x, z). */
     clearedAt(x, z) {
       if (cells.size === 0) return false;
@@ -685,10 +760,12 @@ function kitPush3(arr, x, y, z) {
  *   carriageway half-width there, and the kit of the segment that starts at
  *   that sample (null: none). The last frame closes the stretch: its kit is
  *   the kit of whatever follows, so a run of one kit covers its frames and the
- *   next one.
+ *   next one. Optional gapL / gapR (WP16): the segment that starts at that
+ *   sample has no kit on the driver's left / right (a side street's mouth).
  * opts: { originX, originZ, capStart, capEnd } — positions are relative to the
  *   origin; capStart / capEnd seal a run that touches the first / last frame
- *   (false when the neighbouring stretch continues the same kit).
+ *   (false when the neighbouring stretch continues the same kit). Either may
+ *   be [left, right] to decide per side.
  *
  * Both sides of the road get the kit. Returns { positions, normals, colours,
  * indices, runs, strips, triangles } (plain arrays; the caller wraps them in
@@ -709,15 +786,20 @@ function buildKerbArrays(frames, opts) {
   const n = Array.isArray(frames) ? frames.length : 0;
   if (n < 2) return { positions, normals, colours, indices, runs, strips, triangles: 0 };
 
-  // Runs: frames s .. e-1 share a kit; the run's geometry spans s .. e.
+  // Runs: frames s .. e-1 share a kit and gaps; the run's geometry spans s .. e.
+  const gapKey = (f) => (f.gapL ? 1 : 0) + (f.gapR ? 2 : 0);
+  // Kit on one side of a frame's segment (null in a gap).
+  const kitOn = (f, side) => (f && !(side < 0 ? f.gapL : f.gapR) ? f.kit || null : null);
   let s = 0;
   while (s < n - 1) {
     const kit = frames[s].kit || null;
+    const gk = gapKey(frames[s]);
     let e = s + 1;
-    while (e < n - 1 && (frames[e].kit || null) === kit) e++;
-    if (kit && kit.kerb) runs.push({ kit, s, e });
+    while (e < n - 1 && (frames[e].kit || null) === kit && gapKey(frames[e]) === gk) e++;
+    if (kit && kit.kerb && gk !== 3) runs.push({ kit, s, e, gapL: !!frames[s].gapL, gapR: !!frames[s].gapR });
     s = e;
   }
+  const capOpt = (v, side) => (Array.isArray(v) ? v[side < 0 ? 0 : 1] !== false : v !== false);
 
   const sideOf = (f, side, d, y) => ({
     x: f.x - ox + side * f.nx * (f.w + d),
@@ -734,6 +816,7 @@ function buildKerbArrays(frames, opts) {
     const run = runs[r];
     const faces = run.kit.faces || kitFaces(run.kit);
     for (const side of [-1, 1]) {
+      if (side < 0 ? run.gapL : run.gapR) continue;
       for (let fi = 0; fi < faces.length; fi++) {
         const face = faces[fi];
         const base = positions.length / 3;
@@ -761,8 +844,10 @@ function buildKerbArrays(frames, opts) {
           else indices.push(a0, b0, a1, b0, b1, a1);
         }
       }
-      const capStart = run.s > 0 || o.capStart !== false;
-      const capEnd = run.e < n - 1 || o.capEnd !== false;
+      // Sealed where this side's kit changes (a kit or a gap), and at the
+      // stretch's ends unless the neighbour continues it.
+      const capStart = run.s > 0 ? kitOn(frames[run.s - 1], side) !== run.kit : capOpt(o.capStart, side);
+      const capEnd = run.e < n - 1 ? kitOn(frames[run.e], side) !== run.kit : capOpt(o.capEnd, side);
       if (capStart) kitCap(frames[run.s], run.kit, side, -1, sideOf, positions, normals, colours, indices);
       if (capEnd) kitCap(frames[run.e], run.kit, side, 1, sideOf, positions, normals, colours, indices);
     }
@@ -2078,6 +2163,369 @@ function pkCanonicalJson(value) {
 }
 
 
+/* --- pack.js --- */
+// World packs: write and read `worlds/<id>/<version>/` (worlds-plan.md §4.5,
+// WP12). Pure: works on `{ fileName: text }` maps; the CLI (WP13) and the
+// runtime loader (WP15) do the I/O.
+//
+// A pack holds
+//   manifest.json  format, id, version, importer, source (query, box, OSM base
+//                  timestamp), projection origin, licence, per-file SHA-256
+//                  and byte size, and the import report (provenance counts);
+//   network.json   vertices, edges, roundabouts, restrictions, points;
+//   areas.json     building footprints (triangulated) and land-use zones;
+//   LICENSE, NOTICE.md  the data licence and attribution (ODbL for OSM data).
+// JSON files are canonical JSON (sorted keys, no whitespace) plus a newline.
+// Coordinates are integer decimetres, and every point list is delta-encoded:
+// [x0, z0, x1 - x0, z1 - z0, ...]. Names, refs, building kinds and roof shapes
+// go through a per-file string table.
+//
+// A JSON file's hash is the SHA-256 of its canonical JSON, so reformatting a
+// file does not break it but changing any value does; a text file's hash is
+// over its text with CRLF read as LF. The pack's identity is the SHA-256 of the
+// canonical manifest, which pins every file: a map pins a world by it.
+// Reading fails closed: any missing file, bad hash, unknown format or bad
+// content is an error, never a partial world.
+const WORLD_PACK_FORMAT = 'prompt-drive/world';
+const WORLD_PACK_FORMAT_VERSION = 1;
+/** Largest file in a pack, in bytes (§4.5). */
+const WORLD_PACK_FILE_BUDGET = 5 * 1024 * 1024;
+/** Files every pack carries besides manifest.json. */
+const WORLD_PACK_FILES = Object.freeze(['network.json', 'areas.json', 'LICENSE', 'NOTICE.md']);
+
+/** World ids: lower-case, digits and dashes, like the content maps' ids. */
+const WORLD_ID_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
+
+/** World versions: like the content maps' versions ("2027.01", "2027.01.2"). */
+const WORLD_VERSION_RE = /^\d{4}\.\d{2}(\.\d+)?$/;
+
+const PK_JSON = { 'network.json': true, 'areas.json': true };
+const PK_SRC = ['explicit', 'derived', 'heuristic'];
+const PK_ONEWAY_SRC = ['explicit', 'implied', 'default'];
+const PK_VERTEX_KINDS = [null, 'roundabout', 'mini_roundabout'];
+
+function pkFail(code, message, file) {
+  return file ? { ok: false, code, file, message } : { ok: false, code, message };
+}
+
+/** [x0, z0, x1, z1, ...] -> [x0, z0, x1 - x0, z1 - z0, ...]. */
+function pkDelta(pts) {
+  const out = new Array(pts.length);
+  for (let k = 0; k < pts.length; k++) out[k] = k < 2 ? pts[k] : pts[k] - pts[k - 2];
+  return out;
+}
+
+/** Inverse of pkDelta; null when the list is not integers in pairs. */
+function pkUndelta(arr) {
+  if (!Array.isArray(arr) || arr.length % 2) return null;
+  const out = new Array(arr.length);
+  for (let k = 0; k < arr.length; k++) {
+    if (!Number.isSafeInteger(arr[k])) return null;
+    out[k] = k < 2 ? arr[k] : arr[k] + out[k - 2];
+  }
+  return out;
+}
+
+function pkStringTable(values) {
+  const set = new Set();
+  for (const v of values) if (typeof v === 'string') set.add(v);
+  const strings = Array.from(set).sort();
+  const index = new Map(strings.map((s, i) => [s, i]));
+  return { strings, idx: (v) => (typeof v === 'string' ? index.get(v) : null) };
+}
+
+/** LICENSE and NOTICE.md texts for a world. */
+function worldLicenceTexts(world) {
+  const s = world.source || {};
+  if (s.kind === 'fixture') {
+    return {
+      LICENSE: 'Synthetic test data written for the Prompt Drive test suite.\nIt is not derived from OpenStreetMap. Same licence as Prompt Drive (MIT).\n',
+      'NOTICE.md': '# ' + world.id + ' ' + world.version + '\n\nSynthetic test fixture (not OpenStreetMap data), imported by @hcis/world-plan importer v' + world.importer + '.\n',
+    };
+  }
+  const b = s.bbox || {};
+  return {
+    LICENSE:
+      'This world pack contains data from OpenStreetMap.\n' +
+      '\n' +
+      'Map data (c) OpenStreetMap contributors. It is made available under the\n' +
+      'Open Database License (ODbL) 1.0: https://opendatacommons.org/licenses/odbl/1-0/\n' +
+      'Any rights in individual contents of the database are licensed under the\n' +
+      'Database Contents License: https://opendatacommons.org/licenses/dbcl/1-0/\n' +
+      '\n' +
+      'This pack is a derived database. Its producer offers it under the same\n' +
+      'licence (ODbL 1.0, share-alike).\n',
+    'NOTICE.md':
+      '# ' + world.id + ' ' + world.version + '\n\n' +
+      'Map data © OpenStreetMap contributors, available under the Open Database License (ODbL) 1.0.\n' +
+      'See https://www.openstreetmap.org/copyright.\n\n' +
+      '- Source: Overpass API response' + (s.osmBase ? ', OSM base ' + s.osmBase : '') + '\n' +
+      '- Box (south, west, north, east): ' + [b.south, b.west, b.north, b.east].join(', ') + '\n' +
+      '- Produced by @hcis/world-plan importer v' + world.importer + ': roads split into a network, small\n' +
+      '  roundabouts collapsed, footprints simplified and triangulated, coordinates projected to a\n' +
+      '  local metric frame at the origin in manifest.json and rounded to 0.1 m.\n',
+  };
+}
+
+/**
+ * Write a world (osm/import.js) as pack files. Returns
+ * `{ ok: true, files: { name: text }, sha256 }` (sha256: the pack identity),
+ * or `{ ok: false, code: 'too_large', file, message }`.
+ */
+function encodeWorldPack(world) {
+  const net = world.network;
+  const ns = pkStringTable(net.edges.flatMap((e) => [e.name, e.ref]));
+  const network = {
+    strings: ns.strings,
+    vertices: net.vertices,
+    edges: net.edges.map((e) => Object.assign({}, e, { name: ns.idx(e.name), ref: ns.idx(e.ref), geom: pkDelta(e.geom) })),
+    roundabouts: net.roundabouts,
+    restrictions: net.restrictions,
+    points: net.points,
+  };
+  const ar = world.areas;
+  const as = pkStringTable(ar.buildings.flatMap((b) => [b.kind, b.roof]));
+  const areas = {
+    strings: as.strings,
+    buildings: ar.buildings.map((b) =>
+      Object.assign({}, b, { kind: as.idx(b.kind), roof: as.idx(b.roof), outer: pkDelta(b.outer), holes: b.holes.map(pkDelta) }),
+    ),
+    zones: ar.zones.map((z) => Object.assign({}, z, { outer: pkDelta(z.outer), holes: z.holes.map(pkDelta) })),
+  };
+  const texts = Object.assign(
+    { 'network.json': pkCanonicalJson(network) + '\n', 'areas.json': pkCanonicalJson(areas) + '\n' },
+    worldLicenceTexts(world),
+  );
+  const files = {};
+  for (const name of WORLD_PACK_FILES) {
+    const text = texts[name];
+    const bytes = pkByteLength(text);
+    if (bytes > WORLD_PACK_FILE_BUDGET) return pkFail('too_large', name + ' is ' + bytes + ' bytes, over the ' + WORLD_PACK_FILE_BUDGET + ' byte budget', name);
+    files[name] = { sha256: pkHashText(name, text), bytes };
+  }
+  const manifest = {
+    format: WORLD_PACK_FORMAT,
+    format_version: WORLD_PACK_FORMAT_VERSION,
+    id: world.id,
+    version: world.version,
+    importer: { name: '@hcis/world-plan', version: world.importer },
+    source: world.source,
+    projection: { origin: world.projection.origin, unit: 'dm', axes: 'x east, z south (north is -z), y up' },
+    licence: world.source && world.source.kind === 'fixture'
+      ? { id: 'MIT', attribution: null }
+      : { id: 'ODbL-1.0', attribution: '© OpenStreetMap contributors' },
+    files,
+    report: world.report,
+  };
+  const out = Object.assign({ 'manifest.json': pkCanonicalJson(manifest) + '\n' }, texts);
+  return { ok: true, files: out, sha256: pkSha256Hex(pkCanonicalJson(manifest)) };
+}
+
+// Hash of one pack file's text (canonical JSON for .json data, LF text otherwise).
+function pkHashText(name, text) {
+  if (PK_JSON[name]) return pkSha256Hex(pkCanonicalJson(JSON.parse(text)));
+  return pkSha256Hex(String(text).replace(/\r\n/g, '\n'));
+}
+
+/**
+ * Hash of a parsed JSON pack file. The writer stores canonical JSON plus a
+ * newline, so the stored text (less that newline) usually hashes to the
+ * expected value as it is; equal hashes mean it is that canonical JSON, and
+ * building it again is skipped (most of the time of a browser load). Any
+ * other text is hashed as canonical JSON of its value, as before.
+ */
+function pkHashJson(text, value, expect) {
+  const t = String(text);
+  const body = t.endsWith('\n') ? t.slice(0, -1) : t;
+  if (expect && body.length && body.indexOf('\r') < 0) {
+    const fast = pkSha256Hex(body);
+    if (fast === expect) return fast;
+  }
+  return pkSha256Hex(pkCanonicalJson(value));
+}
+
+// --- Content checks (fail closed on any shape the writer never produces) ---
+
+const pkIsInt = Number.isSafeInteger;
+const pkIsStrOrNull = (v) => v === null || typeof v === 'string';
+const pkIsIntOrNull = (v) => v === null || pkIsInt(v);
+const pkIsBool = (v) => v === true || v === false;
+
+function pkCheckNetwork(n) {
+  if (!n || typeof n !== 'object') return 'network is not an object';
+  for (const k of ['strings', 'vertices', 'edges', 'roundabouts', 'restrictions', 'points']) {
+    if (!Array.isArray(n[k])) return 'network.' + k + ' is not a list';
+  }
+  if (!n.strings.every((s) => typeof s === 'string')) return 'network.strings holds a non-string';
+  const vpos = new Map();
+  for (const v of n.vertices) {
+    if (!v || !pkIsInt(v.id) || v.id === 0 || !pkIsInt(v.x) || !pkIsInt(v.z) || PK_VERTEX_KINDS.indexOf(v.kind) < 0) return 'bad vertex ' + JSON.stringify(v);
+    if (vpos.has(v.id)) return 'duplicate vertex ' + v.id;
+    vpos.set(v.id, v);
+  }
+  const ids = new Set();
+  const str = (i) => i === null || (pkIsInt(i) && i >= 0 && i < n.strings.length);
+  for (const e of n.edges) {
+    const where = 'edge ' + (e && e.id);
+    if (!e || typeof e.id !== 'string' || !/^e\d+_\d+$/.test(e.id)) return 'bad edge id ' + JSON.stringify(e && e.id);
+    if (ids.has(e.id)) return 'duplicate ' + where;
+    ids.add(e.id);
+    if (!vpos.has(e.from) || !vpos.has(e.to)) return where + ' joins an unknown vertex';
+    if (!Array.isArray(e.ways) || !e.ways.length || !e.ways.every((w) => pkIsInt(w) && w > 0)) return where + ' has bad ways';
+    if (typeof e.cls !== 'string' || !e.cls) return where + ' has no class';
+    if (!pkIsBool(e.routable) || !pkIsBool(e.oneway) || !pkIsBool(e.bridge) || !pkIsBool(e.tunnel)) return where + ' has a bad flag';
+    if (!pkIsBool(e.lanesClamped) || !pkIsBool(e.laneWClamped)) return where + ' has a bad clamp flag';
+    if (!(e.noRoute === null || e.noRoute === 'class' || e.noRoute === 'access')) return where + ' has a bad noRoute';
+    if (PK_ONEWAY_SRC.indexOf(e.onewaySrc) < 0) return where + ' has a bad onewaySrc';
+    for (const k of ['lanesSrc', 'laneWSrc', 'vmaxSrc']) if (PK_SRC.indexOf(e[k]) < 0) return where + ' has a bad ' + k;
+    if (!pkIsInt(e.lanesF) || e.lanesF < 1 || e.lanesF > 5 || !pkIsInt(e.lanesB) || e.lanesB < 0 || e.lanesB > 5) return where + ' has bad lanes';
+    if (e.oneway ? e.lanesB !== 0 : e.lanesB < 1) return where + ' has lanes that disagree with oneway';
+    if (!pkIsInt(e.laneW) || e.laneW < 24 || e.laneW > 38) return where + ' has a bad lane width';
+    if (!pkIsIntOrNull(e.vmaxF) || !pkIsIntOrNull(e.vmaxB)) return where + ' has a bad speed limit';
+    if (!str(e.name) || !str(e.ref)) return where + ' has a bad string index';
+    if (!pkIsInt(e.layer) || e.layer < -5 || e.layer > 5) return where + ' has a bad layer';
+    if (!(e.junction === null || e.junction === 'roundabout' || e.junction === 'circular')) return where + ' has a bad junction';
+    const g = pkUndelta(e.geom);
+    if (!g || g.length < 4) return where + ' has bad geometry';
+    const a = vpos.get(e.from);
+    const b = vpos.get(e.to);
+    if (g[0] !== a.x || g[1] !== a.z || g[g.length - 2] !== b.x || g[g.length - 1] !== b.z) return where + ' does not end at its vertices';
+  }
+  for (const r of n.roundabouts) {
+    if (!r || !pkIsInt(r.id) || !Array.isArray(r.ways) || !pkIsBool(r.collapsed) || !pkIsBool(r.closed)) return 'bad roundabout ' + JSON.stringify(r && r.id);
+    if (r.collapsed && !vpos.has(r.vertex)) return 'roundabout ' + r.id + ' collapses to an unknown vertex';
+  }
+  for (const r of n.restrictions) {
+    if (!r || !pkIsInt(r.id) || typeof r.type !== 'string' || !Array.isArray(r.from) || !Array.isArray(r.to) || !r.via) return 'bad restriction ' + JSON.stringify(r && r.id);
+  }
+  for (const p of n.points) {
+    if (!p || !pkIsInt(p.node) || !pkIsInt(p.x) || !pkIsInt(p.z) || typeof p.kind !== 'string') return 'bad point ' + JSON.stringify(p && p.node);
+  }
+  return null;
+}
+
+function pkCheckRing(arr, min) {
+  const r = pkUndelta(arr);
+  return r && r.length >= 2 * min ? r : null;
+}
+
+function pkCheckAreas(a) {
+  if (!a || typeof a !== 'object') return 'areas is not an object';
+  for (const k of ['strings', 'buildings', 'zones']) if (!Array.isArray(a[k])) return 'areas.' + k + ' is not a list';
+  if (!a.strings.every((s) => typeof s === 'string')) return 'areas.strings holds a non-string';
+  const str = (i) => i === null || (pkIsInt(i) && i >= 0 && i < a.strings.length);
+  const ids = new Set();
+  for (const b of a.buildings) {
+    const where = 'building ' + (b && b.id);
+    if (!b || typeof b.id !== 'string' || ids.has('b' + b.id)) return 'bad or duplicate ' + where;
+    ids.add('b' + b.id);
+    if (!str(b.kind) || b.kind === null || !str(b.roof)) return where + ' has a bad string index';
+    if (!pkIsIntOrNull(b.h) || !(b.hSrc === null || b.hSrc === 'explicit' || b.hSrc === 'derived')) return where + ' has a bad height';
+    if (!(b.levels === null || (typeof b.levels === 'number' && isFinite(b.levels)))) return where + ' has bad levels';
+    if (!pkCheckRing(b.outer, 3) || !Array.isArray(b.holes)) return where + ' has a bad outline';
+    let count = b.outer.length >> 1;
+    for (const h of b.holes) {
+      if (!pkCheckRing(h, 3)) return where + ' has a bad hole';
+      count += h.length >> 1;
+    }
+    if (!Array.isArray(b.tri) || !b.tri.length || b.tri.length % 3 || !b.tri.every((i) => pkIsInt(i) && i >= 0 && i < count)) return where + ' has bad triangles';
+  }
+  for (const z of a.zones) {
+    const where = 'zone ' + (z && z.id);
+    if (!z || typeof z.id !== 'string' || ids.has('z' + z.id)) return 'bad or duplicate ' + where;
+    ids.add('z' + z.id);
+    if (typeof z.kind !== 'string' || typeof z.tag !== 'string') return where + ' has a bad kind';
+    if (!pkCheckRing(z.outer, 3) || !Array.isArray(z.holes) || !z.holes.every((h) => pkCheckRing(h, 3))) return where + ' has a bad outline';
+  }
+  return null;
+}
+
+/**
+ * Read pack files `{ name: text }`. Options: `expect`, the pack identity a map
+ * pins (manifest SHA-256). Returns `{ ok: true, world, sha256, extra }`
+ * (`extra`: files the manifest does not list, ignored) or
+ * `{ ok: false, code, file?, message }` with code `missing_file`, `bad_json`,
+ * `bad_format`, `unsupported_version`, `hash_mismatch`, `pinned_mismatch` or
+ * `bad_content`.
+ */
+function decodeWorldPack(files, opts) {
+  const f = files || {};
+  if (typeof f['manifest.json'] !== 'string') return pkFail('missing_file', 'manifest.json is missing', 'manifest.json');
+  let manifest;
+  try {
+    manifest = JSON.parse(f['manifest.json']);
+  } catch (e) {
+    return pkFail('bad_json', 'manifest.json: ' + e.message, 'manifest.json');
+  }
+  if (!manifest || manifest.format !== WORLD_PACK_FORMAT) return pkFail('bad_format', 'manifest.json is not a ' + WORLD_PACK_FORMAT + ' manifest', 'manifest.json');
+  if (manifest.format_version !== WORLD_PACK_FORMAT_VERSION) {
+    return pkFail('unsupported_version', 'format_version ' + manifest.format_version + ' (this reader knows ' + WORLD_PACK_FORMAT_VERSION + ')', 'manifest.json');
+  }
+  if (typeof manifest.id !== 'string' || !WORLD_ID_RE.test(manifest.id) || typeof manifest.version !== 'string' || !WORLD_VERSION_RE.test(manifest.version)) {
+    return pkFail('bad_format', 'manifest.json has a bad id or version', 'manifest.json');
+  }
+  const listed = manifest.files && typeof manifest.files === 'object' ? manifest.files : null;
+  if (!listed || !WORLD_PACK_FILES.every((n) => listed[n] && typeof listed[n].sha256 === 'string')) {
+    return pkFail('bad_format', 'manifest.json must list ' + WORLD_PACK_FILES.join(', ') + ' with their sha256', 'manifest.json');
+  }
+  if (!manifest.projection || !manifest.projection.origin || manifest.projection.unit !== 'dm') {
+    return pkFail('bad_format', 'manifest.json has no projection origin in decimetres', 'manifest.json');
+  }
+  const sha256 = pkSha256Hex(pkCanonicalJson(manifest));
+  if (opts && opts.expect != null && opts.expect !== sha256) {
+    return pkFail('pinned_mismatch', 'pack is ' + sha256 + ', expected ' + opts.expect, 'manifest.json');
+  }
+  const parsed = {};
+  for (const name of Object.keys(listed).sort()) {
+    const text = f[name];
+    if (typeof text !== 'string') return pkFail('missing_file', name + ' is missing', name);
+    let hash;
+    try {
+      if (PK_JSON[name]) {
+        parsed[name] = JSON.parse(text);
+        hash = pkHashJson(text, parsed[name], listed[name].sha256);
+      } else {
+        hash = pkHashText(name, text);
+      }
+    } catch (e) {
+      return pkFail('bad_json', name + ': ' + e.message, name);
+    }
+    if (hash !== listed[name].sha256) return pkFail('hash_mismatch', name + ' does not match its sha256 in manifest.json', name);
+  }
+  const n = parsed['network.json'];
+  const a = parsed['areas.json'];
+  const badN = pkCheckNetwork(n);
+  if (badN) return pkFail('bad_content', badN, 'network.json');
+  const badA = pkCheckAreas(a);
+  if (badA) return pkFail('bad_content', badA, 'areas.json');
+  const nstr = (i) => (i === null ? null : n.strings[i]);
+  const astr = (i) => (i === null ? null : a.strings[i]);
+  const world = {
+    id: manifest.id,
+    version: manifest.version,
+    importer: manifest.importer ? manifest.importer.version : null,
+    source: manifest.source,
+    projection: { origin: manifest.projection.origin },
+    network: {
+      vertices: n.vertices,
+      edges: n.edges.map((e) => Object.assign({}, e, { name: nstr(e.name), ref: nstr(e.ref), geom: pkUndelta(e.geom) })),
+      roundabouts: n.roundabouts,
+      restrictions: n.restrictions,
+      points: n.points,
+    },
+    areas: {
+      buildings: a.buildings.map((b) =>
+        Object.assign({}, b, { kind: astr(b.kind), roof: astr(b.roof), outer: pkUndelta(b.outer), holes: b.holes.map(pkUndelta) }),
+      ),
+      zones: a.zones.map((z) => Object.assign({}, z, { outer: pkUndelta(z.outer), holes: z.holes.map(pkUndelta) })),
+    },
+    report: manifest.report,
+  };
+  const extra = Object.keys(f).filter((k) => k !== 'manifest.json' && !listed[k]).sort();
+  return { ok: true, world, sha256, extra };
+}
+
+
 /* --- projection.js --- */
 // Local metric projection between WGS84 and the engine's world frame.
 //
@@ -2185,6 +2633,1559 @@ function bearingToHeading(bearingDeg) {
   while (a > Math.PI) a -= Math.PI * 2;
   while (a <= -Math.PI) a += Math.PI * 2;
   return a;
+}
+
+
+/* --- plan.js --- */
+// Map scenery plan (worlds-plan.md §4.8, WP16): what of a world pack stands
+// beside a map world's road, decided once, offline-exact, from the corridor.
+//
+// The engine road of a map world is the corridor's steer table run through
+// the recurrence from its start pose (WP15 matched 2,001 live nodes exactly),
+// so the plan replays it here instead of waiting for live nodes:
+//
+//   mkCorridor(opts)        the road's centre line as dense samples of the
+//                           engine's quadratic B-spline, with half-width,
+//                           pavement and a grid for nearest-point queries
+//   mkPlanMap(world, cor)   buildings (kept, shrunk or dropped by the
+//                           clearance rule), side-street pieces with their
+//                           junction mouths, kerb gaps, chunks, statistics
+//   mkClearance(cor, ring)  how far a footprint keeps from the road, the
+//                           independent check behind `violations`
+//
+// Clearance (§4.8): a footprint must keep `sidewalk + 0.3 m` from the road:
+// the carriageway half-width w, the street kit's pavement (kitOuter: kerb,
+// verge, sidewalk; 0 where the engine keeps its own verge) and 0.3 m. A
+// footprint that comes closer is cut along the road's normal, if the cut is
+// at most 2.5 m deep, else dropped. The run-out and lead-in run straight off
+// the map through whatever stands there; the same rule clears them.
+//
+// Side streets are scenery: every network edge the road does not follow is
+// drawn as a ribbon along its OpenStreetMap geometry, cut where it meets the
+// road's pavement. Where a street reaches the carriageway (a junction) its
+// ribbon runs on over the kerb line and MK_LIMITS.mouthOverlap metres onto
+// the road, so the patch covers the road's edge line, and the kerb and
+// sidewalk on that side get a gap the width of the street.
+//
+// Frame: the pack's (x east, z south, metres); a node normal is the driver's
+// right, and side +1 is that side.
+//
+// Pure and import-free (bundled into static/js/world.js): top-level names
+// carry the MK_ / mk prefix.
+const MK_PLAN_VERSION = 1;
+const MK_LIMITS = Object.freeze({
+  // Clear ground kept beyond the pavement (§4.8).
+  clearMargin: 0.3,
+  // Deepest cut before a footprint is dropped instead (§4.8).
+  shrinkMax: 2.5,
+  // A cut footprint smaller than this (m²), or than this share of its area, is dropped.
+  minArea: 12,
+  minShare: 0.3,
+  // Buildings and streets farther than this from the road are not drawn (m).
+  buildingRange: 150,
+  streetRange: 120,
+  // Footprint edges are checked every `edgeStep` metres; streets sampled every `streetStep`.
+  edgeStep: 1,
+  streetStep: 2.5,
+  // How far a junction patch reaches over the carriageway edge (m): over the edge line.
+  mouthOverlap: 0.6,
+  // Kerb gap beyond the street's edges, each way (nodes; 0.1 = 1 m).
+  gapPad: 0.1,
+  // Sidewalks of side streets (m): width, height of the kerb, depth of the outer face.
+  sideWalk: 2.0,
+  sideKerb: 0.1,
+  // Samples of the road per node (the spline between nodes is a quadratic Bezier).
+  samples: 5,
+  // Grid cells (m): fine, for clearance and cuts; coarse, for ranges.
+  fineCell: 8,
+  fineReach: 14,
+  coarseCell: 50,
+});
+
+// The engine recurrence (recurrence.js), restated: this file has no imports.
+const MK_RL = 0.463;
+const MK_LEG = 5;
+
+function mkWrap(a) {
+  if (a < -Math.PI) return a + Math.PI * 2;
+  if (a > Math.PI) return a - Math.PI * 2;
+  return a;
+}
+
+// --- the corridor ---------------------------------------------------------------
+
+/**
+ * The road as the engine builds it.
+ *
+ * opts: {
+ *   pose0: { x, z, a }   node 0
+ *   steerAt(k)           steer that creates node k + 1
+ *   widthAt(k)           carriageway half-width at node k (m)
+ *   outerAt(k)           pavement beyond the carriageway at node k (m, 0 none)
+ *   profileAt(k)         decoration profile name at node k (or null)
+ *   nodes                number of nodes (0 .. nodes - 1), at most
+ *   stop(k, x, z)        optional: true ends the road at node k (k >= 1)
+ * }
+ * Returns { nodes, x, z, a, w, outer, profile, sx, sz, sk, snx, snz, samples,
+ * fine, coarse, near, nearCells } with s* the samples (k fractional node
+ * index); `near` is the set of coarse cells within `nearCells` of the road,
+ * which lets mkNodeReach skip a point far from it without a scan.
+ */
+function mkCorridor(opts) {
+  let N = Math.max(2, Math.floor(opts.nodes));
+  const S = MK_LIMITS.samples;
+  let x = new Float64Array(N);
+  let z = new Float64Array(N);
+  let a = new Float64Array(N);
+  const cx = new Float64Array(N);
+  const cz = new Float64Array(N);
+  let w = new Float64Array(N);
+  let outer = new Float64Array(N);
+  let profile = new Array(N);
+  let px = opts.pose0.x;
+  let pz = opts.pose0.z;
+  let pa = opts.pose0.a;
+  for (let k = 0; k < N; k++) {
+    x[k] = px;
+    z[k] = pz;
+    a[k] = pa;
+    const wk = opts.widthAt(k);
+    w[k] = typeof wk === 'number' && isFinite(wk) && wk > 0 ? wk : 3;
+    const ok = opts.outerAt ? opts.outerAt(k) : 0;
+    outer[k] = typeof ok === 'number' && isFinite(ok) && ok > 0 ? ok : 0;
+    profile[k] = opts.profileAt ? opts.profileAt(k) || null : null;
+    if (k >= 1 && k < N - 1 && opts.stop && opts.stop(k, px, pz)) {
+      N = k + 1;
+      x = x.slice(0, N);
+      z = z.slice(0, N);
+      a = a.slice(0, N);
+      w = w.slice(0, N);
+      outer = outer.slice(0, N);
+      profile = profile.slice(0, N);
+      break;
+    }
+    // stepNode, operation for operation.
+    let bT = opts.steerAt(k);
+    if (typeof bT !== 'number' || !isFinite(bT)) bT = 0;
+    const na = mkWrap(pa - bT * MK_RL);
+    const ccx = Math.cos(pa) * MK_LEG + px;
+    const ccz = Math.sin(pa) * MK_LEG + pz;
+    cx[k] = ccx;
+    cz[k] = ccz;
+    px = Math.cos(na) * MK_LEG + ccx;
+    pz = Math.sin(na) * MK_LEG + ccz;
+    pa = na;
+  }
+  // Samples of the quadratic Bezier (node k, control k, node k + 1).
+  const M = (N - 1) * S + 1;
+  const sx = new Float64Array(M);
+  const sz = new Float64Array(M);
+  const sk = new Float64Array(M);
+  const snx = new Float64Array(M);
+  const snz = new Float64Array(M);
+  let m = 0;
+  for (let k = 0; k < N - 1; k++) {
+    for (let j = 0; j < S; j++) {
+      const t = j / S;
+      const u = 1 - t;
+      sx[m] = u * u * x[k] + 2 * t * u * cx[k] + t * t * x[k + 1];
+      sz[m] = u * u * z[k] + 2 * t * u * cz[k] + t * t * z[k + 1];
+      // Tangent 2u(c - p0) + 2t(p1 - c); the normal is its right.
+      let tx = u * (cx[k] - x[k]) + t * (x[k + 1] - cx[k]);
+      let tz = u * (cz[k] - z[k]) + t * (z[k + 1] - cz[k]);
+      const l = Math.hypot(tx, tz) || 1;
+      tx /= l;
+      tz /= l;
+      snx[m] = -tz;
+      snz[m] = tx;
+      sk[m] = k + t;
+      m++;
+    }
+  }
+  sx[m] = x[N - 1];
+  sz[m] = z[N - 1];
+  sk[m] = N - 1;
+  snx[m] = -Math.sin(a[N - 1]);
+  snz[m] = Math.cos(a[N - 1]);
+  const cor = { nodes: N, x, z, a, w, outer, profile, sx, sz, sk, snx, snz, samples: M, fine: null, coarse: null };
+  mkIndex(cor);
+  return cor;
+}
+
+function mkKey(ix, iz) {
+  return (ix + 1048576) * 2097152 + (iz + 1048576);
+}
+
+function mkIndex(cor) {
+  const L = MK_LIMITS;
+  const fine = new Map();
+  const cell = L.fineCell;
+  const reach = L.fineReach;
+  for (let s = 0; s < cor.samples - 1; s++) {
+    const x0 = Math.min(cor.sx[s], cor.sx[s + 1]) - reach;
+    const x1 = Math.max(cor.sx[s], cor.sx[s + 1]) + reach;
+    const z0 = Math.min(cor.sz[s], cor.sz[s + 1]) - reach;
+    const z1 = Math.max(cor.sz[s], cor.sz[s + 1]) + reach;
+    for (let i = Math.floor(x0 / cell); i <= Math.floor(x1 / cell); i++) {
+      for (let j = Math.floor(z0 / cell); j <= Math.floor(z1 / cell); j++) {
+        const key = mkKey(i, j);
+        let list = fine.get(key);
+        if (!list) fine.set(key, (list = []));
+        list.push(s);
+      }
+    }
+  }
+  const coarse = new Map();
+  for (let s = 0; s < cor.samples; s += MK_LIMITS.samples) {
+    const key = mkKey(Math.floor(cor.sx[s] / L.coarseCell), Math.floor(cor.sz[s] / L.coarseCell));
+    let list = coarse.get(key);
+    if (!list) coarse.set(key, (list = []));
+    list.push(s);
+  }
+  // Coarse cells within reach of a sample, for the widest range asked: a
+  // point outside them has no node in range (one lookup instead of a scan).
+  const rr = Math.ceil(Math.max(L.buildingRange, L.streetRange) / L.coarseCell);
+  const near = new Set();
+  for (const s of coarse.values()) {
+    const ix = Math.floor(cor.sx[s[0]] / L.coarseCell);
+    const iz = Math.floor(cor.sz[s[0]] / L.coarseCell);
+    for (let i = ix - rr; i <= ix + rr; i++) {
+      for (let j = iz - rr; j <= iz + rr; j++) near.add(mkKey(i, j));
+    }
+  }
+  cor.fine = fine;
+  cor.coarse = coarse;
+  cor.near = near;
+  cor.nearCells = rr;
+}
+
+/** Half-width, pavement and profile of the road at fractional node k. */
+function mkRoadAt(cor, k) {
+  const N = cor.nodes;
+  const i = Math.max(0, Math.min(N - 1, Math.floor(k)));
+  const j = Math.min(N - 1, i + 1);
+  const t = Math.max(0, Math.min(1, k - i));
+  return { w: cor.w[i] + t * (cor.w[j] - cor.w[i]), outer: cor.outer[i], profile: cor.profile[i] };
+}
+
+/**
+ * Nearest point of the road's centre line to (x, z), if one is within
+ * MK_LIMITS.fineReach: { d, side, k, w, outer, profile, qx, qz } (side +1 on
+ * the driver's right), else null.
+ */
+function mkNearest(cor, x, z) {
+  const list = cor.fine.get(mkKey(Math.floor(x / MK_LIMITS.fineCell), Math.floor(z / MK_LIMITS.fineCell)));
+  if (!list) return null;
+  let best = Infinity;
+  let bs = -1;
+  let bu = 0;
+  for (let n = 0; n < list.length; n++) {
+    const s = list[n];
+    const ax = cor.sx[s];
+    const az = cor.sz[s];
+    const dx = cor.sx[s + 1] - ax;
+    const dz = cor.sz[s + 1] - az;
+    const l2 = dx * dx + dz * dz;
+    let u = l2 > 0 ? ((x - ax) * dx + (z - az) * dz) / l2 : 0;
+    u = u < 0 ? 0 : u > 1 ? 1 : u;
+    const qx = ax + u * dx - x;
+    const qz = az + u * dz - z;
+    const d2 = qx * qx + qz * qz;
+    if (d2 < best) {
+      best = d2;
+      bs = s;
+      bu = u;
+    }
+  }
+  if (bs < 0) return null;
+  const qx = cor.sx[bs] + bu * (cor.sx[bs + 1] - cor.sx[bs]);
+  const qz = cor.sz[bs] + bu * (cor.sz[bs + 1] - cor.sz[bs]);
+  const nx = cor.snx[bs] + bu * (cor.snx[bs + 1] - cor.snx[bs]);
+  const nz = cor.snz[bs] + bu * (cor.snz[bs + 1] - cor.snz[bs]);
+  const k = cor.sk[bs] + bu * (cor.sk[bs + 1] - cor.sk[bs]);
+  const r = mkRoadAt(cor, k);
+  const d = Math.sqrt(best);
+  return { d, side: (x - qx) * nx + (z - qz) * nz < 0 ? -1 : 1, k, w: r.w, outer: r.outer, profile: r.profile, qx, qz };
+}
+
+/**
+ * Road nodes within `range` metres of (x, z): the nearest { k, d } and the
+ * first and last { k0, k1 }, or null when none is in range. A building is in
+ * view from the first approach to the last pass, so the scenery keeps it from
+ * k0 to k1 (the road may pass it twice).
+ */
+function mkNodeReach(cor, x, z, range) {
+  const C = MK_LIMITS.coarseCell;
+  const r = Math.ceil(range / C);
+  const ix = Math.floor(x / C);
+  const iz = Math.floor(z / C);
+  if (r <= cor.nearCells && !cor.near.has(mkKey(ix, iz))) return null;
+  let best = range * range;
+  let bk = -1;
+  let k0 = Infinity;
+  let k1 = -Infinity;
+  for (let i = ix - r; i <= ix + r; i++) {
+    for (let j = iz - r; j <= iz + r; j++) {
+      const list = cor.coarse.get(mkKey(i, j));
+      if (!list) continue;
+      for (let n = 0; n < list.length; n++) {
+        const s = list[n];
+        const dx = cor.sx[s] - x;
+        const dz = cor.sz[s] - z;
+        const d2 = dx * dx + dz * dz;
+        if (d2 > range * range) continue;
+        const k = cor.sk[s];
+        if (d2 <= best) {
+          best = d2;
+          bk = k;
+        }
+        if (k < k0) k0 = k;
+        if (k > k1) k1 = k;
+      }
+    }
+  }
+  return bk < 0 ? null : { k: bk, d: Math.sqrt(best), k0, k1 };
+}
+
+/** Nearest road node to (x, z) within `range` metres: { k, d }, or null. */
+function mkNearNode(cor, x, z, range) {
+  const r = mkNodeReach(cor, x, z, range);
+  return r && { k: r.k, d: r.d };
+}
+
+/** First and last road node within `range` metres of (x, z): { k0, k1 }, or null. */
+function mkNodeSpan(cor, x, z, range) {
+  const r = mkNodeReach(cor, x, z, range);
+  return r && { k0: r.k0, k1: r.k1 };
+}
+
+/** Distance (m) the footprint point (x, z) must keep from the centre line there. */
+function mkNeed(near) {
+  return near.w + near.outer + MK_LIMITS.clearMargin;
+}
+
+/**
+ * Clearance of a closed ring [x0, z0, x1, z1, ...] (m): the smallest of
+ * (distance to the road's centre line - required distance) over its edges,
+ * sampled every MK_LIMITS.edgeStep metres, with the point where it occurs:
+ * { margin, x, z, near } (margin Infinity and near null when no part of the
+ * ring is within MK_LIMITS.fineReach of the road).
+ */
+function mkClearance(cor, ring) {
+  const n = ring.length >> 1;
+  let worst = { margin: Infinity, x: 0, z: 0, near: null };
+  for (let i = 0; i < n; i++) {
+    const j = i + 1 === n ? 0 : i + 1;
+    const ax = ring[2 * i];
+    const az = ring[2 * i + 1];
+    const dx = ring[2 * j] - ax;
+    const dz = ring[2 * j + 1] - az;
+    const steps = Math.max(1, Math.ceil(Math.hypot(dx, dz) / MK_LIMITS.edgeStep));
+    for (let s = 0; s < steps; s++) {
+      const px = ax + (dx * s) / steps;
+      const pz = az + (dz * s) / steps;
+      const near = mkNearest(cor, px, pz);
+      if (!near) continue;
+      const m = near.d - mkNeed(near);
+      if (m < worst.margin) worst = { margin: m, x: px, z: pz, near };
+    }
+  }
+  return worst;
+}
+
+// --- polygons ---------------------------------------------------------------------
+
+function mkArea2(ring) {
+  const n = ring.length >> 1;
+  let s = 0;
+  for (let i = 0; i < n; i++) {
+    const j = i + 1 === n ? 0 : i + 1;
+    s += ring[2 * i + 1] * ring[2 * j] - ring[2 * i] * ring[2 * j + 1];
+  }
+  return s;
+}
+
+/** Ring clipped to the half-plane (p - q) . u >= c (Sutherland-Hodgman). */
+function mkClipRing(ring, qx, qz, ux, uz, c) {
+  const n = ring.length >> 1;
+  const out = [];
+  const f = (i) => (ring[2 * i] - qx) * ux + (ring[2 * i + 1] - qz) * uz - c;
+  for (let i = 0; i < n; i++) {
+    const j = i + 1 === n ? 0 : i + 1;
+    const fi = f(i);
+    const fj = f(j);
+    if (fi >= 0) out.push(ring[2 * i], ring[2 * i + 1]);
+    if ((fi >= 0) !== (fj >= 0)) {
+      const t = fi / (fi - fj);
+      out.push(ring[2 * i] + t * (ring[2 * j] - ring[2 * i]), ring[2 * i + 1] + t * (ring[2 * j + 1] - ring[2 * i + 1]));
+    }
+  }
+  // Drop repeated points (a vertex on the line is pushed twice).
+  const clean = [];
+  for (let i = 0; i < out.length; i += 2) {
+    const m = clean.length;
+    if (m && Math.abs(clean[m - 2] - out[i]) < 1e-9 && Math.abs(clean[m - 1] - out[i + 1]) < 1e-9) continue;
+    clean.push(out[i], out[i + 1]);
+  }
+  while (clean.length >= 4 && Math.abs(clean[0] - clean[clean.length - 2]) < 1e-9 && Math.abs(clean[1] - clean[clean.length - 1]) < 1e-9) clean.length -= 2;
+  return clean;
+}
+
+/** Triangles (flat x, z triples) clipped to the same half-plane. */
+function mkClipTris(tris, qx, qz, ux, uz, c) {
+  const out = [];
+  for (let t = 0; t < tris.length; t += 6) {
+    const poly = mkClipRing(tris.slice(t, t + 6), qx, qz, ux, uz, c);
+    const m = poly.length >> 1;
+    for (let i = 1; i < m - 1; i++) out.push(poly[0], poly[1], poly[2 * i], poly[2 * i + 1], poly[2 * i + 2], poly[2 * i + 3]);
+  }
+  return out;
+}
+
+/** Triangle coordinates of a footprint from its index list. */
+function mkTriCoords(outer, holes, tri) {
+  const pts = outer.slice();
+  for (const h of holes) for (let i = 0; i < h.length; i++) pts.push(h[i]);
+  const out = new Array(tri.length * 2);
+  for (let i = 0; i < tri.length; i++) {
+    out[2 * i] = pts[2 * tri[i]];
+    out[2 * i + 1] = pts[2 * tri[i] + 1];
+  }
+  return out;
+}
+
+// --- buildings ------------------------------------------------------------------
+
+// Height classes of OpenStreetMap building kinds: storeys when untagged.
+const MK_KIND_CLASS = Object.freeze({
+  garage: 'small', garages: 'small', shed: 'small', carport: 'small', kiosk: 'small', toilets: 'small',
+  container: 'small', roof: 'small', service: 'small', storage_tank: 'small', construction: 'small', ruins: 'small',
+  hut: 'small', cabin: 'small', transformer_tower: 'small',
+  house: 'house', detached: 'house', semidetached_house: 'house', terrace: 'house', farm: 'house', presbytery: 'house',
+  bungalow: 'house', farm_auxiliary: 'house',
+  church: 'church', chapel: 'church', cathedral: 'church', mosque: 'church', synagogue: 'church',
+  school: 'civic', university: 'civic', college: 'civic', kindergarten: 'civic', hospital: 'civic', public: 'civic',
+  civic: 'civic', government: 'civic', fire_station: 'civic', fortress: 'civic', bunker: 'civic', castle: 'civic',
+  retail: 'shop', commercial: 'shop', supermarket: 'shop', office: 'office', hotel: 'office',
+  industrial: 'industrial', warehouse: 'industrial', manufacture: 'industrial', parking: 'parking',
+});
+
+/** Class of a building kind (OSM `building=*`): small, house, church, civic, shop, office, industrial, parking or block. */
+function mkKindClass(kind) {
+  return typeof kind === 'string' && Object.prototype.hasOwnProperty.call(MK_KIND_CLASS, kind) ? MK_KIND_CLASS[kind] : 'block';
+}
+
+/** 32-bit FNV-1a of a string: per-building variation that never changes. */
+function mkHash(str) {
+  let h = 0x811c9dc5;
+  const s = String(str);
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h >>> 0;
+}
+
+/** Storey height (m) and ground-floor extra. */
+const MK_STOREY = 3;
+
+/**
+ * Height (m), storeys and roof of a building: tagged height (h, decimetres)
+ * or levels first, else a default for its kind and the road's decoration
+ * profile, varied by a hash of its id. Roof: the tagged shape where the mesh
+ * builder has it (gabled, hipped, flat), a gable on houses, else flat.
+ */
+function mkBuildingForm(b, profile, area) {
+  const cls = mkKindClass(b.kind);
+  const h0 = mkHash(b.id);
+  const pick = (lo, hi) => lo + (h0 % (hi - lo + 1));
+  let storeys;
+  if (cls === 'small') storeys = 1;
+  else if (cls === 'house') storeys = pick(1, 2);
+  else if (cls === 'industrial') storeys = 2;
+  else if (cls === 'parking') storeys = 3;
+  else if (cls === 'church') storeys = 5;
+  else if (cls === 'civic') storeys = pick(2, 4);
+  else if (cls === 'shop' || cls === 'office') storeys = profile === 'urban' ? pick(3, 5) : pick(1, 3);
+  else if (profile === 'urban') storeys = pick(3, 5);
+  else storeys = pick(2, 3);
+  // A small block is a small building.
+  if (cls === 'block' && area < 60) storeys = Math.min(storeys, 2);
+  let height = storeys * MK_STOREY + (cls === 'industrial' ? 3 : 0.5);
+  let source = 'default';
+  if (Number.isInteger(b.h) && b.h > 0) {
+    height = b.h / 10;
+    source = b.hSrc === 'derived' ? 'levels' : 'tagged';
+  } else if (Number.isInteger(b.levels) && b.levels > 0) {
+    height = b.levels * MK_STOREY + 0.5;
+    source = 'levels';
+  }
+  height = Math.max(2.5, Math.min(120, height));
+  storeys = Math.max(1, Math.round((height - 0.5) / MK_STOREY));
+  let roof = 'flat';
+  if (b.roof === 'gabled' || b.roof === 'half-hipped' || b.roof === 'gambrel' || b.roof === 'mansard' || b.roof === 'side_hipped') roof = 'gabled';
+  else if (b.roof === 'hipped' || b.roof === 'pyramidal' || b.roof === 'dome') roof = 'hipped';
+  else if (b.roof == null) {
+    if (cls === 'house' || cls === 'church') roof = 'gabled';
+    // About a third of the old town's untagged blocks get a pitched roof.
+    else if (cls === 'block' && profile === 'urban' && ((h0 >>> 8) % 3) === 0) roof = 'gabled';
+    else if (cls === 'block' && profile !== 'urban' && ((h0 >>> 8) % 2) === 0) roof = 'gabled';
+  }
+  return { cls, storeys, height, source, roof, hash: h0 };
+}
+
+/**
+ * Buildings near the road, checked against the clearance rule. Each kept
+ * building: { id, kind, cls, outer, holes, tris (flat x, z triples), area,
+ * k, d, side, profile, form, clip: 'none' | 'shrunk', cut }; dropped ones are
+ * counted in stats (and listed with `opts.keepDropped`).
+ */
+function mkPlanBuildings(cor, buildings, opts, stats) {
+  const L = MK_LIMITS;
+  const out = [];
+  const dropped = [];
+  for (const b of buildings) {
+    if (!b || !Array.isArray(b.outer) || b.outer.length < 6) continue;
+    let outer = b.outer.map((v) => v / 10);
+    let holes = (b.holes || []).map((h) => h.map((v) => v / 10));
+    let cx = 0;
+    let cz = 0;
+    const nv = outer.length >> 1;
+    for (let i = 0; i < nv; i++) {
+      cx += outer[2 * i];
+      cz += outer[2 * i + 1];
+    }
+    cx /= nv;
+    cz /= nv;
+    // Range: the nearest node to the centroid, then to any corner.
+    const reach = mkNodeReach(cor, cx, cz, L.buildingRange);
+    let nn = reach;
+    if (!nn) {
+      for (let i = 0; i < nv && !nn; i++) nn = mkNodeReach(cor, outer[2 * i], outer[2 * i + 1], L.buildingRange);
+      if (!nn) continue;
+    }
+    stats.near += 1;
+    const area0 = Math.abs(mkArea2(outer)) / 2;
+    let tris = mkTriCoords(outer, holes, b.tri || []);
+    let clip = 'none';
+    let cut = 0;
+    let c = mkClearance(cor, outer);
+    if (c.margin < 0) {
+      cut = -c.margin;
+      let ok = cut <= L.shrinkMax;
+      // Cut along the road's normal where it is worst, then again where it
+      // is worst after that (the road curves), at most four times.
+      for (let it = 0; ok && it < 4 && c.margin < 0; it++) {
+        const nr = c.near;
+        let ux = c.x - nr.qx;
+        let uz = c.z - nr.qz;
+        let ul = Math.hypot(ux, uz);
+        if (ul < 1e-6) {
+          ok = false;
+          break;
+        }
+        ux /= ul;
+        uz /= ul;
+        const need = mkNeed(nr) + 0.02;
+        outer = mkClipRing(outer, nr.qx, nr.qz, ux, uz, need);
+        tris = mkClipTris(tris, nr.qx, nr.qz, ux, uz, need);
+        if (outer.length < 6) {
+          ok = false;
+          break;
+        }
+        // A courtyard the cut reaches is not rebuilt: drop the building.
+        for (const h of holes) {
+          for (let i = 0; i < h.length; i += 2) {
+            if ((h[i] - nr.qx) * ux + (h[i + 1] - nr.qz) * uz < need) ok = false;
+          }
+        }
+        if (!ok) {
+          stats.droppedCourtyard += 1;
+          break;
+        }
+        c = mkClearance(cor, outer);
+        if (c.margin < 0) cut = Math.max(cut, cut - c.margin);
+      }
+      const area = outer.length >= 6 ? Math.abs(mkArea2(outer)) / 2 : 0;
+      if (ok && (c.margin < -1e-3 || area < L.minArea || area < L.minShare * area0 || cut > L.shrinkMax)) ok = false;
+      if (!ok) {
+        stats.dropped += 1;
+        dropped.push({ id: b.id, k: nn.k, cut: Math.round(cut * 100) / 100 });
+        continue;
+      }
+      clip = 'shrunk';
+      stats.shrunk += 1;
+    }
+    const near = mkNearest(cor, cx, cz);
+    const side = near ? near.side : mkSideOf(cor, nn.k, cx, cz);
+    const prof = cor.profile[Math.max(0, Math.min(cor.nodes - 1, Math.round(nn.k)))];
+    const area = Math.abs(mkArea2(outer)) / 2;
+    const form = mkBuildingForm(b, prof, area);
+    // A cut footprint keeps a flat roof: the pitched ones need the whole shape.
+    if (clip !== 'none') form.roof = 'flat';
+    const span = reach || { k0: nn.k, k1: nn.k };
+    out.push({
+      id: b.id,
+      kind: b.kind,
+      cls: form.cls,
+      outer,
+      holes,
+      tris,
+      area,
+      k: nn.k,
+      k0: Math.min(span.k0, nn.k),
+      k1: Math.max(span.k1, nn.k),
+      d: nn.d,
+      side,
+      profile: prof,
+      form,
+      clip,
+      cut: Math.round(cut * 100) / 100,
+      margin: c.margin,
+    });
+  }
+  stats.kept = out.length;
+  return { buildings: out, dropped };
+}
+
+/** Side of the road (normal of node k) on which (x, z) lies. */
+function mkSideOf(cor, k, x, z) {
+  const i = Math.max(0, Math.min(cor.nodes - 1, Math.round(k)));
+  const nx = -Math.sin(cor.a[i]);
+  const nz = Math.cos(cor.a[i]);
+  return (x - cor.x[i]) * nx + (z - cor.z[i]) * nz < 0 ? -1 : 1;
+}
+
+// --- side streets -------------------------------------------------------------------
+
+// Street classes drawn, and whether a ribbon of that class has lane markings.
+const MK_STREET_MARKED = Object.freeze({
+  motorway: true, trunk: true, primary: true, secondary: true, tertiary: true,
+  motorway_link: true, trunk_link: true, primary_link: true, secondary_link: true, tertiary_link: true,
+  unclassified: false, residential: false, living_street: false, service: false, road: false,
+});
+
+// Classes whose streets get sidewalks where they meet a kerbed road.
+const MK_STREET_WALKS = Object.freeze({
+  primary: true, secondary: true, tertiary: true, primary_link: true, secondary_link: true, tertiary_link: true,
+  unclassified: true, residential: true, living_street: true,
+});
+
+/** Polyline resampled so no step is longer than `step` (vertices kept). */
+function mkResample(pts, step) {
+  const out = [pts[0], pts[1]];
+  for (let i = 2; i < pts.length; i += 2) {
+    const ax = pts[i - 2];
+    const az = pts[i - 1];
+    const dx = pts[i] - ax;
+    const dz = pts[i + 1] - az;
+    const n = Math.max(1, Math.ceil(Math.hypot(dx, dz) / step));
+    for (let s = 1; s <= n; s++) out.push(ax + (dx * s) / n, az + (dz * s) / n);
+  }
+  return out;
+}
+
+/**
+ * Cross-sections of a ribbon of half-width hw (lateral offset `off`) along
+ * a centre line: { cx, cz, lx, lz, rx, rz, v } per sample, l on the left of
+ * the street's direction, v the arc length.
+ */
+function mkSections(pts, hw, off) {
+  const n = pts.length >> 1;
+  const out = [];
+  let v = 0;
+  for (let i = 0; i < n; i++) {
+    const p = i > 0 ? i - 1 : i;
+    const q = i < n - 1 ? i + 1 : i;
+    let tx = pts[2 * q] - pts[2 * p];
+    let tz = pts[2 * q + 1] - pts[2 * p + 1];
+    const l = Math.hypot(tx, tz) || 1;
+    tx /= l;
+    tz /= l;
+    // Right of the direction is (-tz, tx) in this frame (as a node normal).
+    const rx = -tz;
+    const rz = tx;
+    if (i > 0) v += Math.hypot(pts[2 * i] - pts[2 * i - 2], pts[2 * i + 1] - pts[2 * i - 1]);
+    const ox = pts[2 * i] + rx * off;
+    const oz = pts[2 * i + 1] + rz * off;
+    out.push({ cx: ox, cz: oz, lx: ox - rx * hw, lz: oz - rz * hw, rx: ox + rx * hw, rz: oz + rz * hw, v });
+  }
+  return out;
+}
+
+/** Margin of (x, z) beyond the carriageway edge (d - w), Infinity when far, and its road point. */
+function mkEdgeMargin(cor, x, z) {
+  const near = mkNearest(cor, x, z);
+  return near ? { m: near.d - near.w, near } : { m: Infinity, near: null };
+}
+
+/**
+ * Pieces of a ribbon that stay off the road. Sections whose centre is
+ * beyond the pavement are kept; a run of them ends where the ribbon meets
+ * the road: at the pavement's outer edge, or, where the street reaches the
+ * carriageway (a mouth), MK_LIMITS.mouthOverlap metres inside its edge. Each
+ * edge of the ribbon is cut where it crosses that line itself, so the end
+ * follows the road at any angle. Returns [{ left: [x, z, v, ...], right:
+ * [...], mouths: [{ end, side, k0, k1 }] }].
+ */
+function mkCutRibbon(cor, secs, allowMouth, blocked) {
+  const n = secs.length;
+  const cm = new Array(n);
+  const lm = new Array(n);
+  const rm = new Array(n);
+  const status = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const c = mkEdgeMargin(cor, secs[i].cx, secs[i].cz);
+    const outer = c.near ? c.near.outer : 0;
+    // O: the centre is beyond the pavement; C: on the carriageway; P between;
+    // X: on another street (sidewalks only).
+    status[i] = c.m < 0 ? 'C' : c.m >= outer ? 'O' : 'P';
+    if (status[i] === 'O' && blocked && blocked(secs[i].cx, secs[i].cz)) status[i] = 'X';
+    cm[i] = c;
+    lm[i] = mkEdgeMargin(cor, secs[i].lx, secs[i].lz);
+    rm[i] = mkEdgeMargin(cor, secs[i].rx, secs[i].rz);
+    // A kept section whose edge reaches into the pavement is narrowed to it
+    // (a street running close beside the road).
+    if (status[i] === 'O') {
+      for (const [m, ex, ez] of [[lm, 'lx', 'lz'], [rm, 'rx', 'rz']]) {
+        const e = m[i];
+        const cut = e.near ? e.near.outer : 0;
+        if (e.m < cut) {
+          const t = (c.m - cut) / (c.m - e.m);
+          secs[i] = Object.assign({}, secs[i]);
+          secs[i][ex] = secs[i].cx + t * (secs[i][ex] - secs[i].cx);
+          secs[i][ez] = secs[i].cz + t * (secs[i][ez] - secs[i].cz);
+          m[i] = { m: cut, near: e.near };
+        }
+      }
+    }
+  }
+  const pieces = [];
+  let i = 0;
+  while (i < n) {
+    if (status[i] !== 'O') {
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j + 1 < n && status[j + 1] === 'O') j++;
+    const piece = { left: [], right: [], mouths: [] };
+    const head = i > 0 ? mkCutEnd(cor, secs, cm, lm, rm, status, i, -1, allowMouth) : null;
+    const tail = j < n - 1 ? mkCutEnd(cor, secs, cm, lm, rm, status, j, 1, allowMouth) : null;
+    if (head) {
+      for (let s = head.left.length - 3; s >= 0; s -= 3) piece.left.push(head.left[s], head.left[s + 1], head.left[s + 2]);
+      for (let s = head.right.length - 3; s >= 0; s -= 3) piece.right.push(head.right[s], head.right[s + 1], head.right[s + 2]);
+      if (head.mouth) piece.mouths.push(Object.assign({ end: 'head' }, head.mouth));
+    }
+    for (let s = i; s <= j; s++) {
+      piece.left.push(secs[s].lx, secs[s].lz, secs[s].v);
+      piece.right.push(secs[s].rx, secs[s].rz, secs[s].v);
+    }
+    if (tail) {
+      for (let s = 0; s < tail.left.length; s += 3) piece.left.push(tail.left[s], tail.left[s + 1], tail.left[s + 2]);
+      for (let s = 0; s < tail.right.length; s += 3) piece.right.push(tail.right[s], tail.right[s + 1], tail.right[s + 2]);
+      if (tail.mouth) piece.mouths.push(Object.assign({ end: 'tail' }, tail.mouth));
+    }
+    if (piece.left.length >= 6 && piece.right.length >= 6) pieces.push(piece);
+    i = j + 1;
+  }
+  return pieces;
+}
+
+/**
+ * The end of a kept run at section `at` going `dir` (+1 forward, -1 back):
+ * points of each edge past `at` up to where that edge crosses the cut line,
+ * and the mouth if the street reaches the carriageway there.
+ */
+function mkCutEnd(cor, secs, cm, lm, rm, status, at, dir, allowMouth) {
+  const L = MK_LIMITS;
+  const n = secs.length;
+  // The inside run beyond `at`: is it a junction? (Not if it is another street.)
+  let mouth = false;
+  for (let s = at + dir; s >= 0 && s < n && status[s] !== 'O' && status[s] !== 'X'; s += dir) {
+    if (status[s] === 'C') {
+      mouth = true;
+      break;
+    }
+  }
+  mouth = mouth && allowMouth;
+  const res = { left: [], right: [], mouth: null };
+  // Another street beyond: the run simply ends at `at`.
+  if (at + dir >= 0 && at + dir < n && status[at + dir] === 'X') return res;
+  const edge = (pick, m) => {
+    const pts = [];
+    let crossed = false;
+    let prev = at;
+    for (let s = at + dir, guard = 0; s >= 0 && s < n && guard < 60; s += dir, guard++) {
+      const mp = m[prev];
+      const ms = m[s];
+      const cutP = mouth ? -L.mouthOverlap : mp.near ? mp.near.outer : 0;
+      const cutS = mouth ? -L.mouthOverlap : ms.near ? ms.near.outer : 0;
+      const fp = mp.m - cutP;
+      const fs = ms.m - cutS;
+      const P = pick(secs[prev]);
+      const S = pick(secs[s]);
+      if (fs < 0) {
+        const t = fp === Infinity ? 0.5 : fp <= 0 ? 0 : fp / (fp - fs);
+        pts.push(P[0] + t * (S[0] - P[0]), P[1] + t * (S[1] - P[1]), secs[prev].v + t * (secs[s].v - secs[prev].v));
+        crossed = true;
+        break;
+      }
+      pts.push(S[0], S[1], secs[s].v);
+      prev = s;
+    }
+    return crossed ? pts : [];
+  };
+  res.left = edge((c) => [c.lx, c.lz], lm);
+  res.right = edge((c) => [c.rx, c.rz], rm);
+  if (!res.left.length || !res.right.length) {
+    // An edge that never crossed: end both at the last kept section.
+    res.left = [];
+    res.right = [];
+    mouth = false;
+  }
+  if (mouth) {
+    // The kerb gap: where the street's edges cross the kerb line and the
+    // pavement's outer edge, on the side of the road it joins.
+    const ks = [];
+    let side = 0;
+    for (const pick of [(c) => [c.lx, c.lz], (c) => [c.rx, c.rz]]) {
+      for (let s = at; s >= 0 && s < n; s += dir) {
+        const P = pick(secs[s]);
+        const near = mkNearest(cor, P[0], P[1]);
+        if (!near) continue;
+        if (near.d - near.w <= near.outer + 0.5) {
+          ks.push(near.k);
+          if (!side) side = near.side;
+        }
+        if (near.d - near.w < 0) break;
+      }
+    }
+    const c0 = cm[at + dir] && cm[at + dir].near ? cm[at + dir].near : cm[at].near;
+    if (c0) side = c0.side;
+    if (ks.length && side) {
+      res.mouth = { side, k0: Math.min.apply(null, ks) - L.gapPad, k1: Math.max.apply(null, ks) + L.gapPad };
+    }
+  }
+  return res;
+}
+
+/** A network edge to draw: its resampled centre line and half-width, or null when out of range. */
+function mkStreetCandidate(cor, e) {
+  const L = MK_LIMITS;
+  if (!e || !Array.isArray(e.geom) || e.geom.length < 4 || !Object.prototype.hasOwnProperty.call(MK_STREET_MARKED, e.cls)) return null;
+  const pts0 = e.geom.map((v) => v / 10);
+  // Range: any vertex within streetRange of a node; nearest, first and last node.
+  let nk = null;
+  let k0 = Infinity;
+  let k1 = -Infinity;
+  for (let i = 0; i < pts0.length; i += 2) {
+    const n = mkNodeReach(cor, pts0[i], pts0[i + 1], L.streetRange);
+    if (!n) continue;
+    if (!nk || n.d < nk.d) nk = n;
+    k0 = Math.min(k0, n.k0);
+    k1 = Math.max(k1, n.k1);
+  }
+  if (!nk) return null;
+  const lanes = Math.max(1, (e.lanesF || 0) + (e.lanesB || 0));
+  const laneW = Number.isInteger(e.laneW) && e.laneW > 0 ? e.laneW / 10 : 3;
+  let hw = (lanes * laneW) / 2;
+  if (e.cls === 'service') hw = Math.min(hw, 2.5);
+  hw = Math.max(1.5, Math.min(9, hw));
+  return { e, pts: mkResample(pts0, L.streetStep), hw, k: nk.k, k0: Math.min(k0, nk.k), k1: Math.max(k1, nk.k) };
+}
+
+/** Grid of street centre segments: is (x, z) on a street's carriageway (other than `self`)? */
+function mkStreetGrid(cands) {
+  const cell = 16;
+  const grid = new Map();
+  cands.forEach((c, ci) => {
+    const p = c.pts;
+    for (let i = 0; i + 3 < p.length; i += 2) {
+      const r = c.hw + 0.5;
+      const x0 = Math.floor((Math.min(p[i], p[i + 2]) - r) / cell);
+      const x1 = Math.floor((Math.max(p[i], p[i + 2]) + r) / cell);
+      const z0 = Math.floor((Math.min(p[i + 1], p[i + 3]) - r) / cell);
+      const z1 = Math.floor((Math.max(p[i + 1], p[i + 3]) + r) / cell);
+      for (let a = x0; a <= x1; a++) {
+        for (let b = z0; b <= z1; b++) {
+          const key = mkKey(a, b);
+          let list = grid.get(key);
+          if (!list) grid.set(key, (list = []));
+          list.push(ci, i);
+        }
+      }
+    }
+  });
+  return (x, z, self) => {
+    const list = grid.get(mkKey(Math.floor(x / cell), Math.floor(z / cell)));
+    if (!list) return false;
+    for (let n = 0; n < list.length; n += 2) {
+      const c = cands[list[n]];
+      if (c === self) continue;
+      const p = c.pts;
+      const i = list[n + 1];
+      const dx = p[i + 2] - p[i];
+      const dz = p[i + 3] - p[i + 1];
+      const l2 = dx * dx + dz * dz;
+      let u = l2 > 0 ? ((x - p[i]) * dx + (z - p[i + 1]) * dz) / l2 : 0;
+      u = u < 0 ? 0 : u > 1 ? 1 : u;
+      if (Math.hypot(p[i] + u * dx - x, p[i + 1] + u * dz - z) < c.hw + 0.25) return true;
+    }
+    return false;
+  };
+}
+
+/** Ribbon pieces of one network edge (and its sidewalks). */
+function mkPlanStreet(cor, cand, onStreet, stats) {
+  const L = MK_LIMITS;
+  const e = cand.e;
+  const hw = cand.hw;
+  const secs = mkSections(cand.pts, hw, 0);
+  const pieces = mkCutRibbon(cor, secs, true, null);
+  if (!pieces.length) return null;
+  const marked = !!MK_STREET_MARKED[e.cls] && (e.oneway || (e.lanesF || 0) === (e.lanesB || 0));
+  const lanes = Math.max(1, (e.lanesF || 0) + (e.lanesB || 0));
+  const st = {
+    id: e.id,
+    cls: e.cls,
+    name: e.name || null,
+    hw,
+    lanes,
+    oneway: !!e.oneway,
+    marked,
+    pieces,
+    walks: [],
+    k: cand.k,
+    k0: cand.k0,
+    k1: cand.k1,
+  };
+  for (const p of pieces) stats.mouths += p.mouths.length;
+  // Sidewalks beside streets that meet a kerbed road, cut where they cross
+  // another street.
+  if (MK_STREET_WALKS[e.cls]) {
+    const kerbed = pieces.some((p) => p.mouths.length) || cor.outer[Math.max(0, Math.min(cor.nodes - 1, Math.round(cand.k)))] > 0;
+    if (kerbed) {
+      const blocked = (x, z) => onStreet(x, z, cand);
+      for (const off of [-1, 1]) {
+        const ws = mkSections(cand.pts, L.sideWalk / 2, off * (hw + L.sideWalk / 2));
+        const wp = mkCutRibbon(cor, ws, false, blocked);
+        for (const p of wp) st.walks.push({ side: off, left: p.left, right: p.right });
+      }
+    }
+  }
+  return st;
+}
+
+// --- the plan ---------------------------------------------------------------------
+
+/**
+ * Plan the map scenery of a decoded world pack (pack.js decodeWorldPack's
+ * `world`) along corridor `cor` (mkCorridor).
+ *
+ * opts: { skipEdges: Set or array of edge ids the road follows, chunkNodes }
+ * Returns { version, buildings, streets, gaps: { left: [[k0, k1]], right },
+ * chunks: Map(c -> { buildings: [index], streets: [index], k1 }), chunkNodes,
+ * dropped, stats }. Buildings and streets carry k (nearest node), k0 and k1
+ * (first and last node within range); a chunk holds what k0 puts in it and
+ * k1 is the last node any of it is in range of.
+ */
+function mkPlanMap(world, cor, opts) {
+  const o = opts || {};
+  const chunkNodes = Number.isInteger(o.chunkNodes) && o.chunkNodes > 0 ? o.chunkNodes : 16;
+  const skip = o.skipEdges instanceof Set ? o.skipEdges : new Set(o.skipEdges || []);
+  const stats = { near: 0, kept: 0, shrunk: 0, dropped: 0, droppedCourtyard: 0, streets: 0, pieces: 0, walks: 0, mouths: 0, violations: 0 };
+  const areas = world && world.areas ? world.areas : { buildings: [] };
+  const network = world && world.network ? world.network : { edges: [] };
+  const pb = mkPlanBuildings(cor, areas.buildings || [], o, stats);
+  const streets = [];
+  const cands = [];
+  for (const e of network.edges || []) {
+    if (!e || skip.has(e.id)) continue;
+    const cand = mkStreetCandidate(cor, e);
+    if (cand) cands.push(cand);
+  }
+  const onStreet = mkStreetGrid(cands);
+  for (const cand of cands) {
+    const st = mkPlanStreet(cor, cand, onStreet, stats);
+    if (!st) continue;
+    streets.push(st);
+    stats.pieces += st.pieces.length;
+    stats.walks += st.walks.length;
+  }
+  stats.streets = streets.length;
+  // Kerb gaps per side, merged.
+  const gaps = { left: [], right: [] };
+  for (const st of streets) {
+    for (const p of st.pieces) {
+      for (const m of p.mouths) (m.side > 0 ? gaps.right : gaps.left).push([m.k0, m.k1]);
+    }
+  }
+  for (const side of ['left', 'right']) gaps[side] = mkMerge(gaps[side]);
+  // Chunks: a building or a street joins the chunk of the first node that
+  // comes within range of it, and the chunk is kept until the last such node
+  // (k1, the latest of its members) has been passed.
+  const chunks = new Map();
+  const add = (item, key, idx) => {
+    const c = Math.max(0, Math.floor(item.k0 / chunkNodes));
+    let rec = chunks.get(c);
+    if (!rec) chunks.set(c, (rec = { buildings: [], streets: [], k1: c * chunkNodes }));
+    rec[key].push(idx);
+    if (item.k1 > rec.k1) rec.k1 = item.k1;
+  };
+  pb.buildings.forEach((b, idx) => add(b, 'buildings', idx));
+  streets.forEach((st, idx) => add(st, 'streets', idx));
+  // The independent check: every kept footprint clears the road.
+  for (const b of pb.buildings) {
+    const c = mkClearance(cor, b.outer);
+    if (c.margin < -1e-3) stats.violations += 1;
+  }
+  return { version: MK_PLAN_VERSION, buildings: pb.buildings, streets, gaps, chunks, chunkNodes, dropped: pb.dropped, stats };
+}
+
+/** Merge overlapping [k0, k1] intervals. */
+function mkMerge(list) {
+  const s = list.slice().sort((a, b) => a[0] - b[0]);
+  const out = [];
+  for (const iv of s) {
+    const last = out[out.length - 1];
+    if (last && iv[0] <= last[1]) last[1] = Math.max(last[1], iv[1]);
+    else out.push([iv[0], iv[1]]);
+  }
+  return out;
+}
+
+/** True when fractional node k lies in one of the merged gaps. */
+function mkInGap(list, k) {
+  let lo = 0;
+  let hi = list.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (list[mid][1] < k) lo = mid + 1;
+    else if (list[mid][0] > k) hi = mid - 1;
+    else return true;
+  }
+  return false;
+}
+
+
+/* --- mesh.js --- */
+// Map scenery meshes (worlds-plan.md §4.8, WP16): vertex arrays for the
+// buildings, side streets and their sidewalks that mkPlanMap (plan.js) lays
+// out. Pure, so Node tests can check winding, normals and heights.
+//
+// Buildings are extruded from their footprints: a plinth, one wall band per
+// storey (so a storey maps exactly one band of the facade atlas), and a flat,
+// gabled or hipped roof. One material serves buildings and sidewalks: a
+// Lambert with vertex colours, the facade atlas as `map` and its lit-window
+// twin as `emissiveMap`. MK_ATLAS is the atlas layout both this file and the
+// painter (src/world/scenery/atlas.js) follow: horizontal bands one storey
+// high, repeating along u (the texture wraps in u, never in v), so u runs
+// with the wall in metres / MK_ATLAS.repeat and v stays inside a band.
+// Surfaces that only need a colour sample the white band.
+//
+// Streets go in the engine's road material, with the uv and laneParam
+// attributes its marking shader reads (hwkit.js does the same): marked
+// streets carry their half-width, lane count and divider, unmarked ones a
+// half-width so large that no line falls on them.
+//
+// Import-free (bundled into static/js/world.js): MK_ / mk names.
+const MK_ATLAS = Object.freeze({
+  width: 512,
+  height: 1024,
+  // One band per storey, 64 px with 4 px gutters above and below.
+  band: 64,
+  gutter: 4,
+  // Metres of wall per repeat of the atlas in u (four 3 m bays).
+  repeat: 12,
+  bays: 4,
+  bands: Object.freeze({
+    plasterA: 0,
+    plasterB: 1,
+    oldTown: 2,
+    brick: 3,
+    shop: 4,
+    office: 5,
+    industrial: 6,
+    house: 7,
+    door: 8,
+    plain: 9,
+    tiles: 10,
+    white: 11,
+    church: 12,
+    garage: 13,
+  }),
+});
+
+/** v range [bottom, top] of atlas band `i` (three.js flips canvas rows: v = 1 is row 0). */
+function mkBandV(i) {
+  const A = MK_ATLAS;
+  const top = i * A.band + A.gutter;
+  const bottom = (i + 1) * A.band - A.gutter;
+  return [1 - bottom / A.height, 1 - top / A.height];
+}
+
+// Linear vertex colours (the material multiplies them with the atlas).
+const MK_FACADES = Object.freeze([
+  [1.0, 0.95, 0.84],
+  [1.0, 0.92, 0.72],
+  [0.98, 0.84, 0.74],
+  [0.86, 0.92, 0.8],
+  [0.84, 0.88, 0.94],
+  [0.95, 0.95, 0.93],
+  [0.82, 0.8, 0.78],
+  [0.96, 0.82, 0.6],
+]);
+const MK_ROOFS_FLAT = Object.freeze([[0.36, 0.36, 0.35], [0.44, 0.43, 0.41], [0.3, 0.31, 0.32]]);
+const MK_ROOFS_TILE = Object.freeze([[0.62, 0.3, 0.22], [0.52, 0.26, 0.2], [0.42, 0.4, 0.42]]);
+const MK_COLOURS = Object.freeze({
+  plinth: Object.freeze([0.5, 0.48, 0.46]),
+  paving: Object.freeze([0.42, 0.42, 0.4]),
+  kerb: Object.freeze([0.62, 0.62, 0.6]),
+  skirt: Object.freeze([0.3, 0.29, 0.27]),
+  industrial: Object.freeze([0.78, 0.8, 0.82]),
+});
+
+// The engine's sun stands overhead (its directional light shines straight
+// down), so a wall sees only the ambient and hemisphere lights, about a third
+// of what a roof gets. Wall colours carry this gain, so facades read as lit
+// plaster beside the engine's own scenery; the map layer fades it out with
+// the sun (build-buildings.js updateLight), as headlights need no gain.
+const MK_WALL_GAIN = 2;
+
+function mkGain(c) {
+  return [c[0] * MK_WALL_GAIN, c[1] * MK_WALL_GAIN, c[2] * MK_WALL_GAIN];
+}
+
+/** Bands of a building's ground floor and upper storeys, and its colours. */
+function mkBuildingStyle(b) {
+  const B = MK_ATLAS.bands;
+  const h = b.form.hash;
+  const cls = b.form.cls;
+  const pick = (list, salt) => list[((h >>> salt) % list.length + list.length) % list.length];
+  let upper = pick([B.plasterA, B.plasterB, B.oldTown, B.plasterA, B.brick], 3);
+  let ground = upper;
+  let colour = pick(MK_FACADES, 7);
+  if (cls === 'house') {
+    upper = B.house;
+    ground = B.house;
+  } else if (cls === 'small') {
+    upper = B.garage;
+    ground = B.garage;
+    colour = pick([[0.78, 0.77, 0.75], [0.7, 0.68, 0.66], [0.85, 0.83, 0.8]], 7);
+  } else if (cls === 'industrial' || cls === 'parking') {
+    upper = B.industrial;
+    ground = B.industrial;
+    colour = MK_COLOURS.industrial;
+  } else if (cls === 'office') {
+    upper = B.office;
+    ground = B.shop;
+    colour = pick([[0.85, 0.87, 0.9], [0.92, 0.92, 0.9]], 7);
+  } else if (cls === 'church') {
+    upper = B.church;
+    ground = B.church;
+    colour = pick([[0.95, 0.93, 0.86], [0.92, 0.88, 0.8]], 7);
+  } else if (cls === 'civic') {
+    upper = pick([B.plasterA, B.office, B.brick], 3);
+    ground = B.door;
+  } else {
+    // Blocks and shops: shops at street level in town, a front door elsewhere.
+    ground = cls === 'shop' || (b.profile === 'urban' && ((h >>> 11) % 3) !== 0) ? B.shop : B.door;
+  }
+  return { upper, ground, colour, roofFlat: pick(MK_ROOFS_FLAT, 13), roofTile: pick(MK_ROOFS_TILE, 17), u0: ((h >>> 5) % 97) / 97 };
+}
+
+// --- array helpers ------------------------------------------------------------------
+
+/** Empty arrays for one mesh. */
+function mkArrays() {
+  return { positions: [], normals: [], colours: [], uvs: [], indices: [] };
+}
+
+function mkVert(out, x, y, z, n, c, u, v) {
+  out.positions.push(x, y, z);
+  out.normals.push(n[0], n[1], n[2]);
+  out.colours.push(c[0], c[1], c[2]);
+  out.uvs.push(u, v);
+  return out.positions.length / 3 - 1;
+}
+
+/** Triangle (a, b, c) wound to face normal n. */
+function mkTri(out, a, b, c, n) {
+  const p = out.positions;
+  const ux = p[3 * b] - p[3 * a];
+  const uy = p[3 * b + 1] - p[3 * a + 1];
+  const uz = p[3 * b + 2] - p[3 * a + 2];
+  const vx = p[3 * c] - p[3 * a];
+  const vy = p[3 * c + 1] - p[3 * a + 1];
+  const vz = p[3 * c + 2] - p[3 * a + 2];
+  const cx = uy * vz - uz * vy;
+  const cy = uz * vx - ux * vz;
+  const cz = ux * vy - uy * vx;
+  if (cx * n[0] + cy * n[1] + cz * n[2] < 0) out.indices.push(a, c, b);
+  else out.indices.push(a, b, c);
+}
+
+function mkQuad(out, a, b, c, d, n) {
+  mkTri(out, a, b, c, n);
+  mkTri(out, a, c, d, n);
+}
+
+function mkRingArea2(r) {
+  const n = r.length >> 1;
+  let s = 0;
+  for (let i = 0; i < n; i++) {
+    const j = i + 1 === n ? 0 : i + 1;
+    s += r[2 * i + 1] * r[2 * j] - r[2 * i] * r[2 * j + 1];
+  }
+  return s;
+}
+
+// --- buildings ----------------------------------------------------------------------
+
+/**
+ * Walls of one ring. `facing` +1 for an outer ring (walls face away from
+ * its inside), -1 for a courtyard (walls face into it).
+ */
+function mkWalls(out, ring, facing, bands, ox, oz, u0, colour) {
+  const n = ring.length >> 1;
+  const away = mkRingArea2(ring) < 0 ? 1 : -1;
+  let s = u0 * MK_ATLAS.repeat;
+  for (let i = 0; i < n; i++) {
+    const j = i + 1 === n ? 0 : i + 1;
+    const ax = ring[2 * i] - ox;
+    const az = ring[2 * i + 1] - oz;
+    const bx = ring[2 * j] - ox;
+    const bz = ring[2 * j + 1] - oz;
+    const dx = bx - ax;
+    const dz = bz - az;
+    const len = Math.hypot(dx, dz);
+    if (len < 1e-3) continue;
+    // Away from the ring's inside: (dz, -dx) for a clockwise (up-area < 0) ring.
+    const sg = away * facing;
+    const nrm = [(sg * dz) / len, 0, (-sg * dx) / len];
+    const ua = s / MK_ATLAS.repeat;
+    const ub = (s + len) / MK_ATLAS.repeat;
+    for (const band of bands) {
+      const v = mkBandV(band.band);
+      const c = mkGain(band.colour || colour);
+      const a0 = mkVert(out, ax, band.y0, az, nrm, c, ua, v[0]);
+      const b0 = mkVert(out, bx, band.y0, bz, nrm, c, ub, v[0]);
+      const b1 = mkVert(out, bx, band.y1, bz, nrm, c, ub, v[1]);
+      const a1 = mkVert(out, ax, band.y1, az, nrm, c, ua, v[1]);
+      mkQuad(out, a0, b0, b1, a1, nrm);
+    }
+    s += len;
+  }
+}
+
+/** Oriented box of a ring: { cx, cz, ux, uz, hl, hs, fill } (u the long axis). */
+function mkObb(ring) {
+  const n = ring.length >> 1;
+  let best = null;
+  for (let i = 0; i < n; i++) {
+    const j = i + 1 === n ? 0 : i + 1;
+    let ux = ring[2 * j] - ring[2 * i];
+    let uz = ring[2 * j + 1] - ring[2 * i + 1];
+    const l = Math.hypot(ux, uz);
+    if (l < 1e-6) continue;
+    ux /= l;
+    uz /= l;
+    let a0 = Infinity;
+    let a1 = -Infinity;
+    let b0 = Infinity;
+    let b1 = -Infinity;
+    for (let k = 0; k < n; k++) {
+      const a = ring[2 * k] * ux + ring[2 * k + 1] * uz;
+      const b = -ring[2 * k] * uz + ring[2 * k + 1] * ux;
+      if (a < a0) a0 = a;
+      if (a > a1) a1 = a;
+      if (b < b0) b0 = b;
+      if (b > b1) b1 = b;
+    }
+    const area = (a1 - a0) * (b1 - b0);
+    if (!best || area < best.area) best = { area, ux, uz, a0, a1, b0, b1 };
+  }
+  if (!best) return null;
+  let { ux, uz } = best;
+  let hl = (best.a1 - best.a0) / 2;
+  let hs = (best.b1 - best.b0) / 2;
+  const ca = (best.a0 + best.a1) / 2;
+  const cb = (best.b0 + best.b1) / 2;
+  const cx = ca * ux - cb * uz;
+  const cz = ca * uz + cb * ux;
+  if (hs > hl) {
+    // Long axis first.
+    const t = hl;
+    hl = hs;
+    hs = t;
+    const nux = -uz;
+    const nuz = ux;
+    ux = nux;
+    uz = nuz;
+  }
+  const fill = best.area > 0 ? Math.abs(mkRingArea2(ring)) / 2 / best.area : 0;
+  return { cx, cz, ux, uz, hl, hs, fill };
+}
+
+/** Pitched roof on the footprint's oriented box, or false when it is not box-like. */
+function mkPitchedRoof(out, b, kind, eave, ox, oz, style, gableColour) {
+  const box = mkObb(b.outer);
+  if (!box || box.fill < 0.85 || box.hs * 2 > 22 || box.hs < 1.5 || (b.outer.length >> 1) > 12) return false;
+  const church = b.form.cls === 'church';
+  const pitch = church ? 0.95 : 0.75;
+  const rise = Math.min(church ? 15 : 7, box.hs * Math.tan(pitch));
+  const over = 0.3;
+  const hl = box.hl + over;
+  const hs = box.hs + over;
+  const P = (a, c, y) => [box.cx + a * box.ux - c * box.uz - ox, y, box.cz + a * box.uz + c * box.ux - oz];
+  const eaveY = eave - over * Math.tan(pitch);
+  const ridgeY = eave + rise;
+  const A = P(-hl, -hs, eaveY);
+  const B = P(hl, -hs, eaveY);
+  const C = P(hl, hs, eaveY);
+  const D = P(-hl, hs, eaveY);
+  // A hipped roof's ridge stops short of the ends; a gabled one runs out over
+  // the gable walls with the eaves.
+  const hip = kind === 'hipped' ? Math.min(box.hs, box.hl * 0.999) : 0;
+  const ridgeEnd = hip > 0 ? box.hl - hip : hl;
+  const R0 = P(-ridgeEnd, 0, ridgeY);
+  const R1 = P(ridgeEnd, 0, ridgeY);
+  const tv = mkBandV(MK_ATLAS.bands.tiles);
+  const face = (pts, uvs, colour, band) => {
+    // Normal from the first three points, turned up (roofs) or out (gables).
+    const [p0, p1, p2] = pts;
+    const u = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+    const v = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+    let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+    const l = Math.hypot(n[0], n[1], n[2]) || 1;
+    n = [n[0] / l, n[1] / l, n[2] / l];
+    // Outward: away from the box centre (and up for a slope).
+    const mx = pts.reduce((s, p) => s + p[0], 0) / pts.length - (box.cx - ox);
+    const mz = pts.reduce((s, p) => s + p[2], 0) / pts.length - (box.cz - oz);
+    if (n[0] * mx + n[2] * mz < 0 || (band === 'roof' && n[1] < 0)) n = [-n[0], -n[1], -n[2]];
+    const idx = pts.map((p, i) => mkVert(out, p[0], p[1], p[2], n, colour, uvs[i][0], uvs[i][1]));
+    for (let i = 1; i < idx.length - 1; i++) mkTri(out, idx[0], idx[i], idx[i + 1], n);
+  };
+  const ru = (a) => (a + hl) / 6;
+  const lo = tv[0];
+  const hi = tv[1];
+  // Slopes (v from the eave to the ridge inside the tile band).
+  face([A, B, R1, R0], [[ru(-hl), lo], [ru(hl), lo], [ru(ridgeEnd), hi], [ru(-ridgeEnd), hi]], style.roofTile, 'roof');
+  face([C, D, R0, R1], [[ru(hl), lo], [ru(-hl), lo], [ru(-ridgeEnd), hi], [ru(ridgeEnd), hi]], style.roofTile, 'roof');
+  if (hip > 0) {
+    face([B, C, R1], [[0, lo], [(2 * hs) / 6, lo], [hs / 6, hi]], style.roofTile, 'roof');
+    face([D, A, R0], [[0, lo], [(2 * hs) / 6, lo], [hs / 6, hi]], style.roofTile, 'roof');
+  } else {
+    // Gable walls in the end walls' plane: plain plaster from the eave to the ridge.
+    const wv = mkBandV(MK_ATLAS.bands.plain);
+    const gu = [[0, wv[0]], [(2 * box.hs) / MK_ATLAS.repeat, wv[0]], [box.hs / MK_ATLAS.repeat, wv[1]]];
+    face([P(box.hl, -box.hs, eave), P(box.hl, box.hs, eave), P(box.hl, 0, ridgeY)], gu, mkGain(gableColour), 'wall');
+    face([P(-box.hl, box.hs, eave), P(-box.hl, -box.hs, eave), P(-box.hl, 0, ridgeY)], gu, mkGain(gableColour), 'wall');
+  }
+  return true;
+}
+
+/**
+ * Append one building to `out`.
+ * b: a plan building (plan.js); ground: { base, low } — the ground under its
+ * footprint (highest and lowest point, m); opts: { originX, originZ }.
+ * Returns the number of triangles added.
+ */
+function mkBuildingArrays(out, b, ground, opts) {
+  const o = opts || {};
+  const ox = o.originX || 0;
+  const oz = o.originZ || 0;
+  const tri0 = out.indices.length;
+  const style = mkBuildingStyle(b);
+  const base = ground.base;
+  const low = Math.min(ground.low, base);
+  const top = base + b.form.height;
+  const plinthTop = base + 0.3;
+  const storeys = Math.max(1, b.form.storeys);
+  const fh = (top - plinthTop) / storeys;
+  const bands = [{ band: MK_ATLAS.bands.plain, y0: low - 0.6, y1: plinthTop, colour: MK_COLOURS.plinth }];
+  for (let s = 0; s < storeys; s++) {
+    bands.push({ band: s === 0 ? style.ground : style.upper, y0: plinthTop + s * fh, y1: plinthTop + (s + 1) * fh });
+  }
+  mkWalls(out, b.outer, 1, bands, ox, oz, style.u0, style.colour);
+  for (const h of b.holes || []) mkWalls(out, h, -1, bands, ox, oz, style.u0, style.colour);
+  let pitched = false;
+  if (b.form.roof === 'gabled' || b.form.roof === 'hipped') {
+    pitched = mkPitchedRoof(out, b, b.form.roof, top, ox, oz, style, style.colour);
+  }
+  // Flat roof (or the ceiling under a pitched one, unseen): the footprint's triangles.
+  if (!pitched) {
+    const wv = mkBandV(MK_ATLAS.bands.white);
+    const up = [0, 1, 0];
+    const t = b.tris;
+    for (let i = 0; i + 5 < t.length; i += 6) {
+      const a = mkVert(out, t[i] - ox, top, t[i + 1] - oz, up, style.roofFlat, 0.5, (wv[0] + wv[1]) / 2);
+      const c = mkVert(out, t[i + 2] - ox, top, t[i + 3] - oz, up, style.roofFlat, 0.5, (wv[0] + wv[1]) / 2);
+      const d = mkVert(out, t[i + 4] - ox, top, t[i + 5] - oz, up, style.roofFlat, 0.5, (wv[0] + wv[1]) / 2);
+      mkTri(out, a, c, d, up);
+    }
+  }
+  return (out.indices.length - tri0) / 3;
+}
+
+// --- streets ------------------------------------------------------------------------
+
+/** laneParam of an unmarked ribbon (as hwkit.js HK_PLAIN): no line lands on u 0.3-0.4. */
+const MK_PLAIN = Object.freeze([100, 1, 0]);
+
+/** Empty arrays for a road-material mesh. */
+function mkRoadArrays() {
+  return { positions: [], normals: [], uvs: [], lanes: [], indices: [] };
+}
+
+/**
+ * Pairs of left / right points of a ribbon whose edges were cut separately:
+ * index i of each edge, the last point repeated once an edge has ended.
+ */
+function mkPairs(left, right) {
+  const nl = left.length / 3;
+  const nr = right.length / 3;
+  const n = Math.max(nl, nr);
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const a = Math.min(i, nl - 1);
+    const b = Math.min(i, nr - 1);
+    out.push([left[3 * a], left[3 * a + 1], left[3 * a + 2], right[3 * b], right[3 * b + 1], right[3 * b + 2]]);
+  }
+  return out;
+}
+
+/**
+ * Append one street to `road` (engine road material): every piece's ribbon.
+ * heightAt(x, z) gives the surface height there (m). Returns triangles added.
+ */
+function mkStreetArrays(road, st, heightAt, opts) {
+  const o = opts || {};
+  const ox = o.originX || 0;
+  const oz = o.originZ || 0;
+  const tri0 = road.indices.length;
+  let lp = MK_PLAIN;
+  if (st.marked) {
+    const total = Math.max(1, st.lanes);
+    lp = [st.hw, total, st.oneway ? -1 : 0];
+  }
+  for (const p of st.pieces) {
+    const pairs = mkPairs(p.left, p.right);
+    const base = road.positions.length / 3;
+    for (const q of pairs) {
+      const yl = heightAt(q[0], q[1]);
+      const yr = heightAt(q[3], q[4]);
+      road.positions.push(q[0] - ox, yl, q[1] - oz, q[3] - ox, yr, q[4] - oz);
+      road.normals.push(0, 1, 0, 0, 1, 0);
+      // 16 v per 100 m, as the engine's ribbon (its dashes repeat every 2 v).
+      const vl = q[2] * 0.16;
+      const vr = q[5] * 0.16;
+      if (st.marked) road.uvs.push(0, vl, 1, vr);
+      else road.uvs.push(0.3, vl, 0.4, vr);
+      road.lanes.push(lp[0], lp[1], lp[2], lp[0], lp[1], lp[2]);
+    }
+    for (let i = 0; i + 1 < pairs.length; i++) {
+      const a = base + 2 * i;
+      mkRoadQuad(road, a, a + 1, a + 3, a + 2);
+    }
+  }
+  return (road.indices.length - tri0) / 3;
+}
+
+/** Quad facing up, skipping triangles with no area (cut ends). */
+function mkRoadQuad(r, a, b, c, d) {
+  for (const t of [[a, b, c], [a, c, d]]) {
+    const p = r.positions;
+    const ux = p[3 * t[1]] - p[3 * t[0]];
+    const uz = p[3 * t[1] + 2] - p[3 * t[0] + 2];
+    const vx = p[3 * t[2]] - p[3 * t[0]];
+    const vz = p[3 * t[2] + 2] - p[3 * t[0] + 2];
+    const cy = uz * vx - ux * vz;
+    if (Math.abs(cy) < 1e-6) continue;
+    if (cy < 0) r.indices.push(t[0], t[2], t[1]);
+    else r.indices.push(t[0], t[1], t[2]);
+  }
+}
+
+/**
+ * Append the sidewalks of one street to `out` (the building material): a
+ * paved top MK kerb height above the street, a kerb face toward the street
+ * and a skirt on the outside. Returns triangles added.
+ */
+function mkWalkArrays(out, st, heightAt, opts, kerb) {
+  const o = opts || {};
+  const ox = o.originX || 0;
+  const oz = o.originZ || 0;
+  const tri0 = out.indices.length;
+  const h = typeof kerb === 'number' ? kerb : 0.1;
+  const wv = mkBandV(MK_ATLAS.bands.white);
+  const vm = (wv[0] + wv[1]) / 2;
+  for (const w of st.walks) {
+    const pairs = mkPairs(w.left, w.right);
+    if (pairs.length < 2) continue;
+    // The street lies on the walk's right when it is on the street's left.
+    const innerIsRight = w.side < 0;
+    const P = pairs.map((q) => {
+      const yl = heightAt(q[0], q[1]);
+      const yr = heightAt(q[3], q[4]);
+      return { lx: q[0] - ox, lz: q[1] - oz, ly: yl, rx: q[3] - ox, rz: q[4] - oz, ry: yr };
+    });
+    for (let i = 0; i + 1 < P.length; i++) {
+      const a = P[i];
+      const b = P[i + 1];
+      // Top.
+      const up = [0, 1, 0];
+      const t0 = mkVert(out, a.lx, a.ly + h, a.lz, up, MK_COLOURS.paving, 0.5, vm);
+      const t1 = mkVert(out, a.rx, a.ry + h, a.rz, up, MK_COLOURS.paving, 0.5, vm);
+      const t2 = mkVert(out, b.rx, b.ry + h, b.rz, up, MK_COLOURS.paving, 0.5, vm);
+      const t3 = mkVert(out, b.lx, b.ly + h, b.lz, up, MK_COLOURS.paving, 0.5, vm);
+      mkWalkQuad(out, t0, t1, t2, t3, up);
+      // Side faces: kerb toward the street, skirt outside.
+      for (const inner of [true, false]) {
+        const right = inner === innerIsRight;
+        const ax = right ? a.rx : a.lx;
+        const az = right ? a.rz : a.lz;
+        const ay = right ? a.ry : a.ly;
+        const bx = right ? b.rx : b.lx;
+        const bz = right ? b.rz : b.lz;
+        const by = right ? b.ry : b.ly;
+        // Normal: away from the walk's other edge.
+        const cx = right ? a.lx : a.rx;
+        const cz = right ? a.lz : a.rz;
+        let nx = ax - cx;
+        let nz = az - cz;
+        const l = Math.hypot(nx, nz) || 1;
+        const n = [nx / l, 0, nz / l];
+        const colour = inner ? MK_COLOURS.kerb : MK_COLOURS.skirt;
+        const foot = inner ? -0.02 : -0.3;
+        const s0 = mkVert(out, ax, ay + foot, az, n, colour, 0.5, vm);
+        const s1 = mkVert(out, bx, by + foot, bz, n, colour, 0.5, vm);
+        const s2 = mkVert(out, bx, by + h, bz, n, colour, 0.5, vm);
+        const s3 = mkVert(out, ax, ay + h, az, n, colour, 0.5, vm);
+        mkWalkQuad(out, s0, s1, s2, s3, n);
+      }
+    }
+  }
+  return (out.indices.length - tri0) / 3;
+}
+
+/** Quad wound to face n, skipping degenerate triangles. */
+function mkWalkQuad(out, a, b, c, d, n) {
+  for (const t of [[a, b, c], [a, c, d]]) {
+    const p = out.positions;
+    const ux = p[3 * t[1]] - p[3 * t[0]];
+    const uy = p[3 * t[1] + 1] - p[3 * t[0] + 1];
+    const uz = p[3 * t[1] + 2] - p[3 * t[0] + 2];
+    const vx = p[3 * t[2]] - p[3 * t[0]];
+    const vy = p[3 * t[2] + 1] - p[3 * t[0] + 1];
+    const vz = p[3 * t[2] + 2] - p[3 * t[0] + 2];
+    const cx = uy * vz - uz * vy;
+    const cy = uz * vx - ux * vz;
+    const cz = ux * vy - uy * vx;
+    if (Math.hypot(cx, cy, cz) < 1e-6) continue;
+    mkTri(out, t[0], t[1], t[2], n);
+  }
 }
 
 
@@ -2323,14 +4324,15 @@ const WORLD_KIND_LABELS = {
  * Terrain profile per kind (packages/world-plan/src/terrain.js). Rural keeps
  * the topography the player picked; a guided road cannot steer round hills or
  * water, so every guided kind gets ground with no water and grades under 8%.
- * Urban and map worlds may move to a flatter profile once buildings arrive.
+ * Map worlds stand on level ground (WP16): OpenStreetMap has no elevation,
+ * and their buildings and side streets sit on the ground beside the road.
  */
 const WORLD_KIND_TERRAIN = {
   rural: null,
   highway: 'gentle',
   suburban: 'gentle',
   urban: 'gentle',
-  map: 'gentle',
+  map: 'flat',
   test: 'gentle',
 };
 
@@ -3032,13 +5034,16 @@ class WorldStore {
  * Codes: fetch_failed, hash_mismatch, bad_json, bad_format,
  * unsupported_version, bad_chain, bad_content.
  *
- * network.json and areas.json are not fetched: nothing reads them yet. The
- * map scenery (WP16) checks them against the manifest verified here.
+ * The pack's data, network.json and areas.json (WP16), come in the same
+ * fetch and are checked against the manifest verified here (pack.js
+ * decodeWorldPack, which re-checks the pack id): the map scenery stands its
+ * buildings and side streets from them. They fail closed like the rest.
  *
  * Bundled into world.js in one scope with registry.js (checkSegments,
  * checkPose, WORLD_LIMITS, worldLaneWidth, expandWorldSegments) and the
  * world-plan modules; top-level names are prefixed LD_ / ld.
  */
+
 
 
 
@@ -3052,6 +5057,12 @@ const LD_FORMAT_VERSION = 1;
 
 /** Pack files the loader checks besides the manifest (the licence travels with the data). */
 const LD_PACK_FILES = ['LICENSE', 'NOTICE.md'];
+
+/** The pack's data, for the map scenery (WP16): fetched last, checked after the chain. */
+const LD_DATA_FILES = ['network.json', 'areas.json'];
+
+/** decodeWorldPack codes as the loader reports them. */
+const LD_PACK_CODES = { missing_file: 'fetch_failed', pinned_mismatch: 'hash_mismatch' };
 
 /** Highest steer quantisation step a corridor may use (corridor/steer.js uses 1e4). */
 const LD_MAX_QUANT = 1e6;
@@ -3088,7 +5099,21 @@ function ldUrls(name, pin, base) {
     'manifest.json': worldDir + 'manifest.json',
   };
   for (const f of LD_PACK_FILES) urls[f] = worldDir + f;
+  for (const f of LD_DATA_FILES) urls[f] = worldDir + f;
   return urls;
+}
+
+/**
+ * Decode the pack's data against the manifest the chain check accepted
+ * (texts holds every pack file). { ok: true, world } or a failure.
+ */
+function ldDecodePack(pin, texts) {
+  const files = { 'manifest.json': texts['manifest.json'] };
+  for (const f of LD_PACK_FILES.concat(LD_DATA_FILES)) files[f] = texts[f];
+  const res = decodeWorldPack(files, { expect: pin.worldSha256 });
+  if (res.ok) return { ok: true, world: res.world };
+  const file = res.file || 'manifest.json';
+  return ldFail(LD_PACK_CODES[res.code] || res.code, file, res.message);
 }
 
 function ldParse(text, file) {
@@ -3272,6 +5297,10 @@ function ldVerifyChain(name, pin, texts) {
   // 4. Tables the engine can run.
   const dec = ldDecodeCorridor(c);
   if (!dec.ok) return dec;
+
+  // 5. The pack's data (WP16): network and areas as the manifest pins them.
+  const pack = ldDecodePack(pin, texts);
+  if (!pack.ok) return pack;
   const lic = man.licence && typeof man.licence === 'object' ? man.licence : {};
   return {
     ok: true,
@@ -3283,6 +5312,7 @@ function ldVerifyChain(name, pin, texts) {
       corridor: corridorSha,
       licence: { id: typeof lic.id === 'string' ? lic.id : null, attribution: typeof lic.attribution === 'string' ? lic.attribution : null },
       osmBase: man.source && typeof man.source.osmBase === 'string' ? man.source.osmBase : null,
+      pack: { network: pack.world.network, areas: pack.world.areas },
     }),
   };
 }
@@ -4057,6 +6087,899 @@ function scHighwayPieces(features, start, end) {
 }
 
 
+/* --- atlas.js --- */
+// Facade atlas of the map scenery (worlds-plan.md §4.8, WP16): one canvas
+// painted at runtime, so no image ships with the build.
+//
+// The layout is MK_ATLAS (packages/world-plan/src/mapkit/mesh.js): horizontal
+// bands one storey high, each four 3 m bays wide, repeating along u. Walls are
+// painted in light greys so the buildings' vertex colours tint them; glass,
+// frames and shutters keep their own shades. A second canvas of the same
+// layout is the emissive map: black, with some windows lit warm, so windows
+// glow at night when the material's emissive intensity rises (no lights are
+// added). Painting is seeded, so every load looks the same.
+//
+// Top-level names carry the SC_ / sc prefix: world.js shares one scope.
+
+
+
+// three.js constants (r144).
+const SC_REPEAT_WRAPPING = 1000;
+const SC_CLAMP_WRAPPING = 1001;
+
+function scAtlasRng(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = s;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * Paint the atlas. Returns { map, glow } (two canvases), or null without a
+ * document or a 2D context.
+ */
+function scPaintAtlas(doc) {
+  if (!doc || typeof doc.createElement !== 'function') return null;
+  const A = MK_ATLAS;
+  const map = doc.createElement('canvas');
+  const glow = doc.createElement('canvas');
+  map.width = glow.width = A.width;
+  map.height = glow.height = A.height;
+  const g = map.getContext && map.getContext('2d');
+  const e = glow.getContext && glow.getContext('2d');
+  if (!g || !e) return null;
+  const rnd = scAtlasRng(0x51ed16);
+  e.fillStyle = '#000';
+  e.fillRect(0, 0, A.width, A.height);
+  const B = A.bands;
+  const bay = A.width / A.bays;
+  const wall = (y0, col) => {
+    g.fillStyle = col;
+    g.fillRect(0, y0, A.width, A.band);
+    // A little grain, so a wall is not a flat colour.
+    for (let i = 0; i < 260; i++) {
+      const v = 200 + Math.floor(rnd() * 40);
+      g.fillStyle = 'rgba(' + v + ',' + v + ',' + v + ',0.12)';
+      g.fillRect(Math.floor(rnd() * A.width), y0 + Math.floor(rnd() * A.band), 2, 2);
+    }
+  };
+  // A window at (x, y) of size w x h (canvas px, y down), lit with probability p.
+  const pane = (x, y, w, h, p, opts) => {
+    const o = opts || {};
+    g.fillStyle = o.frame || '#f2f2f0';
+    g.fillRect(x - 2, y - 2, w + 4, h + 4);
+    const grad = g.createLinearGradient(x, y, x + w, y + h);
+    grad.addColorStop(0, o.glass || '#3c4a57');
+    grad.addColorStop(1, o.glass2 || '#26303a');
+    g.fillStyle = grad;
+    g.fillRect(x, y, w, h);
+    if (o.mullion !== false) {
+      g.fillStyle = o.frame || '#f2f2f0';
+      g.fillRect(x + w / 2 - 1, y, 2, h);
+    }
+    if (o.sill !== false) {
+      g.fillStyle = 'rgba(0,0,0,0.25)';
+      g.fillRect(x - 3, y + h + 2, w + 6, 2);
+    }
+    if (rnd() < p) {
+      const warm = 200 + Math.floor(rnd() * 55);
+      e.fillStyle = 'rgb(255,' + warm + ',' + Math.floor(warm * 0.55) + ')';
+      e.fillRect(x, y, w, h);
+    }
+  };
+  const shutters = (x, y, w, h, col) => {
+    g.fillStyle = col;
+    g.fillRect(x - 12, y - 1, 9, h + 2);
+    g.fillRect(x + w + 3, y - 1, 9, h + 2);
+  };
+  const rows = (band) => band * A.band;
+  const lit = 0.35;
+
+  // Plaster, one window per bay.
+  let y = rows(B.plasterA);
+  wall(y, '#ececea');
+  for (let b = 0; b < A.bays; b++) pane(b * bay + 40, y + 14, 48, 32, lit);
+  // Plaster, two narrower windows per bay.
+  y = rows(B.plasterB);
+  wall(y, '#e9e8e4');
+  for (let b = 0; b < A.bays; b++) {
+    pane(b * bay + 18, y + 14, 34, 32, lit);
+    pane(b * bay + 76, y + 14, 34, 32, lit);
+  }
+  // Old town: tall windows with shutters.
+  y = rows(B.oldTown);
+  wall(y, '#efebe2');
+  for (let b = 0; b < A.bays; b++) {
+    pane(b * bay + 46, y + 10, 36, 40, lit);
+    shutters(b * bay + 46, y + 10, 36, 40, b % 2 ? '#5d6e4a' : '#6b5440');
+  }
+  // Brick with windows.
+  y = rows(B.brick);
+  g.fillStyle = '#b8b2ac';
+  g.fillRect(0, y, A.width, A.band);
+  g.fillStyle = 'rgba(70,40,30,0.35)';
+  for (let r = 0; r < A.band; r += 6) {
+    g.fillRect(0, y + r, A.width, 1);
+    for (let x = (r / 6) % 2 ? 0 : 8; x < A.width; x += 16) g.fillRect(x, y + r, 1, 6);
+  }
+  for (let b = 0; b < A.bays; b++) pane(b * bay + 40, y + 14, 48, 32, lit, { frame: '#e8e4dc' });
+  // Shop front: a fascia, then glass to the pavement.
+  y = rows(B.shop);
+  wall(y, '#e6e4e0');
+  g.fillStyle = '#3a3f46';
+  g.fillRect(0, y + 6, A.width, 8);
+  for (let b = 0; b < A.bays; b++) pane(b * bay + 8, y + 18, 112, 40, 0.65, { mullion: true, sill: false, glass: '#4a5a66', glass2: '#2d3843' });
+  // Office: ribbon windows.
+  y = rows(B.office);
+  wall(y, '#e4e6e8');
+  for (let b = 0; b < A.bays * 4; b++) pane(b * 32 + 2, y + 16, 28, 30, lit, { mullion: false, sill: false, frame: '#9aa3ab', glass: '#506676', glass2: '#34485a' });
+  // Industrial cladding: ribs and a few high windows.
+  y = rows(B.industrial);
+  wall(y, '#e2e4e6');
+  g.fillStyle = 'rgba(0,0,0,0.12)';
+  for (let x = 0; x < A.width; x += 8) g.fillRect(x, y, 2, A.band);
+  for (let b = 0; b < A.bays; b += 2) pane(b * bay + 40, y + 10, 64, 14, 0.15, { mullion: false, sill: false });
+  // House: smaller windows, more wall.
+  y = rows(B.house);
+  wall(y, '#efeeea');
+  for (let b = 0; b < A.bays; b++) {
+    pane(b * bay + 46, y + 16, 36, 28, lit);
+    if (b % 2 === 0) shutters(b * bay + 46, y + 16, 36, 28, '#7a5a3e');
+  }
+  // Ground floor with a door.
+  y = rows(B.door);
+  wall(y, '#e8e6e1');
+  for (let b = 0; b < A.bays; b++) {
+    if (b === 1) {
+      g.fillStyle = '#5a4130';
+      g.fillRect(b * bay + 44, y + 14, 40, A.band - 18);
+      g.fillStyle = 'rgba(255,255,255,0.15)';
+      g.fillRect(b * bay + 48, y + 18, 32, 14);
+    } else {
+      pane(b * bay + 40, y + 16, 48, 30, lit);
+    }
+  }
+  // Plain wall (plinths, gables).
+  y = rows(B.plain);
+  wall(y, '#e6e5e1');
+  // Roof tiles (tinted red or grey by the vertex colour).
+  y = rows(B.tiles);
+  g.fillStyle = '#d8d6d4';
+  g.fillRect(0, y, A.width, A.band);
+  for (let r = 0; r < A.band; r += 8) {
+    g.fillStyle = 'rgba(0,0,0,0.28)';
+    g.fillRect(0, y + r + 6, A.width, 2);
+    g.fillStyle = 'rgba(0,0,0,0.12)';
+    for (let x = (r / 8) % 2 ? 0 : 10; x < A.width; x += 20) g.fillRect(x, y + r, 1, 8);
+  }
+  // White: surfaces that take only their vertex colour.
+  y = rows(B.white);
+  g.fillStyle = '#ffffff';
+  g.fillRect(0, y, A.width, A.band);
+  // Church: stone, tall arched windows.
+  y = rows(B.church);
+  wall(y, '#e4dfd4');
+  for (let b = 0; b < A.bays; b++) {
+    const x = b * bay + 48;
+    pane(x, y + 14, 32, 40, 0.2, { mullion: false, sill: false, glass: '#3e4c63', glass2: '#2a3448' });
+    g.fillStyle = '#e4dfd4';
+    g.beginPath();
+    g.arc(x + 16, y + 14, 16, Math.PI, 0);
+    g.fill();
+    g.fillStyle = '#3e4c63';
+    g.beginPath();
+    g.arc(x + 16, y + 14, 14, Math.PI, 0);
+    g.fill();
+  }
+  // Garages: wide doors.
+  y = rows(B.garage);
+  wall(y, '#e2e1de');
+  for (let b = 0; b < A.bays; b++) {
+    g.fillStyle = '#9a9c9e';
+    g.fillRect(b * bay + 14, y + 14, 100, A.band - 18);
+    g.fillStyle = 'rgba(0,0,0,0.18)';
+    for (let r = 18; r < A.band - 4; r += 6) g.fillRect(b * bay + 14, y + r, 100, 1);
+  }
+  return { map: map, glow: glow };
+}
+
+/**
+ * A texture class (constructor taking an image): CanvasTexture or Texture by
+ * name, else an export whose instances are textures holding the image, else
+ * the class of a texture already in the scene (`Texture` is not exported by
+ * the engine's bundle, Appendix C). null when none is found.
+ */
+function scTextureClass(THREE, sceneRoot, probe) {
+  const ok = (C) => {
+    try {
+      const t = new C(probe);
+      const good = t && t.isTexture === true && t.image === probe && !t.isDataTexture && !t.isCubeTexture && !t.isVideoTexture && !t.isCompressedTexture && !t.isDepthTexture;
+      if (t && typeof t.dispose === 'function') t.dispose();
+      return good;
+    } catch (_e) {
+      return false;
+    }
+  };
+  if (THREE) {
+    for (const name of ['CanvasTexture', 'Texture']) {
+      if (typeof THREE[name] === 'function' && ok(THREE[name])) return THREE[name];
+    }
+    for (const key of Object.keys(THREE)) {
+      const C = THREE[key];
+      if (typeof C === 'function' && C.prototype && C.prototype.isTexture && ok(C)) return C;
+    }
+  }
+  let found = null;
+  if (sceneRoot && typeof sceneRoot.traverse === 'function') {
+    try {
+      sceneRoot.traverse((o) => {
+        if (found || !o) return;
+        const mats = Array.isArray(o.material) ? o.material : [o.material];
+        for (const m of mats) {
+          const t = m && m.map;
+          if (!found && t && t.isTexture && typeof t.constructor === 'function' && ok(t.constructor)) found = t.constructor;
+        }
+      });
+    } catch (_e) {
+      /* none */
+    }
+  }
+  return found;
+}
+
+/** A texture the engine already shows (any material's map in the scene), or null. */
+function scSceneTexture(sceneRoot) {
+  let found = null;
+  if (!sceneRoot || typeof sceneRoot.traverse !== 'function') return null;
+  try {
+    sceneRoot.traverse((o) => {
+      if (found || !o || !o.material) return;
+      const mats = Array.isArray(o.material) ? o.material : [o.material];
+      for (const m of mats) {
+        if (!found && m && m.map && m.map.isTexture) found = m.map;
+      }
+    });
+  } catch (_e) {
+    return null;
+  }
+  return found;
+}
+
+/**
+ * The atlas as two textures { map, emissiveMap, encoding }, or null (no
+ * document, no canvas or no texture class). `like` is an engine texture whose
+ * colour encoding the atlas copies, so it matches the engine's other maps.
+ */
+function scAtlasTextures(THREE, sceneRoot, like) {
+  if (typeof document === 'undefined') return null;
+  const painted = scPaintAtlas(document);
+  if (!painted) return null;
+  const Tex = scTextureClass(THREE, sceneRoot, painted.map);
+  if (!Tex) return null;
+  const make = (canvas) => {
+    const t = new Tex(canvas);
+    t.image = canvas;
+    t.wrapS = SC_REPEAT_WRAPPING;
+    t.wrapT = SC_CLAMP_WRAPPING;
+    t.anisotropy = 4;
+    if (like && typeof like.encoding === 'number') t.encoding = like.encoding;
+    t.needsUpdate = true;
+    return t;
+  };
+  return { map: make(painted.map), emissiveMap: make(painted.glow), encoding: like && typeof like.encoding === 'number' ? like.encoding : null };
+}
+
+
+/* --- source-osm.js --- */
+// OpenStreetMap source of the map scenery (worlds-plan.md §4.8, WP16).
+//
+// A map world's pack (network.json, areas.json, checked by loader.js) holds
+// the buildings and streets round the route. Once the chain has loaded, this
+// file plans them once along the road the engine is about to build: the
+// corridor's steer table replayed from its start pose (mapkit/plan.js
+// mkCorridor; WP15 matched the live road to it exactly), with the stamped
+// half-widths and the street kit's pavement of every node's decoration zone.
+// The plan (mkPlanMap) keeps, shrinks or drops each building by the clearance
+// rule, cuts the side streets where they meet the road, finds their junction
+// mouths and the kerb gaps they need, and sorts everything into chunks of
+// SC_MAP_CHUNK nodes, which the map layer (build-buildings.js) streams.
+//
+// The corridor runs on past the end of the route, straight, until it has
+// left the pack's data by SC_MAP_REACH metres, so the run-out is cleared like
+// the rest of the road.
+//
+// Top-level names carry the SC_ / sc prefix: world.js shares one scope.
+
+
+
+
+
+
+/** Nodes per chunk of the map layer. */
+const SC_MAP_CHUNK = 16;
+/** Metres past the pack's data the corridor runs before the plan stops. */
+const SC_MAP_REACH = Math.max(MK_LIMITS.buildingRange, MK_LIMITS.streetRange) + 50;
+/** Run-out nodes the plan follows at most (100 km would be absurd; 20 km is plenty). */
+const SC_MAP_RUNOUT_MAX = 2000;
+
+function scNow() {
+  return typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+}
+
+/** Bounding box (m) of a decoded pack's buildings and edges, or null. */
+function scPackBox(pack) {
+  let x0 = Infinity;
+  let z0 = Infinity;
+  let x1 = -Infinity;
+  let z1 = -Infinity;
+  const take = (flat) => {
+    if (!Array.isArray(flat)) return;
+    for (let i = 0; i + 1 < flat.length; i += 2) {
+      const x = flat[i];
+      const z = flat[i + 1];
+      if (x < x0) x0 = x;
+      if (x > x1) x1 = x;
+      if (z < z0) z0 = z;
+      if (z > z1) z1 = z;
+    }
+  };
+  const areas = pack && pack.areas;
+  const network = pack && pack.network;
+  for (const b of (areas && areas.buildings) || []) take(b && b.outer);
+  for (const e of (network && network.edges) || []) take(e && e.geom);
+  if (x0 === Infinity) return null;
+  return { x0: x0 / 10, z0: z0 / 10, x1: x1 / 10, z1: z1 / 10 };
+}
+
+/**
+ * Plan the map scenery of a loaded map world. `rt` is the runtime the loader
+ * resolved (loader.js: table, stamps, decoCompiled, pose0, routeEndNode,
+ * edges, pack). Returns the source the map layer reads:
+ *
+ *   plan            mkPlanMap's result
+ *   corridor        the replayed road (mkCorridor)
+ *   chunkNodes      SC_MAP_CHUNK
+ *   ms              planning time
+ *   gapAt(side, k)  true when the kerb on that side (-1 the driver's left,
+ *                   +1 right) has a side street's mouth at fractional node k
+ *   chunk(c)        { buildings, streets, k1 } of chunk c, or null
+ *   state()         counts for WorldRoads.scenery.state().map
+ *
+ * Returns null when the runtime has no pack data.
+ */
+function createMapSource(rt) {
+  if (!rt || !rt.pack || !rt.pose0 || !Array.isArray(rt.table)) return null;
+  const t0 = scNow();
+  const box = scPackBox(rt.pack);
+  const table = rt.table;
+  const routeEnd = Number.isInteger(rt.routeEndNode) ? rt.routeEndNode : table.length;
+  const reach = SC_MAP_REACH;
+  const outside = (x, z) => !box || x < box.x0 - reach || x > box.x1 + reach || z < box.z0 - reach || z > box.z1 + reach;
+  const profileAt = (k) => {
+    const d = rt.decoCompiled ? decoAt(rt.decoCompiled, k) : null;
+    return d ? d.name : null;
+  };
+  const cor = mkCorridor({
+    pose0: rt.pose0,
+    steerAt: (k) => (k < table.length ? table[k] : 0),
+    widthAt: (k) => {
+      const s = rt.stamps ? stampAt(rt.stamps, k) : null;
+      return s ? s.w : 3;
+    },
+    outerAt: (k) => {
+      const kit = kitForProfile(rt.decoCompiled ? decoAt(rt.decoCompiled, k) : null);
+      return kit && kit.kerb ? kitOuter(kit) : 0;
+    },
+    profileAt: profileAt,
+    nodes: routeEnd + SC_MAP_RUNOUT_MAX,
+    stop: (k, x, z) => k > routeEnd && outside(x, z),
+  });
+  const skip = new Set((rt.edges || []).map((e) => e.id));
+  const plan = mkPlanMap(rt.pack, cor, { skipEdges: skip, chunkNodes: SC_MAP_CHUNK });
+  const ms = Math.round((scNow() - t0) * 10) / 10;
+  let cMin = Infinity;
+  let cMax = -Infinity;
+  for (const c of plan.chunks.keys()) {
+    if (c < cMin) cMin = c;
+    if (c > cMax) cMax = c;
+  }
+  return {
+    plan: plan,
+    corridor: cor,
+    chunkNodes: SC_MAP_CHUNK,
+    ms: ms,
+    version: MK_PLAN_VERSION,
+    gapAt(side, k) {
+      return mkInGap(side < 0 ? plan.gaps.left : plan.gaps.right, k);
+    },
+    chunk(c) {
+      return plan.chunks.get(c) || null;
+    },
+    chunkRange() {
+      return cMin === Infinity ? null : [cMin, cMax];
+    },
+    state() {
+      const s = plan.stats;
+      return {
+        version: MK_PLAN_VERSION,
+        planMs: ms,
+        corridorNodes: cor.nodes,
+        chunkNodes: SC_MAP_CHUNK,
+        chunks: plan.chunks.size,
+        buildings: { near: s.near, kept: s.kept, shrunk: s.shrunk, dropped: s.dropped, droppedCourtyard: s.droppedCourtyard },
+        streets: { streets: s.streets, pieces: s.pieces, walks: s.walks, mouths: s.mouths },
+        gaps: { left: plan.gaps.left.length, right: plan.gaps.right.length },
+        violations: s.violations,
+      };
+    },
+  };
+}
+
+
+/* --- build-buildings.js --- */
+// Map layer of the scenery (worlds-plan.md §4.8, WP16): the buildings, side
+// streets and side-street sidewalks of a map world, streamed along the road.
+//
+// The plan (source-osm.js) sorts everything into chunks of 16 nodes by the
+// first node that comes within range of it, and records the last such node
+// (k1). A chunk is in range from `ahead` nodes before its first node until
+// the car is `behind` nodes past its k1, so a building the road passes twice
+// stays up in between. A chunk is at most two meshes (two draw calls):
+//
+//   buildings and sidewalks  one Lambert material with vertex colours, the
+//                            facade atlas (atlas.js) as its map and the
+//                            lit-window twin as its emissive map; the
+//                            emissive intensity follows the sun, so windows
+//                            glow at night without adding a light
+//   street ribbons           the engine's own road material, with the uv and
+//                            laneParam attributes its marking shader reads,
+//                            so asphalt and markings match the road
+//
+// Building a chunk is cut into items (one building, one street ribbon piece
+// or one sidewalk each), run against a time budget of SC_MAP_BUDGET_MS per
+// frame while driving (SC_MAP_WARM_MS until the first range has been built,
+// while the game loads), so no frame pays for a whole chunk. An item that
+// would overrun the budget, by its ground samples and the measured time per
+// sample, waits for the next frame; so does making a chunk's meshes once
+// half a frame's budget is spent.
+//
+// Heights: the ground under each footprint (its lowest and highest point),
+// read from the engine's near terrain or heightmap; map worlds are level
+// (the `flat` terrain profile), so this is the road's height.
+//
+// Top-level names carry the SC_ / sc prefix: world.js shares one scope.
+
+
+
+
+/** Range of the map layer in nodes: behind the car's node and ahead of it. */
+const SC_MAP_LAYOUT = Object.freeze({ behind: 16, ahead: 80 });
+/** Build work per frame while driving, and while the first range is built (ms). */
+const SC_MAP_BUDGET_MS = 2;
+const SC_MAP_WARM_MS = 40;
+/** First estimate of an item's time per ground sample (ms); measured from then on. */
+const SC_MAP_SAMPLE_MS = 0.004;
+/** Street ribbons lie this far above the ground (m), over the engine's verge. */
+const SC_STREET_LIFT = 0.03;
+/**
+ * Sun intensity at or above which no window is lit, and at or below which
+ * all lit ones glow fully. The engine's sun: midday 0.8, dusk 0.3, morning
+ * 0.2, night 0 (night factor 0, 0.17, 0.5, 1).
+ */
+const SC_SUN_DAY = 0.35;
+const SC_SUN_NIGHT = 0.05;
+/** Emissive intensity of a lit window at full night. */
+const SC_GLOW_MAX = 0.9;
+
+function scNowMs() {
+  return typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+}
+
+/** Night factor 0 (day) .. 1 (night) of a sun intensity. */
+function scNightOf(sun) {
+  if (typeof sun !== 'number' || !isFinite(sun)) return 0;
+  if (sun >= SC_SUN_DAY) return 0;
+  if (sun <= SC_SUN_NIGHT) return 1;
+  return (SC_SUN_DAY - sun) / (SC_SUN_DAY - SC_SUN_NIGHT);
+}
+
+class ScMapLayer {
+  /** source: createMapSource's result. */
+  constructor(source) {
+    this.src = source;
+    this.cn = source.chunkNodes;
+    this.behind = SC_MAP_LAYOUT.behind;
+    this.ahead = SC_MAP_LAYOUT.ahead;
+    this.chunks = new Map();
+    this.job = null;
+    this.material = null;
+    this.atlas = null;
+    this.sun = null;
+    this.night = 0;
+    this.warm = true;
+    this.range = null;
+    // Running estimate of an item's time per ground sample (ms).
+    this.msPerSample = SC_MAP_SAMPLE_MS;
+    this.stats = { builds: 0, disposed: 0, jobs: 0, frames: 0, maxFrameMs: 0, maxFrame: null, maxItemMs: 0, maxItem: null, maxFinishMs: 0, lastFrameMs: 0, totalMs: 0, warmMs: 0 };
+  }
+
+  /** Materials (once three.js is resolved): returns false when they cannot be made. */
+  ensure(sc) {
+    if (this.material) return true;
+    const T = sc.three && sc.three.classes;
+    if (!T) return false;
+    const scene = (sc.root ? scSceneOf(sc.root) : null) || (sc.h && sc.h.world && sc.h.world.container) || null;
+    try {
+      this.atlas = scAtlasTextures(sc.h && sc.h.THREE, scene, scSceneTexture(scene));
+    } catch (_e) {
+      this.atlas = null;
+    }
+    const opts = { vertexColors: true };
+    if (this.atlas) {
+      opts.map = this.atlas.map;
+      opts.emissiveMap = this.atlas.emissiveMap;
+      opts.emissive = 0xffffff;
+      opts.emissiveIntensity = 0;
+    }
+    this.material = new T.Lambert(opts);
+    this.material.name = 'world-scenery-map';
+    return true;
+  }
+
+  /** Ground height at (x, z): the engine's terrain, else `fallback`. */
+  _heightFn(sc, fallback) {
+    const g = scGroundSampler(sc.h && sc.h.world);
+    return (x, z) => {
+      const h = g(x, z);
+      return typeof h === 'number' && isFinite(h) ? h : fallback;
+    };
+  }
+
+  /** Chunks the car at node k needs: [c], nearest first. */
+  _wanted(k) {
+    const out = [];
+    for (const [c, rec] of this.src.plan.chunks) {
+      if (c * this.cn > k + this.ahead || rec.k1 < k - this.behind) continue;
+      out.push(c);
+    }
+    out.sort((a, b) => Math.abs(a * this.cn - k) - Math.abs(b * this.cn - k));
+    return out;
+  }
+
+  /**
+   * One frame of streaming for the car at node k with the road's height yRef
+   * there: drop chunks out of range, then build within the frame's budget.
+   */
+  step(sc, k, yRef) {
+    const t0 = scNowMs();
+    const wanted = this._wanted(k);
+    const want = new Set(wanted);
+    this.range = wanted.length ? [Math.min.apply(null, wanted), Math.max.apply(null, wanted)] : null;
+    for (const [c, rec] of this.chunks) {
+      if (!want.has(c)) this._drop(c, rec);
+    }
+    if (this.job && !want.has(this.job.c)) this.job = null;
+    const budget = this.warm ? SC_MAP_WARM_MS : SC_MAP_BUDGET_MS;
+    let worked = false;
+    const frame = { items: 0, finishMs: 0, yielded: false };
+    while (!frame.yielded && scNowMs() - t0 < budget) {
+      if (!this.job) {
+        const c = wanted.find((x) => !this.chunks.has(x));
+        if (c === undefined) break;
+        this.job = this._startJob(sc, c, yRef);
+      }
+      worked = true;
+      if (this._runJob(sc, this.job, t0, budget, frame)) this.job = null;
+    }
+    const wasWarm = this.warm;
+    if (this.warm && !this.job && wanted.every((c) => this.chunks.has(c))) {
+      this.warm = false;
+      this.stats.warmMs = Math.round(this.stats.totalMs + (scNowMs() - t0));
+    }
+    if (worked) {
+      const dt = scNowMs() - t0;
+      this.stats.frames += 1;
+      this.stats.lastFrameMs = Math.round(dt * 100) / 100;
+      this.stats.totalMs += dt;
+      if (!wasWarm && dt > this.stats.maxFrameMs) {
+        this.stats.maxFrameMs = Math.round(dt * 100) / 100;
+        this.stats.maxFrame = { items: frame.items, finishMs: Math.round(frame.finishMs * 100) / 100 };
+      }
+    }
+  }
+
+  _startJob(sc, c, yRef) {
+    const rec = this.src.plan.chunks.get(c);
+    const plan = this.src.plan;
+    // Items: [type, index, part, cost]. A street is one item per ribbon
+    // piece and one per sidewalk, so no item is long; cost counts the ground
+    // samples, which take most of an item's time.
+    const items = [];
+    for (const i of rec.buildings) items.push(['b', i, 0, plan.buildings[i].outer.length / 2]);
+    for (const i of rec.streets) {
+      const st = plan.streets[i];
+      st.pieces.forEach((p, j) => items.push(['p', i, j, (p.left.length + p.right.length) / 3]));
+      st.walks.forEach((w, j) => items.push(['w', i, j, (w.left.length + w.right.length) / 3]));
+    }
+    // Origin: the first member's first point, rounded (float precision).
+    let ox = 0;
+    let oz = 0;
+    if (rec.buildings.length) {
+      ox = Math.round(plan.buildings[rec.buildings[0]].outer[0]);
+      oz = Math.round(plan.buildings[rec.buildings[0]].outer[1]);
+    } else if (rec.streets.length) {
+      const p = plan.streets[rec.streets[0]].pieces[0];
+      ox = Math.round(p.left[0]);
+      oz = Math.round(p.left[1]);
+    }
+    this.stats.jobs += 1;
+    return {
+      c: c,
+      items: items,
+      pos: 0,
+      out: mkArrays(),
+      road: mkRoadArrays(),
+      opts: { originX: ox, originZ: oz },
+      heightAt: this._heightFn(sc, yRef),
+      tris: { buildings: 0, streets: 0, walks: 0 },
+      buildings: rec.buildings.length,
+      streets: rec.streets.length,
+    };
+  }
+
+  /**
+   * Run items of `job` while the frame has budget left; true when the chunk
+   * is done. An item that would not fit (by the measured time per ground
+   * sample) waits for the next frame, unless it is the frame's first.
+   */
+  _runJob(sc, job, t0, budget, frame) {
+    const plan = this.src.plan;
+    while (job.pos < job.items.length) {
+      const [type, i, j, cost] = job.items[job.pos];
+      const ti = scNowMs();
+      if (frame.items > 0 && ti - t0 + cost * this.msPerSample > budget) {
+        frame.yielded = true;
+        return false;
+      }
+      job.pos += 1;
+      frame.items += 1;
+      if (type === 'b') {
+        const b = plan.buildings[i];
+        let lo = Infinity;
+        let hi = -Infinity;
+        for (let v = 0; v + 1 < b.outer.length; v += 2) {
+          const h = job.heightAt(b.outer[v], b.outer[v + 1]);
+          if (h < lo) lo = h;
+          if (h > hi) hi = h;
+        }
+        job.tris.buildings += mkBuildingArrays(job.out, b, { base: hi, low: lo }, job.opts);
+      } else {
+        const st = plan.streets[i];
+        const at = (x, z) => job.heightAt(x, z) + SC_STREET_LIFT;
+        if (type === 'p') job.tris.streets += mkStreetArrays(job.road, { ...st, pieces: [st.pieces[j]] }, at, job.opts);
+        else job.tris.walks += mkWalkArrays(job.out, { ...st, walks: [st.walks[j]] }, at, job.opts, MK_LIMITS.sideKerb);
+      }
+      const now = scNowMs();
+      const dt = now - ti;
+      if (cost > 0) this.msPerSample = 0.7 * this.msPerSample + 0.3 * (dt / cost);
+      if (dt > this.stats.maxItemMs) {
+        this.stats.maxItemMs = Math.round(dt * 100) / 100;
+        this.stats.maxItem = type + i + (type === 'b' ? '' : '.' + j);
+      }
+      if (now - t0 >= budget) {
+        frame.yielded = true;
+        return false;
+      }
+    }
+    // Making the meshes copies the arrays: a frame half spent leaves it to the next.
+    if (frame.items > 0 && scNowMs() - t0 > budget / 2) {
+      frame.yielded = true;
+      return false;
+    }
+    const tf = scNowMs();
+    this._finish(sc, job);
+    const df = scNowMs() - tf;
+    frame.finishMs += df;
+    if (df > this.stats.maxFinishMs) this.stats.maxFinishMs = Math.round(df * 100) / 100;
+    return true;
+  }
+
+  _finish(sc, job) {
+    const T = sc.three.classes;
+    const rec = { c: job.c, meshes: [], geometries: [], triangles: 0, vertices: 0, tris: job.tris, buildings: job.buildings, streets: job.streets };
+    const out = job.out;
+    if (out.indices.length > 0) {
+      const g = new T.BufferGeometry();
+      g.setAttribute('position', new T.BufferAttribute(new Float32Array(out.positions), 3));
+      g.setAttribute('normal', new T.BufferAttribute(new Float32Array(out.normals), 3));
+      g.setAttribute('color', new T.BufferAttribute(new Float32Array(out.colours), 3));
+      g.setAttribute('uv', new T.BufferAttribute(new Float32Array(out.uvs), 2));
+      g.setIndex(out.indices);
+      g.computeBoundingSphere();
+      const mesh = new T.Mesh(g, this.material);
+      mesh.name = 'world-scenery-map-' + job.c;
+      sc._place(mesh, job.opts.originX, job.opts.originZ);
+      rec.meshes.push(mesh);
+      rec.geometries.push(g);
+      rec.triangles += out.indices.length / 3;
+      rec.vertices += out.positions.length / 3;
+    }
+    const road = job.road;
+    if (road.indices.length > 0) {
+      const g = new T.BufferGeometry();
+      g.setAttribute('position', new T.BufferAttribute(new Float32Array(road.positions), 3));
+      g.setAttribute('normal', new T.BufferAttribute(new Float32Array(road.normals), 3));
+      g.setAttribute('uv', new T.BufferAttribute(new Float32Array(road.uvs), 2));
+      g.setAttribute('laneParam', new T.BufferAttribute(new Float32Array(road.lanes), 3));
+      g.setIndex(road.indices);
+      g.computeBoundingSphere();
+      const mesh = new T.Mesh(g, sc._pavingMaterial());
+      mesh.name = 'world-scenery-streets-' + job.c;
+      mesh.receiveShadow = true;
+      sc._place(mesh, job.opts.originX, job.opts.originZ);
+      rec.meshes.push(mesh);
+      rec.geometries.push(g);
+      rec.triangles += road.indices.length / 3;
+      rec.vertices += road.positions.length / 3;
+    }
+    this.chunks.set(job.c, rec);
+    this.stats.builds += 1;
+  }
+
+  _drop(c, rec) {
+    for (const mesh of rec.meshes) {
+      if (mesh.parent) mesh.parent.remove(mesh);
+    }
+    for (const g of rec.geometries) {
+      try {
+        g.dispose();
+      } catch (_e) {
+        /* disposed anyway */
+      }
+    }
+    this.chunks.delete(c);
+    this.stats.disposed += 1;
+  }
+
+  clear() {
+    for (const [c, rec] of Array.from(this.chunks)) this._drop(c, rec);
+    this.job = null;
+    this.range = null;
+  }
+
+  /** The engine regenerates its road: chunks go, the next range builds warm. */
+  reset() {
+    this.clear();
+    this.warm = true;
+    this.sun = null;
+  }
+
+  /** Follow the sun: lit windows glow as it sets. */
+  updateLight(sc) {
+    if (!this.material) return;
+    if (!this.sun || !this.sun.parent) {
+      this.sun = null;
+      const scene = sc.root ? scSceneOf(sc.root) : null;
+      if (scene) {
+        try {
+          scene.traverse((o) => {
+            if (o && o.isDirectionalLight && (!this.sun || o.intensity > this.sun.intensity)) this.sun = o;
+          });
+        } catch (_e) {
+          this.sun = null;
+        }
+      }
+    }
+    this.night = this.sun ? scNightOf(this.sun.intensity) : 0;
+    // The wall gain (MK_WALL_GAIN) makes up for the overhead sun; it fades
+    // with the sun, or headlit facades would stand out of the night.
+    const k = 1 - (1 - 1 / MK_WALL_GAIN) * this.night;
+    if (this.material.color && typeof this.material.color.setScalar === 'function') this.material.color.setScalar(k);
+    if (this.atlas) this.material.emissiveIntensity = SC_GLOW_MAX * this.night;
+  }
+
+  dispose() {
+    this.clear();
+    for (const t of this.atlas ? [this.atlas.map, this.atlas.emissiveMap] : []) {
+      try {
+        t.dispose();
+      } catch (_e) {
+        /* disposed anyway */
+      }
+    }
+    try {
+      if (this.material) this.material.dispose();
+    } catch (_e) {
+      /* disposed anyway */
+    }
+    this.material = null;
+    this.atlas = null;
+  }
+
+  state() {
+    let triangles = 0;
+    let vertices = 0;
+    let meshes = 0;
+    let buildings = 0;
+    let streets = 0;
+    for (const rec of this.chunks.values()) {
+      triangles += rec.triangles;
+      vertices += rec.vertices;
+      meshes += rec.meshes.length;
+      buildings += rec.buildings;
+      streets += rec.streets;
+    }
+    return Object.assign(this.src.state(), {
+      layout: { chunkNodes: this.cn, behind: this.behind, ahead: this.ahead, budgetMs: SC_MAP_BUDGET_MS, warmMs: SC_MAP_WARM_MS },
+      range: this.range ? { from: this.range[0] * this.cn, to: (this.range[1] + 1) * this.cn } : null,
+      built: this.chunks.size,
+      meshes: meshes,
+      triangles: triangles,
+      vertices: vertices,
+      inRange: { buildings: buildings, streets: streets },
+      building: this.job ? { c: this.job.c, done: this.job.pos, of: this.job.items.length } : null,
+      warm: this.warm,
+      atlas: !!this.atlas,
+      night: Math.round(this.night * 100) / 100,
+      sun: this.sun ? Math.round(this.sun.intensity * 1000) / 1000 : null,
+      stats: Object.assign({}, this.stats, { totalMs: Math.round(this.stats.totalMs) }),
+    });
+  }
+
+  /**
+   * Debug: the planned building with OSM id `id` (pack frame, metres) and,
+   * when its chunk is up, the mesh vertex nearest its first corner in the
+   * road's frame (the scenery root), for spot checks against the map.
+   */
+  _debugBuilding(id) {
+    const plan = this.src.plan;
+    const i = plan.buildings.findIndex((b) => b.id === id);
+    if (i < 0) return null;
+    const b = plan.buildings[i];
+    let c = null;
+    for (const [cc, rec] of plan.chunks) if (rec.buildings.indexOf(i) >= 0) c = cc;
+    const res = { id: b.id, k: b.k, k0: b.k0, k1: b.k1, d: b.d, side: b.side, profile: b.profile, clip: b.clip, chunk: c, outer: b.outer.slice(), mesh: null };
+    const rec = c === null ? null : this.chunks.get(c);
+    const mesh = rec ? rec.meshes.find((m) => /^world-scenery-map-/.test(m.name)) : null;
+    if (mesh) {
+      const pos = mesh.geometry.getAttribute('position');
+      let best = Infinity;
+      let at = null;
+      for (let v = 0; v < pos.count; v++) {
+        const x = pos.getX(v) + mesh.position.x;
+        const z = pos.getZ(v) + mesh.position.z;
+        const d = Math.hypot(x - b.outer[0], z - b.outer[1]);
+        if (d < best) {
+          best = d;
+          at = [x, pos.getY(v) + mesh.position.y, z];
+        }
+      }
+      res.mesh = { name: mesh.name, nearest: at, dist: best };
+    }
+    return res;
+  }
+
+  _debugChunks() {
+    return Array.from(this.chunks.values())
+      .sort((a, b) => a.c - b.c)
+      .map((r) => ({
+        c: r.c,
+        nodes: [r.c * this.cn, (r.c + 1) * this.cn],
+        k1: this.src.plan.chunks.get(r.c).k1,
+        buildings: r.buildings,
+        streets: r.streets,
+        triangles: r.triangles,
+        tris: Object.assign({}, r.tris),
+        meshes: r.meshes.map((m) => m.name),
+      }));
+  }
+}
+
+
 /* --- Scenery.js --- */
 // Scenery layer of guided worlds (worlds-plan.md §4.9, WP8 and WP10): kerbs
 // and sidewalks of street kits, and the highway kit, streamed along the
@@ -4079,6 +7002,12 @@ function scHighwayPieces(features, start, end) {
 // highway's paving (hard shoulders, median, the mirrored carriageway) in the
 // engine's own road material, so asphalt and markings match the road. A test
 // box (testBox) shows the light binding in the acceptance checks.
+//
+// A map world (WP16) adds the map layer (build-buildings.js): the buildings,
+// side streets and their sidewalks the OpenStreetMap source (source-osm.js)
+// planned, streamed in their own chunks against a time budget every frame.
+// Where a side street meets the road, its mouth cuts a gap into the kerb and
+// sidewalk on that side (the frames' gapL / gapR).
 //
 // The facade (WorldRoads.js) calls attach / update / reset from the engine
 // seams. Nothing here may throw into the engine: a failure turns the layer
@@ -4121,9 +7050,12 @@ class WorldScenery {
    * seed); chunks built with another key are rebuilt.
    * opts.hand: 1 (default) or -1 for right-hand traffic, which reflects the
    * highway kit's cross-section (kerbs and sidewalks are symmetric).
+   * opts.map: a map world's source (createMapSource), or null.
    */
   constructor(opts) {
     const o = opts || {};
+    this.mapSource = o.map || null;
+    this.mapLayer = this.mapSource ? new ScMapLayer(this.mapSource) : null;
     this.hand = o.hand === -1 ? -1 : 1;
     this.kitAt = typeof o.kitAt === 'function' ? o.kitAt : () => null;
     this.features = typeof o.features === 'function' ? o.features : () => null;
@@ -4160,10 +7092,13 @@ class WorldScenery {
   update(dt) {
     if (!this.h || this.failed || !this.on) return;
     this.timer += scFinite(dt) && dt > 0 ? dt : 0;
-    if (this.timer < SC_PERIOD) return;
-    this.timer = 0;
     try {
+      // The map layer works every frame, within its time budget.
+      if (this.mapLayer) this._streamMap();
+      if (this.timer < SC_PERIOD) return;
+      this.timer = 0;
       this._stream();
+      if (this.mapLayer) this.mapLayer.updateLight(this);
     } catch (e) {
       this._fail(e);
     }
@@ -4173,6 +7108,7 @@ class WorldScenery {
   reset() {
     this.stats.resets += 1;
     this._clearChunks();
+    if (this.mapLayer) this.mapLayer.reset();
     this.clearTestBox();
     this.range = null;
     this.h = null;
@@ -4184,8 +7120,10 @@ class WorldScenery {
   setEnabled(on) {
     this.on = on !== false;
     if (this.root) this.root.visible = this.on;
-    if (!this.on) this._clearChunks();
-    else this.timer = SC_PERIOD;
+    if (!this.on) {
+      this._clearChunks();
+      if (this.mapLayer) this.mapLayer.clear();
+    } else this.timer = SC_PERIOD;
     return this.on;
   }
 
@@ -4214,6 +7152,22 @@ class WorldScenery {
       if (this.root.parent) this.root.parent.remove(this.root);
       parent.add(this.root);
     }
+  }
+
+  /** One frame of the map layer: buildings and side streets round the car. */
+  _streamMap() {
+    const road = this.h.roadState;
+    const car = road && road.vehicleNode;
+    const k = road && road.vehicleIndex;
+    if (!car || !Number.isInteger(k) || !car.p) return;
+    if (!this.root || !this.root.parent) this._ensureRoot();
+    if (!this.mapLayer.ensure(this)) return;
+    this.mapLayer.step(this, k, scFinite(car.p.y) ? car.p.y : 0);
+  }
+
+  /** True when the kerb on `side` (-1 left, +1 right) has a side street's mouth at node k. */
+  _gap(side, k) {
+    return !!(this.mapSource && this.mapSource.gapAt(side, k));
   }
 
   _stream() {
@@ -4288,7 +7242,9 @@ class WorldScenery {
   /**
    * Frames for the kit builders: every sample of nodes start .. end of chunk
    * c, plus the closing one. Each { x, y, z, nx, nz, w, lanes, k, kit }: k is
-   * the sample's position in nodes (node + sample / samples per node).
+   * the sample's position in nodes (node + sample / samples per node). In a
+   * map world a frame whose segment is a side street's mouth also has gapL /
+   * gapR (kits.js).
    */
   _frames(c, start, nodes) {
     const frames = [];
@@ -4313,7 +7269,14 @@ class WorldScenery {
         // chord from node j to node j + 1.
         let t = len2 > 0 ? ((p.x - n.p.x) * ex + (p.z - n.p.z) * ez) / len2 : 0;
         t = t < 0 ? 0 : t > 1 ? 1 : t;
-        frames.push({ x: p.x, y: p.y, z: p.z, nx: q.x, nz: q.z, w: n.w + t * (next.w - n.w), lanes: la + t * (lb - la), k: j + s / n.ps.length, kit: kit });
+        const f = { x: p.x, y: p.y, z: p.z, nx: q.x, nz: q.z, w: n.w + t * (next.w - n.w), lanes: la + t * (lb - la), k: j + s / n.ps.length, kit: kit };
+        if (this.mapSource) {
+          // The segment to the next sample, at its middle.
+          const mid = j + (s + 0.5) / n.ps.length;
+          if (this._gap(-1, mid)) f.gapL = true;
+          if (this._gap(1, mid)) f.gapR = true;
+        }
+        frames.push(f);
       }
     }
     const end = nodes.get(j1);
@@ -4354,6 +7317,13 @@ class WorldScenery {
       capStart: j0 > c * this.chunkNodes || this.kitAt(j0 - 1) !== this.kitAt(j0),
       capEnd: this.kitAt(j1) !== this.kitAt(j1 - 1),
     };
+    if (this.mapSource) {
+      // Per side: a side street's mouth across the chunk boundary seals it too.
+      const half = 0.5 / 10;
+      const on = (side, k, kit) => (this._gap(side, k) ? null : kit);
+      caps.capStart = [-1, 1].map((side) => j0 > c * this.chunkNodes || on(side, j0 - half, this.kitAt(j0 - 1)) !== this.kitAt(j0));
+      caps.capEnd = [-1, 1].map((side) => on(side, j1 + half, this.kitAt(j1)) !== this.kitAt(j1 - 1));
+    }
     const kerbs = buildKerbArrays(frames, caps);
     let hw = null;
     let pieces = { objects: [], walls: [] };
@@ -4449,6 +7419,7 @@ class WorldScenery {
     console.error('WorldRoads scenery disabled: ' + this.failed);
     try {
       this._clearChunks();
+      if (this.mapLayer) this.mapLayer.clear();
       this.clearTestBox();
       if (this.root && this.root.parent) this.root.parent.remove(this.root);
     } catch (_e) {
@@ -4546,6 +7517,7 @@ class WorldScenery {
       for (const o of rec.objects) objects[o.type] = (objects[o.type] || 0) + 1;
     }
     const scene = this.root ? scSceneOf(this.root) : null;
+    const map = this.mapLayer ? this.mapLayer.state() : null;
     return {
       active: true,
       enabled: this.on,
@@ -4556,10 +7528,14 @@ class WorldScenery {
       layout: { chunkNodes: this.chunkNodes, behind: this.behind, ahead: this.ahead, buildsPerPass: this.buildsPerPass },
       range: this.range ? { from: this.range[0] * this.chunkNodes, to: (this.range[1] + 1) * this.chunkNodes } : null,
       chunks: this.chunks.size,
-      // Meshes in the scene: one draw call each.
-      meshes: meshes + (this.box ? 1 : 0),
-      triangles: triangles,
-      vertices: vertices,
+      // Meshes in the scene: one draw call each (the map layer's included).
+      meshes: meshes + (map ? map.meshes : 0) + (this.box ? 1 : 0),
+      triangles: triangles + (map ? map.triangles : 0),
+      vertices: vertices + (map ? map.vertices : 0),
+      // Map worlds: kept buildings that come closer to the road than the
+      // clearance rule allows (0 when the plan holds; none elsewhere).
+      violations: map ? map.violations : 0,
+      map: map,
       kits: kits,
       objects: objects,
       paving: this.paving ? this.paving.source : null,
@@ -4596,6 +7572,15 @@ class WorldScenery {
           walls: r.walls.map((w) => Object.assign({}, w)),
         };
       });
+  }
+
+  /** Map-layer chunks for tests and debugging (empty outside map worlds). */
+  _debugMapChunks() {
+    return this.mapLayer ? this.mapLayer._debugChunks() : [];
+  }
+
+  _debugMapBuilding(id) {
+    return this.mapLayer ? this.mapLayer._debugBuilding(id) : null;
   }
 }
 
@@ -4682,6 +7667,14 @@ function scBoxArrays(size) {
  * road: a blocking overlay says why, `map()` and the 'loadError' event carry
  * the error, and nothing falls back to another road.
  *
+ * Map scenery (WP16). Once the chain checks out, and before the engine builds
+ * the road, the pack's buildings and streets are planned along the corridor
+ * (scenery/source-osm.js): buildings kept, shrunk or dropped by the clearance
+ * rule, side streets cut where they meet the road, kerb gaps at their mouths.
+ * The scenery layer streams them (scenery/build-buildings.js), and every
+ * kept footprint clears the trees and field walls round it (_builtAt,
+ * _clearAt).
+ *
  * API:
  *   WorldRoads.get()              -> stored world config (applies on next load)
  *   WorldRoads.set(specOrConfig)  -> { ok, value } | { ok: false, code, message }
@@ -4723,9 +7716,10 @@ function scBoxArrays(size) {
  *   WorldRoads.clearAt(x, z)      -> true when trees and field walls are
  *                                    cleared at world (x, z), from the raster
  *                                    the engine fills as the road is generated
+ *                                    (and a map world's building footprints)
  *   WorldRoads.live()             -> { attached, vehicleIndex, routeEndNode,
  *                                      routeEnded, steerErrors, edge,
- *                                      clearCells }
+ *                                      clearCells, builtCells }
  *   WorldRoads.map()              -> a map world's chain and load state:
  *                                    { state: 'loading' | 'ready' | 'failed',
  *                                    name, spec, hand, world { id, version,
@@ -4753,12 +7747,14 @@ function scBoxArrays(size) {
  *                                    returns an unsubscribe function
  *   WorldRoads.scenery            -> the scenery layer (WP8: kerbs and
  *                                    sidewalks of kerbed zones; WP10: the
- *                                    highway kit of motorway zones; streamed
- *                                    along the road): state(), enabled(on?),
- *                                    features(from, to) (overpasses, gantries
- *                                    and noise walls by node),
- *                                    testBox({ ahead, side, size, offset }),
- *                                    clearTestBox()
+ *                                    highway kit of motorway zones; WP16: a
+ *                                    map world's buildings and side streets;
+ *                                    streamed along the road): state() (with
+ *                                    `violations` and a `map` section in map
+ *                                    worlds), enabled(on?), features(from, to)
+ *                                    (overpasses, gantries and noise walls by
+ *                                    node), testBox({ ahead, side, size,
+ *                                    offset }), clearTestBox()
  *
  * Query parameters (persisted like ?seed=):
  *   ?world=rural | highway | test:<name> | test:seg:<count>x<steer>,... |
@@ -4792,6 +7788,8 @@ function scBoxArrays(size) {
  *                     adds the segment two nodes back (both normals final) to
  *                     the clear raster; returns _decoAt(node.i)
  *   _clearAt(x, z)    trees and field walls cleared at world (x, z)
+ *   _builtAt(x, z)    a map world's building stands in the 10 m cell of
+ *                     world (x, z) or next to it: no near tree there either
  *   _apron(k, w)      metres beyond the engine's verge where the terrain is
  *                     held at road level at node k of half-width w (the
  *                     pavement of its kit, or the highway kit's cross-section,
@@ -5002,6 +8000,11 @@ const worldClear = createClearRaster();
 // Cells last cleared by a node this far behind the car are dropped.
 const CLEAR_KEEP_BEHIND = 300;
 let worldClearPrunedAt = -Infinity;
+// Cells a map world's buildings stand in (WP16), filled once when the map
+// loads and never pruned: an engine reset may rebuild the road from any node.
+const worldBuilt = createClearRaster();
+// Metres round a footprint kept clear of trees.
+const BUILT_PAD = 1;
 
 const worldListeners = {
   attach: new Set(),
@@ -5193,21 +8196,44 @@ function featuresActive() {
 }
 
 let worldScenery = null;
+// A map world's scenery plan (source-osm.js), once its chain has loaded.
+let worldMapSource = null;
 
-/** Build the scenery layer for the active decoration table (once). */
+/** Build the scenery layer for the active decoration table or map (once). */
 function initScenery() {
   if (worldScenery) return;
   worldHasHighway = worldHasKit((kit) => kit.highway);
-  if (!worldHasKit((kit) => kit.kerb || kit.highway)) return;
+  if (!worldHasKit((kit) => kit.kerb || kit.highway) && !worldMapSource) return;
   worldScenery = new WorldScenery({
     kitAt: kitOf,
     layout: worldHasHighway ? SC_HIGHWAY_LAYOUT : null,
     features: featuresActive,
     featuresKey: () => (worldHasHighway ? 'hk' + HIGHWAY_KIT_VERSION + ':' + worldSeed.seed : ''),
     hand: handSign(),
+    map: worldMapSource,
   });
 }
 initScenery();
+
+/**
+ * Plan a loaded map world's scenery (WP16) and clear trees and field walls
+ * from its building footprints. null (and no map layer) if planning fails:
+ * the road is drivable without it.
+ */
+function planMapScenery(rt) {
+  let src = null;
+  try {
+    src = createMapSource(rt);
+  } catch (e) {
+    console.error('WorldRoads: map scenery not planned', e);
+    return null;
+  }
+  if (!src) return null;
+  for (const b of src.plan.buildings) worldBuilt.addRing(b.outer, Math.ceil(b.k1), BUILT_PAD);
+  const s = src.plan.stats;
+  console.log('WorldRoads: map scenery planned in ' + src.ms + ' ms (' + s.kept + ' buildings, ' + s.shrunk + ' shrunk, ' + s.dropped + ' dropped; ' + s.streets + ' side streets, ' + s.mouths + ' junction mouths; ' + s.violations + ' clearance violations)');
+  return src;
+}
 
 // --- Map worlds (WP15) ------------------------------------------------------
 // The corridor is fetched and checked (loader.js) while the page loads; the
@@ -5230,6 +8256,7 @@ function adoptMap(rt) {
   worldMap.runtime = rt;
   worldMap.ms = rt.ms;
   worldMap.state = 'ready';
+  worldMapSource = planMapScenery(rt);
   initScenery();
   console.log('WorldRoads: map world ' + worldMap.name + ' checked in ' + rt.ms + ' ms (' + rt.nodes + ' table nodes, route ends at node ' + rt.routeEndNode + ', ' + rt.edges.length + ' edges)');
   ldShowCredit(rt.licence);
@@ -5385,6 +8412,8 @@ const worldSceneryApi = {
   testBox: (opts) => (worldScenery ? worldScenery.testBox(opts) : sceneryRefusal()),
   clearTestBox: () => (worldScenery ? worldScenery.clearTestBox() : false),
   _debugChunks: () => (worldScenery ? worldScenery._debugChunks() : []),
+  _debugMapChunks: () => (worldScenery ? worldScenery._debugMapChunks() : []),
+  _debugMapBuilding: (id) => (worldScenery ? worldScenery._debugMapBuilding(id) : null),
 };
 
 const WorldRoads = {
@@ -5425,11 +8454,12 @@ const WorldRoads = {
   },
   deco: () => (worldActive.guided && worldActive.deco ? worldActive.deco.map((s) => [s[0], s[1]]) : null),
   decoAt: (k) => copyDeco(decoOf(k)),
-  clearAt: (x, z) => worldClear.clearedAt(x, z),
+  clearAt: (x, z) => worldClear.clearedAt(x, z) || worldBuilt.clearedAt(x, z),
   live() {
     const out = Object.assign({}, worldLive);
     out.firstSteerError = worldLive.firstSteerError ? Object.assign({}, worldLive.firstSteerError) : null;
     out.clearCells = worldClear.size();
+    out.builtCells = worldBuilt.size();
     return out;
   },
   /** A map world's chain and load state (see header), or null. */
@@ -5490,7 +8520,8 @@ const WorldRoads = {
     rasterSegment(node);
     return engineDecoOf(node.i);
   },
-  _clearAt: (x, z) => worldClear.clearedAt(x, z),
+  _clearAt: (x, z) => worldClear.clearedAt(x, z) || worldBuilt.clearedAt(x, z),
+  _builtAt: (x, z) => worldBuilt.clearedAt(x, z),
   _apron: (k, w) => apronOf(k, w),
   _walls: (k, w) => wallsOf(k, w),
   _terrain: () => activeTerrain(),

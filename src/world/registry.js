@@ -132,14 +132,15 @@ const WORLD_KIND_LABELS = {
  * Terrain profile per kind (packages/world-plan/src/terrain.js). Rural keeps
  * the topography the player picked; a guided road cannot steer round hills or
  * water, so every guided kind gets ground with no water and grades under 8%.
- * Urban and map worlds may move to a flatter profile once buildings arrive.
+ * Map worlds stand on level ground (WP16): OpenStreetMap has no elevation,
+ * and their buildings and side streets sit on the ground beside the road.
  */
 const WORLD_KIND_TERRAIN = {
   rural: null,
   highway: 'gentle',
   suburban: 'gentle',
   urban: 'gentle',
-  map: 'gentle',
+  map: 'flat',
   test: 'gentle',
 };
 

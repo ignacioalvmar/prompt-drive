@@ -1,6 +1,6 @@
 # Worlds plan — highway, suburban, urban and OpenStreetMap map worlds
 
-**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 (router and corridor) done on 2026-12-04, results in Appendix P. WP14 (Ingolstadt pack) done on 2026-12-04, results in Appendix Q. WP15 (map runtime) done on 2026-12-04, results in Appendix R. WP16 onward not started.
+**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 (router and corridor) done on 2026-12-04, results in Appendix P. WP14 (Ingolstadt pack) done on 2026-12-04, results in Appendix Q. WP15 (map runtime) done on 2026-12-04, results in Appendix R. WP16 (map scenery, **Milestone B**) done on 2026-12-04, results in Appendix S. WP17 onward not started.
 **Audience:** AI coding agents implementing and verifying the work packages in §6. Every claim is anchored to a file (and line where load-bearing). `D` = `src-extracted/deobfuscated.js`. Verify anchors before patching — line numbers drift.
 
 Companion docs: [`AGENTS.md`](AGENTS.md) (build pipeline, extension pattern, engine symbol map), [`API.md`](API.md) (integration API), [`docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md`](docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md) (content packs; names `wgs84` / OSM as the future extension point).
@@ -166,6 +166,7 @@ First-party changes that go with S3: the metrics patch reads `vehicleNode.laneEg
 - *As built (WP13, P.4):* `route.json` holds the request (waypoints, router options, hand) and the route found; `corridor.json` pins `route.json` by its hash and holds the start pose, the steer table as runs of `[count, round(bT·1e4)]`, lane and decoration runs, edges and junctions per node, and a report. Both are canonical JSON, so `world:check` rebuilds them byte for byte. A pack may keep its Overpass response as `source.osm.json` (not in the manifest) so it can be re-imported offline. Building exclusions come with WP16, `road-graph.json` and `slots.json` with WP17.
 - *As built (WP14, Q.2):* central Ingolstadt (3 × 3 km) measures 2.52 MB (network 1.43 MB, areas 1.09 MB), 0.36 MB gzipped in transit. A real pack keeps its response gzipped, as `source.osm.json.gz` (6.66 MB → 0.89 MB).
 - *As built (WP15, R.2):* the build pins a map by `corridor.json`'s text hash, `route.json`'s canonical hash and the pack id (`WORLD_MAPS` in `src/world/registry.js`). The runtime fetches `corridor.json`, `route.json`, `manifest.json`, `LICENSE` and `NOTICE.md` (about 15 KB) and checks them as a chain. Any failure blocks the load with a dialog and `worldError` (`kind:'load'`). `network.json` and `areas.json` (2.5 MB) wait for the scenery that needs them (WP16).
+- *As built (WP16, S.2):* the runtime now fetches `network.json` and `areas.json` with the chain and decodes them with `decodeWorldPack` against the pinned pack id; they fail closed like the rest. The corridor carries no building exclusions: the browser replays the corridor and applies the clearance rule itself (§4.8), so `corridor.json` and `WORLD_ROUTE_VERSION` are unchanged.
 
 ### 4.6 Corridor builder
 
@@ -204,6 +205,7 @@ Fillet at the minimum R = 15 m: a 60° corner sets back 8.7 m and cuts 2.3 m; 90
 - Props: global `InstancedMesh` pools. Street trees reuse the engine tree material.
 - Budget over the measured baseline (89 draw calls, about 743k triangles at default LOD): +40 draw calls, +80k triangles, ≤ 2 ms build work per frame while moving.
 - Clearance: a footprint closer than `sidewalk + 0.3 m` to the corridor is shrunk along the corridor normal (≤ 2.5 m), otherwise dropped and paved. `state().violations` must be 0.
+- *Map worlds as built (WP16, S.1-S.4):* the plan is pure and lives in `packages/world-plan/src/mapkit/` (`plan.js`, `mesh.js`); the runtime files are `source-osm.js`, `build-buildings.js` and `atlas.js`. The plan replays the corridor instead of reading live nodes, because WP15 showed the live road equals the replay. Chunks are 16 nodes, in range from 80 nodes ahead to 16 behind the last node that comes within range, two meshes each (buildings and sidewalks in one Lambert material with the facade atlas, street ribbons in the engine's road material). Junction patches are the side streets' own ribbons, run 0.6 m onto the carriageway, with a gap in the kerb and sidewalk on that side. Building work is cut into items (one building, one ribbon piece or one sidewalk) against the 2 ms budget. Map worlds stand on level ground (the `flat` terrain profile). Props (`props.js`) are not built yet.
 
 ### 4.9 Kits (shared by synthetic and map worlds)
 
@@ -369,11 +371,12 @@ Sizes are T-shirt sizes. Every WP ends with `npm run build`, the tests, and the 
 - **Acceptance:** live nodes match `corridor.json`; a wrong hash blocks the load with `worldError`.
 - **As built:** `map:ingolstadt-01@2026.12` (`?map=`) loads. The registry pins the chain by three SHA-256 hashes (corridor, route, pack). `loader.js` fetches five files and checks every hash and link, then decodes the corridor. One new seam, `WR_defer`, holds the engine's `generate()` until the check passes (about 20-250 ms). In the Browser pane, 2,001 live nodes match the corridor replay exactly. A tampered `corridor.json` stops the load: a blocking dialog, `worldError` `kind:'load'`, `health()` `engine:'error'`, and the engine never attaches (R.3). The API gains `world.toLocal`, `toWgs84` and `road`, the `worldEdge` event and the telemetry fields `edge`, `name`, `junction`, `lat` and `lon`. A corner credit shows while a map world runs. `network.json` and `areas.json` are not fetched until WP16.
 
-### WP16 — Map scenery — **L** — *Milestone B*
+### WP16 — Map scenery — **L** — *Milestone B* — done (S)
 
 - **Goal:** buildings, side streets, junction patches, OSM source, clearance.
 - **Files (new):** `src/world/scenery/{plan,atlas,build-buildings,source-osm,props}.js`. **Depends on:** WP8, WP14, WP11.
 - **Acceptance:** a pinned Ingolstadt route is drivable end to end; blocks match osm.org at five spot checks and the map is not mirrored; `state().violations` is 0; within +40 draw calls and +80k triangles.
+- **As built:** the Ingolstadt route has its buildings, side streets and junction mouths (S.1). The loader also fetches and checks `network.json` and `areas.json`. The plan (`packages/world-plan/src/mapkit/plan.js`) replays the corridor in 117 ms and keeps 768 of the 774 buildings in range: none needed a cut, 6 were dropped, and there are 0 violations. It also cuts 319 side streets where they meet the road and opens 66 junction mouths (S.2). The map layer streams 16-node chunks of two meshes each, with at most 2 ms of work per frame while driving (S.3). The autopilot drove the whole route, from node 0 past the route end at node 311, with 0 violations and 0 steer errors. Whole frames used 75-115 draw calls and at most 684k triangles, within the 129 / 823k budget. Five buildings match their OpenStreetMap outlines within 6 cm, each on the same side of the road as in reality, so the map is not mirrored (S.5). Windows glow at night, and the facades dim with the sun (S.4). Not built yet: lamp posts and other props (`props.js`), and paving between the sidewalks and the buildings (S.6, S.7).
 
 ### WP17 — Content integration — **S-M**
 
@@ -449,6 +452,9 @@ WP12-WP13 are pure Node work and can run in parallel with WP3-WP10.
 | Synthetic chunk | 1,024 nodes, 16 chunks kept (LRU) | `CORRIDOR_CHUNK_NODES`, WP9 |
 | Highway features | First overpass at node 60-110, then every 120-250 nodes; a gantry per carriageway between two overpasses with chance 0.7 / 0.5, at least 15 nodes from both; a noise wall per side with chance 0.35, 30-110 nodes long | `HIGHWAY_FEATURE_RULES`, WP10 (M.1) |
 | Highway scenery range | 20-node chunks, 12 nodes behind to 88 ahead, 1 build per pass | `SC_HIGHWAY_LAYOUT`, WP10 |
+| Map scenery plan | Clearance `w + kitOuter + 0.3 m`, cut ≤ 2.5 m, else drop (also below 12 m² or 30 % of the footprint); buildings within 150 m, streets within 120 m; junction mouths 0.6 m onto the carriageway; side-street sidewalks 2 m | `MK_LIMITS`, `MK_PLAN_VERSION` 1, WP16 (S.2) |
+| Map scenery range | 16-node chunks, 80 nodes ahead to 16 behind; 2 ms of work per frame while driving, 40 ms while the game loads | `SC_MAP_CHUNK`, `SC_MAP_LAYOUT`, `SC_MAP_BUDGET_MS`, `SC_MAP_WARM_MS`, WP16 (S.3) |
+| Map lighting | Wall colours × 2 by day, faded to × 1 at night; windows lit below sun 0.35, fully at 0.05 (emissive 0.9) | `MK_WALL_GAIN`, `SC_SUN_DAY`, `SC_SUN_NIGHT`, `SC_GLOW_MAX`, WP16 (S.4) |
 | Autopilot at a limit | Straight-road target raised to `min(1.1·vmax, 0.95·topSpeed)`; throttle fades over the last 2 % below a binding limit (native: 20 % of its target) | `WR_cruiseTop`, `WR_VMAX_HOLD`, WP10 (M.1) |
 | `LANE_LOOKAHEAD`, `LANE_RAMP` | 60, 9 nodes | D:3028, D:3031 |
 
@@ -1813,3 +1819,133 @@ WP15 drives the first map world in the engine. `?map=ingolstadt-01@2026.12` (or 
 - **Saved progress keys include the scene seed**, which a map world ignores. Changing the seed starts the map from its spawn again.
 - **Not checked on a deployment.** Vercel serves `maps/` and `worlds/` as static files (`outputDirectory: "."`), but no deployed load was tried.
 - **Buildings, side streets and junction patches** come with WP16. Until then the urban stretches have kerbs and pavements but no buildings.
+
+## Appendix S — WP16 results (map scenery)
+
+WP16 adds the city to the map world. The pack's buildings and side streets now stand along `map:ingolstadt-01@2026.12`, and side streets meet the road at junction mouths with gaps in the kerb. The scenery is planned once, when the chain has loaded, and streamed in chunks while the car drives. The road is unchanged: same corridor, same pins, same live nodes. With no map world nothing new runs, and `content.map.check('synth-town-01', '2026.11')` still gives `{ ok: true }`.
+
+### S.1 What changed
+
+| File | Change |
+| --- | --- |
+| `packages/world-plan/src/mapkit/plan.js` (new, `MK_` / `mk` names) | The plan, pure and offline-exact. `mkCorridor` replays the steer table through the recurrence into dense spline samples, with fine and coarse grids and a set of coarse cells near the road. `mkNodeReach`, `mkNearest` and `mkClearance` answer distance queries. `mkBuildingForm` picks height, storeys and roof. `mkPlanMap` returns buildings, side streets with their mouths, kerb gaps per side, chunks and statistics. `MK_PLAN_VERSION` 1, `MK_LIMITS` (Appendix A) |
+| `packages/world-plan/src/mapkit/mesh.js` (new) | Vertex arrays: `mkBuildingArrays` (a plinth, one wall band per storey, a flat, gabled or hipped roof, courtyards), `mkStreetArrays` (uv and `laneParam` for the engine's marking shader), `mkWalkArrays`. Also the atlas layout `MK_ATLAS` and `MK_WALL_GAIN` |
+| `src/world/scenery/source-osm.js` (new) | `createMapSource(rt)`. It replays the corridor with the stamped half-widths and every zone's kit pavement, and runs past the route end until it is 200 m outside the pack's data. Then it plans, and answers `gapAt(side, k)`, `chunk(c)` and `state()` |
+| `src/world/scenery/build-buildings.js` (new) | `ScMapLayer`: streams 16-node chunks of at most two meshes each against a per-frame time budget, fades the lighting with the sun, and reports `state()` |
+| `src/world/scenery/atlas.js` (new) | The facade atlas, painted on a seeded canvas at runtime (512 × 1024, 14 bands one storey high), and its lit-window twin as the emissive map |
+| `src/world/scenery/Scenery.js` | Runs the map layer every frame. Opens kerb and sidewalk gaps at mouths (frames' `gapL` / `gapR`) and seals them per side. `state()` adds the map layer's meshes, `violations` and a `map` section |
+| `src/world/WorldRoads.js` | `planMapScenery` runs in `adoptMap`, before the engine builds the road. Every kept footprint goes into a second clear raster (`worldBuilt`, 1 m pad, never pruned). New: `_builtAt`, `clearAt` / `_clearAt` include the footprints, `live().builtCells`, and `scenery._debugMapChunks()` / `_debugMapBuilding(id)` |
+| `src/world/loader.js` | Fetches `network.json` and `areas.json` with the chain and decodes them with `decodeWorldPack` against the pinned pack id (`ldDecodePack`). The runtime gains `pack` |
+| `packages/world-plan/src/pack/pack.js` | `pkHashJson`: a JSON file is first hashed as stored; only if that misses is canonical JSON rebuilt. Its helpers carry `pk` names, since the file is now bundled |
+| `packages/world-plan/src/terrain.js`, `src/world/registry.js` | The `flat` profile (`heightScale` 0, level at 50 m), used by map worlds |
+| `packages/world-plan/src/kits.js` | Frames may carry `gapL` / `gapR`; `capStart` / `capEnd` may be `[left, right]` |
+| `packages/world-plan/src/deco.js` | `createClearRaster().addRing(ring, node, pad)` clears the cells a footprint touches |
+| `scripts/build-main.js` | `WR_builtAt` in `WR_nearTreeOk`: no near tree in a building's cell |
+| `scripts/build-world.js` | Bundles `pack/pack.js`, `mapkit/plan.js`, `mapkit/mesh.js`, `atlas.js`, `source-osm.js` and `build-buildings.js` |
+| `index.html` | Cache key of `world.js` |
+| Tests | `packages/world-plan/test/mapkit.test.js` (new, 13 tests); `test/world/map.test.js` (+3); `kits.test.js` (+2); `deco.test.js` (+1); `facade.test.js` (map terrain) |
+| `API.md`, `README.md`, `AGENTS.md` | The map layer, its state and the pack check |
+
+`world.js` grew from 232 KB to 354 KB. The main bundle gained 10 lines (`WR_builtAt`).
+
+### S.2 The plan
+
+- **Why a replay.** WP15 showed the live road equals the corridor replayed from its pose (R.3). The plan therefore works on the replay, before the engine has built a node. It knows the whole road up front and does not depend on how far the engine has generated.
+- **Clearance.** A footprint must keep `w + kitOuter + 0.3 m` from the road. `w` is the stamped half-width and `kitOuter` the kerb kit's pavement (0 where the engine keeps its own verge). A footprint that comes closer is cut along the road's normal at its worst point, up to four times as the road curves. If the cut is deeper than 2.5 m, the rest is under 12 m² or under 30 % of the footprint, or the cut reaches a courtyard, the building is dropped. A cut building gets a flat roof. `violations` counts kept footprints that still come closer (by an independent `mkClearance`).
+- **Side streets.** Every network edge the route does not follow, within 120 m, is drawn as a ribbon along its OSM geometry. Where a street reaches the carriageway its ribbon runs 0.6 m onto the road, over the edge line: that is the junction patch. The kerb and sidewalk on that side get a gap the street's width plus 1 m each way. A street that reaches the pavement but not the carriageway is cut at the pavement's outer edge. A street that crosses the road gets a mouth on each side. Bridges and tunnels are not told apart yet (§4.7: the world is flat). Streets of the classes primary to living street that meet a kerbed road get 2 m sidewalks of their own, cut where they cross another street; service roads get none. Tertiary and larger streets keep lane markings if they are one-way or have as many lanes each way; other ribbons are plain asphalt.
+- **Buildings.** Buildings within 150 m are kept. Height comes from the tagged height, else `building:levels × 3 m`, else a default for the building kind and the road's zone, varied by a hash of the id. Roofs are the tagged shape where the builder has it, gables on houses and churches, and a share of untagged blocks; the rest are flat.
+- **Ingolstadt** (Node, from the committed files):
+
+  | | |
+  | --- | --- |
+  | Corridor | 432 nodes: route end at 311, then the run-out until 200 m outside the pack's data |
+  | Buildings in range | 774: 768 kept, 0 cut, 6 dropped, 0 violations. The closest kept footprint clears its limit by 0.41 m |
+  | Dropped | All 6 stand in the run-out (nodes 321-343, cuts of 2.6-5.9 m). The run-out runs straight off the map through them. Along the route itself nothing had to be cut |
+  | Kept buildings | 541 on the driver's left, 227 on the right; 504 in urban zones, 264 in rural ones. Heights: 744 default, 22 from levels, 2 tagged. Roofs: 512 flat, 255 gabled, 1 hipped. 1 has a courtyard |
+  | Side streets | 319 streets in 324 pieces, with 274 sidewalks and 66 junction mouths. Kerb gaps: 37 on the left, 23 on the right. Classes: 89 service, 73 residential, 57 tertiary, 53 secondary, 21 primary, 14 unclassified, 12 links |
+  | Chunks | 22 of 16 nodes |
+
+- **Time.** Planning took 117 ms in the Browser pane. The first version took 209-745 ms; a Node profile put most of it in node lookups, which fell from 283 to 48 ms once a point far from every road cell skips its scan (`cor.near`). The plan's output did not change: a 62,000-point comparison against the old lookup found 0 differences.
+- **Pack data.** `network.json` and `areas.json` (2.5 MB, 0.36 MB gzipped in transit) come in the same parallel fetch as the chain. Most of a decode was spent rebuilding canonical JSON to hash it. The importer writes canonical JSON plus a newline, so the stored text is hashed first, and canonical JSON is built only if that hash misses. A reformatted file therefore still loads, and a changed one still fails. In Node this roughly halves the decode.
+
+### S.3 Streaming and budget
+
+- **Range.** A chunk holds what first comes within range at its nodes, and keeps the last node anything in it is in range of (`k1`). It is built 80 nodes before its first node and dropped 16 nodes after `k1`, so a building the road passes twice stays up in between.
+- **Two meshes per chunk.**
+  - Buildings and sidewalks share one Lambert material: vertex colours, the atlas as `map`, its twin as `emissiveMap`.
+  - Street ribbons use the engine's own road material, found on a live road segment as for the highway kit (WP10).
+- **Items.** A chunk is built as a list of items: one building, one ribbon piece or one sidewalk.
+  - The budget is 2 ms per frame while driving and 40 ms while the game loads (until the first range is built).
+  - Before each item, its ground samples times a running estimate of the time per sample predict whether it still fits. If not, it waits for the next frame.
+  - Making the chunk's meshes also waits once half the frame's budget is spent.
+  - The first version built a whole street per item, and one frame took 8.3 ms.
+- **Measured** (Browser pane, rAF pump, a full drive):
+  - The frames that built map scenery took at most 2.8 ms in one run and 3.3 ms in another (93 frames).
+  - Making a chunk's meshes took at most 4.2 ms while driving.
+  - While the game loads, the first range takes 70-124 ms over a few frames, the largest single step 24.9 ms.
+
+### S.4 Look
+
+- **Facades.** The atlas is painted once per load from a fixed seed, so every load looks the same.
+  - Bands are one storey high, each four 3 m bays wide: plaster, old town, brick, shop, office, industrial, house, door, plain, tiles, white, church and garage.
+  - Walls repeat every 12 m along u. Vertex colours tint the light-grey walls.
+  - Storey bands keep floors aligned with the windows.
+- **Light.** The engine's sun shines straight down, so walls see only the ambient and hemisphere lights, about a third of what roofs get.
+  - Wall colours carry a gain of 2, so facades read as lit plaster beside the engine's scenery.
+  - At night the gain would make walls glow in the dark. The map layer fades it to 1 with the night factor.
+  - The night factor comes from the sun's intensity: 0 at or above 0.35, 1 at or below 0.05. The engine's sun is 0.8 at midday, 0.3 at dusk, 0.2 in the morning and 0 at night, so the factors are 0, 0.17, 0.5 and 1.
+- **Windows.** Lit windows glow through the emissive map (intensity up to 0.9 at night). No light is added.
+- **Checked in the Browser pane:** at midday the look is unchanged by the fade. At night, windows and shop fronts glow and facades are dim.
+
+### S.5 Acceptance
+
+| Criterion | Result |
+| --- | --- |
+| A pinned Ingolstadt route is drivable end to end | **Pass** (Browser pane, autopilot, `?map=ingolstadt-01@2026.12` from the spawn). Nodes 0 to 320: `worldRouteEnd` fired, `routeEnded` true, 0 steer errors, no console errors beyond the upstream 404s (`/null`, an ambience mp3 and a cloud texture), and `health()` stayed ok |
+| Blocks match osm.org at five spot checks; the map is not mirrored | **Pass**, see the table below |
+| `state().violations` is 0 | **Pass**: 0 throughout the drive, 0 in the plan. `mapkit.test.js` also checks the plan by brute force: more than 10,000 footprint points (12,365) against every road sample |
+| Within +40 draw calls and +80k triangles | **Pass** (WebGL counters). The whole frame used 75-115 draw calls and at most 684k triangles over the drive. The budget over the rural baseline is 129 and 823k. At the spawn the map layer added 18 draw calls and 42.2k triangles; its own meshes never held more than 41k triangles |
+| Rural pin | **Pass.** After `content.map.apply('synth-town-01', '2026.11')`, `content.map.check` gave `{ ok: true }`, and there is no map layer |
+| Tests | `test:world` 229 tests, all pass (was 209). `test:build` 6 and `test:content` 35 pass. `world:check`: "2 worlds, 2 maps checked, all identical" |
+
+**Spot checks.** Five buildings along the route were fetched from the OpenStreetMap API by way id and compared in two ways.
+- **Outline.** Their real outlines were projected with the pack's origin and compared corner by corner with the pack.
+- **Side.** The side of the road each stands on, from the real coordinates, was compared with the side the plan puts it on (side +1 is the driver's right).
+
+| Way | Node | Zone | Distance (m) | Real side | Plan side | Corners | Worst corner (m) | Centroid |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| w208115389 | 8 | urban | 23.2 | right | right | 8 / 8 | 0.06 | 48.768402, 11.407081 |
+| w208115293 | 30 | urban | 26.6 | right | right | 4 / 4 | 0.04 | 48.768031, 11.409751 |
+| w206150426 | 73 | urban | 26.4 | left | left | 4 / 4 | 0.05 | 48.769208, 11.413715 |
+| w87396497 | 156 | rural | 30.9 | left | left | 4 / 4 | 0.04 | 48.773367, 11.422543 |
+| w73420452 (retail) | 301 | urban | 24.0 | right | right | 10 / 11 | 0.05 | 48.771547, 11.439246 |
+
+- **Not mirrored.** All five stand on their real side. A mirrored map would swap at least the sides.
+- **Corners.** They agree within 4-6 cm, the decimetre rounding of the pack.
+- **Back to WGS84.** At runtime, `world.toWgs84` on each plan centroid lands 3-5 cm from the real one. w73420452 is the exception at 1.92 m, an artefact of averaging vertices: the importer dropped one collinear node of its 11.
+- **Meshes.** For the three buildings in chunks that were built, the mesh vertex nearest the plan's first corner lies on it (0 m, `_debugMapBuilding`).
+
+`map.test.js` adds:
+- the plan once the chain checks out: state counts, `builtCells`, `_builtAt` / `_clearAt` at a footprint and not on the road, `toWgs84` of a building;
+- no map scenery on the rural road;
+- pack data that fails closed: a changed `network.json` or `areas.json` gives `hash_mismatch`, a truncated one `bad_json`, a missing one `fetch_failed`, and a reformatted one still loads.
+
+### S.6 Changes from the plan
+
+1. **The plan is in `packages/world-plan/src/mapkit/`**, not `src/world/scenery/plan.js`. It is pure, so Node tests check it bit for bit against the corridor; the runtime files bundle it.
+2. **No building exclusions in `corridor.json`** (§4.5, P.4). The runtime applies the clearance rule to the replayed road, so the corridor, its pins and `WORLD_ROUTE_VERSION` did not change.
+3. **Junction patches are the side streets' own ribbons**, run 0.6 m onto the carriageway in the engine's road material, not separate quads. A marked street keeps its markings up to the mouth.
+4. **Map worlds stand on level ground** (the `flat` terrain profile). Buildings and side streets need the ground beside the road at road height, and OSM has no elevation.
+5. **`props.js` is not built.** There are no lamp posts, street trees or other furniture yet. They fit WP18 / WP19, which need them too.
+6. **Decoration rules are unchanged** (P.3 called them provisional). They come from the pinned corridor, and changing them means a new `WORLD_ROUTE_VERSION`.
+7. **Lane-count steps still have no taper** (R.7). This, too, needs a new corridor version, and it is left for a later route rebuild.
+
+### S.7 Not verified, known limits
+
+- **Green ground between the sidewalks and the buildings.** The engine's terrain stays grass beyond the apron. A paved ground layer fits WP19 (urban).
+- **The worst streaming frame is about 3.3 ms**, above the 2 ms target. The excess comes from the per-sample estimate and GC pauses, not from any one item.
+- **Loading has larger steps:** up to 24.9 ms in one step while the game loads, within its 40 ms budget.
+- **Heights come from the ground under each footprint.** On level ground that is the road's height; on a DEM (later) the plinth would have to cover slopes.
+- **Traffic on a map world was not checked** (as in R.7).
+- **Not checked on a deployment**, nor at other view LODs than the default.
+- **Only Ingolstadt and the fixture town were planned.** A pack with dense buildings right at the kerb would cut or drop more; the fixture tests cover cutting.

@@ -135,12 +135,14 @@ corridors and the self-proximity check) shared by tools and tests: plain ES
 modules, no dependencies, no I/O. `scripts/build-world.js` also bundles
 `packages/world-plan/src/terrain.js`, `stamps.js`, `deco.js`, `kits.js`,
 `hwkit.js`, `synth/rng.js`, `synth/profile.js`, `synth/highway.js`,
-`corridor/steer.js`, `pack/hash.js` and `projection.js` into
-`world.js`, in one scope with `src/world/`, so keep those files free of
-imports and their top-level names distinct (`src/world/WorldPanel.js`, the
+`corridor/steer.js`, `pack/hash.js`, `pack/pack.js`, `projection.js`,
+`mapkit/plan.js` and `mapkit/mesh.js` into `world.js`, in one scope with
+`src/world/`, so keep those files free of imports (except of each other:
+`pack/pack.js` imports `pack/hash.js`, and the build strips every import) and
+their top-level names distinct (`src/world/WorldPanel.js`, the
 settings-sidebar section, prefixes its names `WP_` / `wp`; the scenery files
-use `SC_` / `sc`; `hwkit.js` uses `HK_` / `hk`; `pack/hash.js` uses `pk` /
-`PK_`; `src/world/loader.js` uses `LD_` / `ld`). The API side
+use `SC_` / `sc`; `hwkit.js` uses `HK_` / `hk`; `pack/` uses `pk` / `PK_`;
+`mapkit/` uses `MK_` / `mk`; `src/world/loader.js` uses `LD_` / `ld`). The API side
 (`world.*` config keys, `PromptDrive.world.*`, world events) delegates to the
 facade: validation lives in `src/world/registry.js` (`WorldRoads.check`), not
 in `src/api/`. `stamps.js` reproduces the engine's `laneSync` /
@@ -167,8 +169,26 @@ failure, so a failed map never builds a road. It shows a blocking overlay
 and emits `loadError` (the API's `worldError`, `kind:'load'`; `health()`
 says `engine:'error'`). Everything the engine asks before `generate()`
 (`_hand`, `_lanes`, `_deco`, `_on`, the progress suffix) is known from the
-pin, synchronously. `network.json` and `areas.json` are not fetched yet
-(WP16). The map credit lives in `#game-main` (z-index 50, below the HUD bars).
+pin, synchronously. The same fetch brings the pack's `network.json` and
+`areas.json`, decoded with `decodeWorldPack` against the pinned pack id
+(WP16); they fail closed like the chain. The map credit lives in
+`#game-main` (z-index 50, below the HUD bars).
+
+**Map scenery** (WP16, worlds-plan Appendix S): a map world's buildings, side
+streets and junction mouths. The plan is pure, in
+`packages/world-plan/src/mapkit/` (`plan.js`: corridor replay, clearance,
+side streets, chunks; `mesh.js`: building, street and sidewalk arrays and the
+atlas layout; `MK_` / `mk` names). It replays the corridor instead of reading
+live nodes (WP15 showed they are equal). `src/world/scenery/source-osm.js`
+plans once in `adoptMap`, `build-buildings.js` (`ScMapLayer`) streams 16-node
+chunks of two meshes against `SC_MAP_BUDGET_MS` per frame, and `atlas.js`
+paints the facade atlas at runtime. Every kept footprint goes into the
+`worldBuilt` raster: `_builtAt` (the `WR_builtAt` seam in `WR_nearTreeOk`) and
+`_clearAt` keep trees out of buildings. Side-street mouths cut the kerb kit
+through the frames' `gapL` / `gapR`. `state().violations` must stay 0, and
+`mapkit.test.js` pins Ingolstadt's plan counts: bump `MK_PLAN_VERSION` and
+update those counts when the plan's output changes. Map worlds use the `flat`
+terrain profile.
 
 **OSM import and world packs** (WP12, worlds-plan Appendix O) are Node-only so
 far, in `packages/world-plan/src/`: `osm/` (Overpass query, parse, tag rules
@@ -183,9 +203,9 @@ changes. The fixtures `test/fixtures/*.osm.json` are synthetic (not OSM data)
 and generated: edit `test/fixtures/make-fixtures.js` and rerun it, or a test
 fails on the stale file. Never commit a real Overpass response outside a
 `worlds/<id>/<ver>/` pack with its ODbL `LICENSE` and `NOTICE.md`. Only
-`pack/hash.js` (and `projection.js`) are bundled so far, for the map loader;
-if more of these files are bundled, the `poly` / `tri` / `pk` / `PK_`
-prefixes keep their top-level names distinct.
+`pack/hash.js`, `pack/pack.js` (and `projection.js`) are bundled so far, for
+the map loader; if more of these files are bundled, the `poly` / `tri` / `pk`
+/ `PK_` prefixes keep their top-level names distinct.
 
 **Routes, corridors and map chains** (WP13, worlds-plan Appendix P) are
 Node-only too: `route/` (route graph and edge-based A*: one-ways, no U-turns,

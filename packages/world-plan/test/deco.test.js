@@ -129,6 +129,45 @@ test('cells remember the newest node; prune forgets the old ones', () => {
   assert.equal(r.clearedAt(95, 0), false);
 });
 
+test('a footprint ring clears every cell it touches, grown by its pad (WP16)', () => {
+  const r = createClearRaster();
+  // A 20 x 12 m L-shaped block (a notch cut from one corner), padded by 1 m.
+  const ring = [100, 50, 120, 50, 120, 62, 110, 62, 110, 56, 100, 56];
+  const n = r.addRing(ring, 7, 1);
+  assert.ok(n > 0);
+  assert.equal(r.size(), n);
+  const inRing = (x, z) => {
+    let inside = false;
+    for (let i = 0, j = 5; i < 6; j = i++) {
+      const [ax, az, bx, bz] = [ring[2 * j], ring[2 * j + 1], ring[2 * i], ring[2 * i + 1]];
+      if ((bz > z) !== (az > z) && x < ((ax - bx) * (z - bz)) / (az - bz) + bx) inside = !inside;
+    }
+    return inside;
+  };
+  const edgeDist = (x, z) => {
+    let d = Infinity;
+    for (let i = 0, j = 5; i < 6; j = i++) d = Math.min(d, segDist({ x: ring[2 * j], z: ring[2 * j + 1] }, { x: ring[2 * i], z: ring[2 * i + 1] }, x, z));
+    return d;
+  };
+  for (let x = 90; x <= 130; x += 0.5) {
+    for (let z = 40; z <= 72; z += 0.5) {
+      const d = inRing(x, z) ? 0 : edgeDist(x, z);
+      if (d <= 1) assert.equal(r.clearedAt(x, z), true, 'touched ' + x + ',' + z);
+      if (d > 1 + 10 * Math.SQRT2) assert.equal(r.clearedAt(x, z), false, 'far ' + x + ',' + z);
+    }
+  }
+  assert.equal(r.clearedAt(150, 55), false);
+  // The newest node wins; prune forgets the footprint once the road is past it.
+  assert.equal(r.prune(7), 0);
+  assert.equal(r.prune(8), n);
+  assert.equal(r.size(), 0);
+  // Degenerate input marks nothing.
+  assert.equal(r.addRing([0, 0, 1, 1], 1, 1), 0, 'two points');
+  assert.equal(r.addRing([0, 0, NaN, 1, 2, 2], 1, 1), 0, 'non-finite');
+  assert.equal(r.addRing(null, 1, 1), 0);
+  assert.equal(r.size(), 0);
+});
+
 test('the raster ignores bands of zero and non-finite input; keys work far from the origin', () => {
   const r = createClearRaster();
   assert.equal(r.add(null), 0);

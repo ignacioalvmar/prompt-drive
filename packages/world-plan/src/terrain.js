@@ -51,6 +51,23 @@ export const TERRAIN_PROFILES = Object.freeze({
     roadWidth: 3,
     smoothWindow: 7,
   }),
+  // Map worlds (WP16): OpenStreetMap has no elevation, and buildings and side
+  // streets stand on the ground beside the road, so the ground is level
+  // (heightScale 0: every bump is 0 and the ground is heightOffset) at the
+  // gentle profile's mean height. A DEM may replace it later (S4).
+  flat: Object.freeze({
+    label: 'Level ground, no water (map worlds)',
+    heightmap: Object.freeze({
+      heightScale: 0,
+      heightOffset: 50,
+      resolutions: Object.freeze([2, 6]),
+      compound: false,
+      squared: true,
+      depthHeightFactor: 0.5,
+    }),
+    roadWidth: 3,
+    smoothWindow: 7,
+  }),
 });
 
 /**

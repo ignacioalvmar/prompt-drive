@@ -183,6 +183,60 @@ test('stretches joined at a shared frame meet exactly, and only real ends get ca
   assert.equal(g2.triangles, 2 * faces * 80 * 2 + capTris);
 });
 
+test('a side street mouth: a gap in one side, sealed on that side only (WP16)', () => {
+  const urban = kitForProfile('urban');
+  // Straight along +x, one sample per metre; the driver's right is +z.
+  const frames = engineFrames([[20, 0]], 0, 8, 3.2, () => urban);
+  for (let m = 30; m < 40; m++) frames[m].gapR = true;
+  const g = buildKerbArrays(frames, {});
+  assert.deepEqual(g.runs.map((r) => [r.s, r.e, r.gapL, r.gapR]), [[0, 30, false, false], [30, 40, false, true], [40, 80, false, false]]);
+  for (let i = 0; i < g.positions.length / 3; i++) {
+    const [x, , z] = vec(g.positions, i);
+    if (z > 0) assert.ok(!(x > 30 + 1e-9 && x < 40 - 1e-9), `right-side vertex in the gap at x ${x}`);
+  }
+  // The left side runs on unbroken: vertices all along the gap.
+  const leftXs = [];
+  for (let i = 0; i < g.positions.length / 3; i++) if (vec(g.positions, i)[2] < 0) leftXs.push(vec(g.positions, i)[0]);
+  for (let x = 31; x < 40; x++) assert.ok(leftXs.some((v) => Math.abs(v - x) < 1e-9), `left side at x ${x}`);
+  // Quads: 80 samples a side, less the 10 of the gap; caps: both stretch ends
+  // on each side, and the gap's two edges on the right.
+  const faces = urban.faces.length;
+  const capTris = kitCaps(urban).length * 2;
+  assert.equal(g.triangles, 2 * faces * (80 + 70) + capTris * (2 + 4));
+  assertWinding(g);
+  // A gap on both sides makes no run there; on the left it mirrors the right.
+  const both = engineFrames([[20, 0]], 0, 8, 3.2, () => urban);
+  for (let m = 30; m < 40; m++) both[m].gapL = both[m].gapR = true;
+  assert.deepEqual(buildKerbArrays(both, {}).runs.map((r) => [r.s, r.e]), [[0, 30], [40, 80]]);
+  const left = engineFrames([[20, 0]], 0, 8, 3.2, () => urban);
+  for (let m = 30; m < 40; m++) left[m].gapL = true;
+  assert.equal(buildKerbArrays(left, {}).triangles, g.triangles);
+});
+
+test('stretch-end caps can be chosen per side', () => {
+  const urban = kitForProfile('urban');
+  const frames = engineFrames([[20, 0]], 0, 8, 3.2, () => urban);
+  const capTris = kitCaps(urban).length * 2;
+  const quads = 2 * urban.faces.length * 80 * 2;
+  assert.equal(buildKerbArrays(frames, {}).triangles, quads + 4 * capTris);
+  assert.equal(buildKerbArrays(frames, { capStart: false, capEnd: false }).triangles, quads);
+  const g = buildKerbArrays(frames, { capStart: [false, true], capEnd: [true, false] });
+  assert.equal(g.triangles, quads + 2 * capTris);
+  // The right side's start cap and the left side's end cap: the vertices
+  // outside the swept strips.
+  const inStrip = new Set();
+  for (const s of g.strips) for (let i = s.base; i < s.base + s.count; i++) inStrip.add(i);
+  let capVerts = 0;
+  for (let i = 0; i < g.positions.length / 3; i++) {
+    if (inStrip.has(i)) continue;
+    capVerts++;
+    const [x, , z] = vec(g.positions, i);
+    assert.ok((z > 0 && Math.abs(x) < 1e-9) || (z < 0 && Math.abs(x - 80) < 1e-9), `cap vertex at ${x}, ${z}`);
+  }
+  assert.ok(capVerts > 0);
+  assertWinding(g);
+});
+
 test('a kit change mid-stretch makes two runs; a rural stretch makes nothing', () => {
   const urban = kitForProfile('urban');
   const sub = kitForProfile('suburban');

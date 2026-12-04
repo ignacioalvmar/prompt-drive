@@ -1,0 +1,604 @@
+// Map scenery (worlds-plan.md §4.8, WP16): the plan of a map world's
+// buildings and side streets (mapkit/plan.js) and their vertex arrays
+// (mapkit/mesh.js), on synthetic roads and on the committed packs.
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import {
+  MK_LIMITS, MK_PLAN_VERSION, mkCorridor, mkNearest, mkNodeReach, mkNearNode, mkNodeSpan, mkClearance, mkPlanMap, mkInGap,
+  mkBuildingForm, mkKindClass,
+} from '../src/mapkit/plan.js';
+import { MK_ATLAS, MK_WALL_GAIN, MK_PLAIN, mkBandV, mkArrays, mkRoadArrays, mkBuildingArrays, mkStreetArrays, mkWalkArrays } from '../src/mapkit/mesh.js';
+import { runCorridor, expandSegments, normalAt } from '../src/recurrence.js';
+import { decodeWorldPack } from '../src/pack/pack.js';
+import { compileStamps, stampAt } from '../src/stamps.js';
+import { compileDeco, decoAt } from '../src/deco.js';
+import { kitForProfile, kitOuter } from '../src/kits.js';
+
+const REPO = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+const close = (a, b, eps, msg) => assert.ok(Math.abs(a - b) <= eps, `${msg}: ${a} vs ${b}`);
+
+// --- helpers -----------------------------------------------------------------------
+
+/** A corridor from steer segments, constant width and pavement. */
+function corridorOf(segments, nodes, opts) {
+  const o = opts || {};
+  const table = expandSegments(segments);
+  return mkCorridor({
+    pose0: o.pose0 || { x: 0, z: 0, a: 0 },
+    steerAt: (k) => (k < table.length ? table[k] : 0),
+    widthAt: () => (o.w == null ? 3.5 : o.w),
+    outerAt: () => (o.outer == null ? 2 : o.outer),
+    profileAt: () => o.profile || 'urban',
+    nodes,
+    stop: o.stop,
+  });
+}
+
+const dm = (pts) => pts.map((v) => Math.round(v * 10));
+
+/** A decoded-pack building: an axis-aligned rectangle (m). */
+function rect(id, x0, z0, x1, z1, extra) {
+  return Object.assign({ id, kind: 'yes', outer: dm([x0, z0, x1, z0, x1, z1, x0, z1]), holes: [], tri: [0, 1, 2, 0, 2, 3], h: null, levels: null, roof: null }, extra || {});
+}
+
+function street(id, cls, pts, extra) {
+  return Object.assign({ id, cls, geom: dm(pts), lanesF: 1, lanesB: 1, laneW: 30, oneway: false }, extra || {});
+}
+
+/** Every building and street sits in exactly one chunk, the one its k0 names, and the chunk lasts to its k1. */
+function assertChunks(plan) {
+  for (const [key, list] of [['buildings', plan.buildings], ['streets', plan.streets]]) {
+    const seen = new Array(list.length).fill(0);
+    for (const [c, rec] of plan.chunks) {
+      for (const i of rec[key]) {
+        seen[i] += 1;
+        const it = list[i];
+        assert.equal(c, Math.max(0, Math.floor(it.k0 / plan.chunkNodes)), `${key} ${i} chunk`);
+        assert.ok(rec.k1 >= it.k1, `${key} ${i}: chunk ${c} ends at ${rec.k1} before ${it.k1}`);
+        assert.ok(it.k0 <= it.k && it.k <= it.k1, `${key} ${i}: k0 ${it.k0} <= k ${it.k} <= k1 ${it.k1}`);
+      }
+    }
+    assert.ok(seen.every((n) => n === 1), `${key}: each in one chunk`);
+  }
+}
+
+/**
+ * Clearance by brute force, independent of the plan's grids: every point of
+ * every kept footprint's outline (every 0.5 m) keeps w + pavement + 0.3 m from
+ * the road's centre line, w and pavement taken at the nearest point.
+ */
+function assertClear(plan, cor) {
+  const segs = [];
+  for (let s = 0; s + 1 < cor.samples; s++) segs.push(s);
+  let checked = 0;
+  for (const b of plan.buildings) {
+    const r = b.outer;
+    let x0 = Infinity;
+    let z0 = Infinity;
+    let x1 = -Infinity;
+    let z1 = -Infinity;
+    for (let i = 0; i < r.length; i += 2) {
+      x0 = Math.min(x0, r[i]);
+      x1 = Math.max(x1, r[i]);
+      z0 = Math.min(z0, r[i + 1]);
+      z1 = Math.max(z1, r[i + 1]);
+    }
+    const near = segs.filter((s) => {
+      const sx0 = Math.min(cor.sx[s], cor.sx[s + 1]);
+      const sx1 = Math.max(cor.sx[s], cor.sx[s + 1]);
+      const sz0 = Math.min(cor.sz[s], cor.sz[s + 1]);
+      const sz1 = Math.max(cor.sz[s], cor.sz[s + 1]);
+      return sx1 > x0 - 15 && sx0 < x1 + 15 && sz1 > z0 - 15 && sz0 < z1 + 15;
+    });
+    if (!near.length) continue;
+    const n = r.length >> 1;
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      const len = Math.hypot(r[2 * j] - r[2 * i], r[2 * j + 1] - r[2 * i + 1]);
+      const steps = Math.max(1, Math.ceil(len / 0.5));
+      for (let t = 0; t < steps; t++) {
+        const px = r[2 * i] + ((r[2 * j] - r[2 * i]) * t) / steps;
+        const pz = r[2 * i + 1] + ((r[2 * j + 1] - r[2 * i + 1]) * t) / steps;
+        let best = Infinity;
+        let bk = 0;
+        for (const s of near) {
+          const dx = cor.sx[s + 1] - cor.sx[s];
+          const dz = cor.sz[s + 1] - cor.sz[s];
+          const l2 = dx * dx + dz * dz;
+          let u = l2 > 0 ? ((px - cor.sx[s]) * dx + (pz - cor.sz[s]) * dz) / l2 : 0;
+          u = Math.max(0, Math.min(1, u));
+          const d = Math.hypot(cor.sx[s] + u * dx - px, cor.sz[s] + u * dz - pz);
+          if (d < best) {
+            best = d;
+            bk = cor.sk[s] + u * (cor.sk[s + 1] - cor.sk[s]);
+          }
+        }
+        const k = Math.min(cor.nodes - 1, Math.floor(bk));
+        const k2 = Math.min(cor.nodes - 1, k + 1);
+        const w = cor.w[k] + (bk - k) * (cor.w[k2] - cor.w[k]);
+        const need = w + cor.outer[k] + MK_LIMITS.clearMargin;
+        assert.ok(best >= need - 0.02, `${b.id} at ${px.toFixed(2)}, ${pz.toFixed(2)}: ${best.toFixed(3)} m from the road, needs ${need.toFixed(3)}`);
+        checked++;
+      }
+    }
+  }
+  return checked;
+}
+
+/** Load a committed chain and plan it as source-osm.js does. */
+function planChain(mapDir, worldDir) {
+  const files = {};
+  for (const f of ['manifest.json', 'network.json', 'areas.json', 'LICENSE', 'NOTICE.md']) files[f] = fs.readFileSync(path.join(REPO, worldDir, f), 'utf8');
+  const res = decodeWorldPack(files);
+  assert.equal(res.ok, true, JSON.stringify(res));
+  const C = JSON.parse(fs.readFileSync(path.join(REPO, mapDir, 'corridor.json'), 'utf8'));
+  const table = [];
+  for (const [n, q] of C.steer.runs) for (let i = 0; i < n; i++) table.push(q / C.steer.quant);
+  const stamps = compileStamps(C.lanes, 3);
+  const deco = compileDeco(C.deco);
+  // The run-out stops 200 m outside the pack's data (SC_MAP_REACH).
+  let x0 = Infinity;
+  let z0 = Infinity;
+  let x1 = -Infinity;
+  let z1 = -Infinity;
+  const take = (flat) => {
+    for (let i = 0; i + 1 < flat.length; i += 2) {
+      x0 = Math.min(x0, flat[i] / 10);
+      x1 = Math.max(x1, flat[i] / 10);
+      z0 = Math.min(z0, flat[i + 1] / 10);
+      z1 = Math.max(z1, flat[i + 1] / 10);
+    }
+  };
+  for (const b of res.world.areas.buildings) take(b.outer);
+  for (const e of res.world.network.edges) take(e.geom);
+  const reach = Math.max(MK_LIMITS.buildingRange, MK_LIMITS.streetRange) + 50;
+  const cor = mkCorridor({
+    pose0: C.pose0,
+    steerAt: (k) => (k < table.length ? table[k] : 0),
+    widthAt: (k) => {
+      const s = stampAt(stamps, k);
+      return s ? s.w : 3;
+    },
+    outerAt: (k) => {
+      const kit = kitForProfile(decoAt(deco, k));
+      return kit && kit.kerb ? kitOuter(kit) : 0;
+    },
+    profileAt: (k) => {
+      const d = decoAt(deco, k);
+      return d ? d.name : null;
+    },
+    nodes: C.routeEndNode + 2000,
+    stop: (k, x, z) => k > C.routeEndNode && (x < x0 - reach || x > x1 + reach || z < z0 - reach || z > z1 + reach),
+  });
+  const plan = mkPlanMap(res.world, cor, { skipEdges: C.edges.list.map((e) => e[0]), chunkNodes: 16 });
+  return { C, cor, plan, world: res.world };
+}
+
+// --- the corridor --------------------------------------------------------------------
+
+const CURVY = [[10, 0], [6, 0.5], [20, -0.3], [3, 1.13], [12, 0], [2, -1.5], [20, 0]];
+
+test('mkCorridor replays the engine recurrence bit for bit, with its spline samples', () => {
+  const cor = corridorOf(CURVY, 90, { pose0: { x: 12.5, z: -40, a: 0.7 } });
+  const table = expandSegments(CURVY);
+  const ref = runCorridor({ x: 12.5, z: -40, a: 0.7 }, (k) => (k < table.length ? table[k] : 0), 89);
+  assert.equal(cor.nodes, 90);
+  for (let k = 0; k < 90; k++) {
+    assert.equal(cor.x[k], ref[k].x, 'x ' + k);
+    assert.equal(cor.z[k], ref[k].z, 'z ' + k);
+    assert.equal(cor.a[k], ref[k].a, 'a ' + k);
+  }
+  const S = MK_LIMITS.samples;
+  assert.equal(cor.samples, 89 * S + 1);
+  for (let k = 0; k < 89; k++) {
+    const p = ref[k];
+    const q = ref[k + 1];
+    for (let j = 0; j < S; j++) {
+      const m = k * S + j;
+      const t = j / S;
+      const u = 1 - t;
+      close(cor.sx[m], u * u * p.x + 2 * t * u * q.cx + t * t * q.x, 1e-9, 'sample x ' + m);
+      close(cor.sz[m], u * u * p.z + 2 * t * u * q.cz + t * t * q.z, 1e-9, 'sample z ' + m);
+      assert.equal(cor.sk[m], k + t);
+      close(Math.hypot(cor.snx[m], cor.snz[m]), 1, 1e-12, 'unit normal');
+    }
+    // At a node the normal is the engine's (the driver's right).
+    const n = normalAt(p.a);
+    close(cor.snx[k * S], n.x, 1e-12, 'normal x ' + k);
+    close(cor.snz[k * S], n.z, 1e-12, 'normal z ' + k);
+  }
+  assert.equal(cor.sk[cor.samples - 1], 89);
+});
+
+test('mkCorridor stops where stop() says, never at the first or last node', () => {
+  const seen = [];
+  const cor = corridorOf(CURVY, 100, {
+    stop: (k, x, z) => {
+      seen.push(k);
+      assert.ok(Number.isFinite(x) && Number.isFinite(z));
+      return k === 37;
+    },
+  });
+  assert.equal(seen[0], 1, 'not asked at node 0');
+  assert.equal(seen[seen.length - 1], 37);
+  assert.equal(cor.nodes, 38);
+  for (const arr of [cor.x, cor.z, cor.a, cor.w, cor.outer, cor.profile]) assert.equal(arr.length, 38);
+  assert.equal(cor.samples, 37 * MK_LIMITS.samples + 1);
+  const ref = corridorOf(CURVY, 100);
+  for (let k = 0; k < 38; k++) assert.equal(cor.x[k], ref.x[k]);
+  const never = corridorOf(CURVY, 50, { stop: (k) => k === 49 });
+  assert.equal(never.nodes, 50, 'the last node is never a stop');
+});
+
+test('mkNodeReach finds what a full scan of the road nodes finds, at any range', () => {
+  const cor = corridorOf(CURVY, 90);
+  let x0 = Infinity;
+  let x1 = -Infinity;
+  let z0 = Infinity;
+  let z1 = -Infinity;
+  for (let k = 0; k < cor.nodes; k++) {
+    x0 = Math.min(x0, cor.x[k]);
+    x1 = Math.max(x1, cor.x[k]);
+    z0 = Math.min(z0, cor.z[k]);
+    z1 = Math.max(z1, cor.z[k]);
+  }
+  // A seeded walk over the box and 400 m round it.
+  let seed = 12345;
+  const rnd = () => ((seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) / 4294967296);
+  let hits = 0;
+  let misses = 0;
+  for (let i = 0; i < 3000; i++) {
+    const x = x0 - 400 + rnd() * (x1 - x0 + 800);
+    const z = z0 - 400 + rnd() * (z1 - z0 + 800);
+    for (const range of [30, MK_LIMITS.streetRange, MK_LIMITS.buildingRange, 400]) {
+      let best = range * range;
+      let bk = -1;
+      let k0 = Infinity;
+      let k1 = -Infinity;
+      for (let s = 0; s < cor.samples; s += MK_LIMITS.samples) {
+        const d2 = (cor.sx[s] - x) ** 2 + (cor.sz[s] - z) ** 2;
+        if (d2 > range * range) continue;
+        if (d2 <= best) {
+          best = d2;
+          bk = cor.sk[s];
+        }
+        k0 = Math.min(k0, cor.sk[s]);
+        k1 = Math.max(k1, cor.sk[s]);
+      }
+      const got = mkNodeReach(cor, x, z, range);
+      if (bk < 0) {
+        assert.equal(got, null, `${x}, ${z} @ ${range}`);
+        misses++;
+        continue;
+      }
+      hits++;
+      assert.equal(got.k, bk);
+      close(got.d, Math.sqrt(best), 1e-9, 'd');
+      assert.deepEqual([got.k0, got.k1], [k0, k1]);
+      assert.deepEqual(mkNearNode(cor, x, z, range), { k: got.k, d: got.d });
+      assert.deepEqual(mkNodeSpan(cor, x, z, range), { k0, k1 });
+    }
+  }
+  assert.ok(hits > 1000 && misses > 1000, `both cases seen (${hits} / ${misses})`);
+});
+
+test('mkNearest: distance, side (+1 the driver\'s right), node and road data', () => {
+  const cor = corridorOf([[30, 0]], 30, { w: 3.2, outer: 2.35 });
+  // Along +x: the right (the engine normal) is +z.
+  const r = mkNearest(cor, 104, 5);
+  close(r.d, 5, 1e-9, 'd');
+  assert.equal(r.side, 1);
+  close(r.k, 10.4, 1e-9, 'k');
+  assert.deepEqual([r.w, r.outer, r.profile], [3.2, 2.35, 'urban']);
+  close(r.qx, 104, 1e-9, 'qx');
+  assert.equal(mkNearest(cor, 104, -5).side, -1);
+  assert.equal(mkNearest(cor, 104, MK_LIMITS.fineReach + 10), null, 'beyond the fine grid');
+});
+
+test('mkClearance: margin beyond the pavement plus 0.3 m, Infinity when far', () => {
+  const cor = corridorOf([[30, 0]], 30, { w: 3.5, outer: 2 });
+  const need = 3.5 + 2 + MK_LIMITS.clearMargin;
+  const at = (z) => mkClearance(cor, [100, z, 110, z, 110, z + 8, 100, z + 8]);
+  close(at(6.3).margin, 6.3 - need, 1e-9, 'clear');
+  close(at(-14.3).margin, 6.3 - need, 1e-9, 'the far edge of a block on the left');
+  close(at(4).margin, 4 - need, 1e-9, 'too close');
+  assert.equal(at(4).near.side, 1);
+  const far = mkClearance(cor, [100, 40, 110, 40, 110, 50, 100, 50]);
+  assert.equal(far.margin, Infinity);
+  assert.equal(far.near, null);
+});
+
+// --- the plan on a synthetic world --------------------------------------------------
+
+/** A straight road along +x (60 nodes), urban, w 3.5 m, pavement 2 m: footprints need 5.8 m. */
+function syntheticPlan() {
+  const cor = corridorOf([[60, 0]], 60);
+  const world = {
+    network: {
+      edges: [
+        street('road', 'primary', [0, 0, 590, 0], { lanesF: 2, lanesB: 2 }),
+        street('cross', 'residential', [200, -60, 200, 60]),
+        street('far', 'residential', [200, 400, 300, 400]),
+      ],
+    },
+    areas: {
+      buildings: [
+        rect('w1', 100, 9, 120, 19),
+        rect('w2', 140, 4.5, 160, 14.5),
+        rect('w3', 60, 2, 80, 10),
+        rect('w4', 100, -19, 120, -9),
+        rect('w5', 300, 400, 320, 410),
+      ],
+    },
+  };
+  return { cor, world, plan: mkPlanMap(world, cor, { skipEdges: ['road'], chunkNodes: 16 }) };
+}
+
+test('the clearance rule keeps, cuts or drops each footprint near the road', () => {
+  const { cor, plan } = syntheticPlan();
+  assert.equal(plan.version, MK_PLAN_VERSION);
+  const s = plan.stats;
+  assert.deepEqual([s.near, s.kept, s.shrunk, s.dropped, s.violations], [4, 3, 1, 1, 0]);
+  const byId = Object.fromEntries(plan.buildings.map((b) => [b.id, b]));
+  assert.deepEqual(Object.keys(byId).sort(), ['w1', 'w2', 'w4']);
+  assert.deepEqual(plan.dropped.map((d) => d.id), ['w3'], 'a 3.8 m cut is more than 2.5 m');
+  assert.equal(byId.w1.clip, 'none');
+  assert.equal(byId.w4.clip, 'none');
+  // w2 came to 4.5 m: cut back to the pavement + 0.3 m, a flat roof on what is left.
+  const w2 = byId.w2;
+  assert.equal(w2.clip, 'shrunk');
+  close(w2.cut, 5.8 - 4.5, 0.03, 'cut depth');
+  assert.equal(w2.form.roof, 'flat');
+  const zMin = Math.min(...w2.outer.filter((_v, i) => i % 2 === 1));
+  assert.ok(zMin >= 5.8 && zMin < 5.9, `the cut face at ${zMin}`);
+  close(w2.area, 20 * (14.5 - zMin), 1e-6, 'area after the cut');
+  assert.ok(mkClearance(cor, w2.outer).margin >= 0);
+  assert.equal(w2.tris.length % 6, 0, 'the roof triangles were cut with it');
+  // Sides and nodes.
+  assert.deepEqual([byId.w1.side, byId.w2.side, byId.w4.side], [1, 1, -1]);
+  assert.equal(byId.w1.k, 11);
+  assert.deepEqual([byId.w1.k0, byId.w1.k1], [0, 25], 'in view from node 0 to 25 (150 m)');
+  assertChunks(plan);
+  assertClear(plan, cor);
+});
+
+test('a crossing street: two pieces with mouths onto the road, kerb gaps both sides, sidewalks', () => {
+  const { cor, plan } = syntheticPlan();
+  assert.equal(plan.streets.length, 1, 'the road\'s own edge is skipped, the far street is out of range');
+  const st = plan.streets[0];
+  assert.equal(st.id, 'cross');
+  assert.equal(st.hw, 3);
+  assert.equal(st.marked, false, 'residential streets carry no lines');
+  assert.equal(st.pieces.length, 2);
+  for (const p of st.pieces) {
+    assert.equal(p.mouths.length, 1);
+    const zs = [];
+    for (const edge of [p.left, p.right]) for (let i = 0; i < edge.length; i += 3) zs.push(edge[i + 1]);
+    const inner = Math.min(...zs.map(Math.abs));
+    close(inner, 3.5 - MK_LIMITS.mouthOverlap, 1e-6, 'the patch reaches over the edge line');
+  }
+  const sides = st.pieces.map((p) => p.mouths[0].side).sort();
+  assert.deepEqual(sides, [-1, 1]);
+  for (const side of ['left', 'right']) {
+    assert.equal(plan.gaps[side].length, 1, side);
+    const [k0, k1] = plan.gaps[side][0];
+    close(k0, 19.7 - MK_LIMITS.gapPad, 0.02, side + ' gap start');
+    close(k1, 20.3 + MK_LIMITS.gapPad, 0.02, side + ' gap end');
+    assert.equal(mkInGap(plan.gaps[side], 20), true);
+    assert.equal(mkInGap(plan.gaps[side], 19.5), false);
+    assert.equal(mkInGap(plan.gaps[side], 21), false);
+  }
+  assert.equal(plan.stats.mouths, 2);
+  // Sidewalks both sides of the street, each cut at the pavement's outer edge.
+  assert.equal(st.walks.length, 4);
+  for (const w of st.walks) {
+    for (const edge of [w.left, w.right]) {
+      for (let i = 0; i < edge.length; i += 3) assert.ok(Math.abs(edge[i + 1]) >= 3.5 + 2 - 1e-6, `walk at z ${edge[i + 1]}`);
+    }
+  }
+  assert.equal(mkPlanMap(syntheticPlan().world, cor, { skipEdges: ['road'] }).streets.length, 1, 'deterministic');
+});
+
+test('the plan is the same every time', () => {
+  const a = syntheticPlan().plan;
+  const b = syntheticPlan().plan;
+  const strip = (p) => JSON.stringify({ b: p.buildings, s: p.streets, g: p.gaps, c: [...p.chunks], st: p.stats });
+  assert.equal(strip(a), strip(b));
+});
+
+test('building form: tagged height, levels, kind defaults, roofs', () => {
+  assert.equal(mkKindClass('house'), 'house');
+  assert.equal(mkKindClass('garage'), 'small');
+  assert.equal(mkKindClass('nonsense'), 'block');
+  assert.equal(mkKindClass(undefined), 'block');
+  const f = (b, profile, area) => mkBuildingForm(Object.assign({ id: 'w9', kind: 'yes', h: null, levels: null, roof: null }, b), profile || 'urban', area || 200);
+  assert.deepEqual([f({ h: 215 }).height, f({ h: 215 }).source], [21.5, 'tagged']);
+  assert.deepEqual([f({ levels: 4 }).height, f({ levels: 4 }).source, f({ levels: 4 }).storeys], [12.5, 'levels', 4]);
+  assert.equal(f({ h: 5000 }).height, 120, 'clamped');
+  assert.equal(f({ kind: 'garage' }).storeys, 1);
+  assert.equal(f({ kind: 'house' }).roof, 'gabled');
+  assert.equal(f({ roof: 'hipped' }).roof, 'hipped');
+  assert.equal(f({ roof: 'flat', kind: 'house' }).roof, 'flat');
+  assert.ok(f({}, 'urban').storeys >= 3, 'town blocks are 3-5 storeys');
+  assert.ok(f({}, 'urban', 40).storeys <= 2, 'a small block is low');
+  assert.deepEqual(f({}), f({}), 'the same building, the same form');
+});
+
+// --- meshes ----------------------------------------------------------------------------
+
+function vec(a, i) {
+  return [a[3 * i], a[3 * i + 1], a[3 * i + 2]];
+}
+
+/** Every triangle faces its first vertex's normal; indices in range. */
+function assertMesh(g) {
+  const nv = g.positions.length / 3;
+  assert.equal(g.normals.length, g.positions.length);
+  assert.equal(g.indices.length % 3, 0);
+  for (const i of g.indices) assert.ok(i >= 0 && i < nv, 'index ' + i);
+  for (let t = 0; t < g.indices.length; t += 3) {
+    const [a, b, c] = [vec(g.positions, g.indices[t]), vec(g.positions, g.indices[t + 1]), vec(g.positions, g.indices[t + 2])];
+    const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    const v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    const cr = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+    const len = Math.hypot(cr[0], cr[1], cr[2]);
+    assert.ok(len > 1e-9, 'no degenerate triangles');
+    const n = vec(g.normals, g.indices[t]);
+    assert.ok((cr[0] * n[0] + cr[1] * n[1] + cr[2] * n[2]) / len > 0.5, `triangle ${t / 3} faces its normal`);
+  }
+}
+
+function planBuilding(outer, form, holes) {
+  const tris = [];
+  // Fan from vertex 0 (the test rings are convex).
+  for (let i = 1; i + 1 < outer.length / 2; i++) tris.push(outer[0], outer[1], outer[2 * i], outer[2 * i + 1], outer[2 * i + 2], outer[2 * i + 3]);
+  return { id: 'w77', kind: 'yes', outer, holes: holes || [], tris, profile: 'urban', form: Object.assign({ cls: 'block', storeys: 3, height: 9.5, roof: 'flat', hash: 0x9e3779b9 }, form || {}) };
+}
+
+test('a flat-roofed block: walls out, per-storey bands, plinth into the ground, roof up', () => {
+  const b = planBuilding([100, 10, 120, 10, 120, 22, 100, 22]);
+  const out = mkArrays();
+  const tris = mkBuildingArrays(out, b, { base: 50, low: 49.8 }, { originX: 100, originZ: 10 });
+  assert.equal(tris, out.indices.length / 3);
+  assertMesh(out);
+  const nv = out.positions.length / 3;
+  const ys = [];
+  let gained = false;
+  for (let i = 0; i < nv; i++) {
+    const p = vec(out.positions, i);
+    const n = vec(out.normals, i);
+    const c = vec(out.colours, i);
+    ys.push(p[1]);
+    if (n[1] === 0) {
+      // A wall: facing away from the footprint's centre (10, 6 in local metres).
+      assert.ok(n[0] * (p[0] - 10) + n[2] * (p[2] - 6) > 0, `wall normal at ${p}`);
+      for (const v of c) assert.ok(v >= 0 && v <= MK_WALL_GAIN, 'gained colour');
+      if (c.some((v) => v > 1)) gained = true;
+    } else {
+      assert.deepEqual(n, [0, 1, 0]);
+      close(p[1], 50 + 9.5, 1e-9, 'roof height');
+    }
+    const u = out.uvs[2 * i + 1];
+    assert.ok(u >= 0 && u <= 1, 'v inside the atlas');
+  }
+  assert.ok(gained, 'walls carry MK_WALL_GAIN');
+  close(Math.min(...ys), 49.8 - 0.6, 1e-9, 'plinth into the lowest ground');
+  // Walls: 4 sides x (plinth + 3 storeys) quads; roof: the footprint's 2 triangles.
+  assert.equal(tris, 4 * 4 * 2 + 2);
+  // Each storey band maps one atlas band: v spans exactly mkBandV of some band.
+  const bandVs = new Set();
+  for (let i = 0; i < MK_ATLAS.height / MK_ATLAS.band; i++) for (const v of mkBandV(i)) bandVs.add(v.toFixed(9));
+  for (let i = 0; i < nv; i++) if (out.normals[3 * i + 1] === 0) assert.ok(bandVs.has(out.uvs[2 * i + 1].toFixed(9)), 'band edge');
+});
+
+test('a gabled house: slopes up, gables out, ridge above the eaves; courtyards face in', () => {
+  const b = planBuilding([0, 0, 12, 0, 12, 8, 0, 8], { cls: 'house', storeys: 2, height: 6.5, roof: 'gabled' });
+  const out = mkArrays();
+  mkBuildingArrays(out, b, { base: 0, low: 0 }, {});
+  assertMesh(out);
+  const maxY = Math.max(...out.positions.filter((_v, i) => i % 3 === 1));
+  assert.ok(maxY > 6.5 + 2, `ridge at ${maxY}`);
+  let slopes = 0;
+  for (let i = 0; i < out.positions.length / 3; i++) {
+    const n = vec(out.normals, i);
+    if (n[1] > 0 && n[1] < 0.99) slopes++;
+  }
+  assert.ok(slopes >= 8, 'two sloped faces');
+  // A block round a courtyard: the courtyard's walls face into it.
+  const outer = [0, 0, 30, 0, 30, 30, 0, 30];
+  const hole = [10, 10, 20, 10, 20, 20, 10, 20];
+  const c = planBuilding(outer, {}, [hole]);
+  c.tris = []; // the roof is not under test here
+  const g = mkArrays();
+  mkBuildingArrays(g, c, { base: 0, low: 0 }, {});
+  assertMesh(g);
+  let inner = 0;
+  for (let i = 0; i < g.positions.length / 3; i++) {
+    const p = vec(g.positions, i);
+    const n = vec(g.normals, i);
+    const inHole = p[0] >= 10 && p[0] <= 20 && p[2] >= 10 && p[2] <= 20;
+    if (!inHole || n[1] !== 0) continue;
+    inner++;
+    assert.ok(n[0] * (15 - p[0]) + n[2] * (15 - p[2]) > 0, 'courtyard wall faces in');
+  }
+  assert.ok(inner > 0);
+});
+
+test('street ribbons face up in the road material; sidewalks kerb toward the street', () => {
+  const { plan } = syntheticPlan();
+  const st = plan.streets[0];
+  const road = mkRoadArrays();
+  const tris = mkStreetArrays(road, st, () => 50.03, {});
+  assert.ok(tris > 0);
+  assertMesh(road);
+  for (let i = 0; i < road.positions.length / 3; i++) {
+    assert.equal(road.positions[3 * i + 1], 50.03);
+    assert.deepEqual(vec(road.normals, i), [0, 1, 0]);
+    assert.deepEqual(vec(road.lanes, i), [...MK_PLAIN], 'unmarked: no line lands on it');
+    assert.ok([0.3, 0.4].includes(road.uvs[2 * i]));
+  }
+  // A marked street carries its half-width, lanes and divider.
+  const marked = Object.assign({}, st, { marked: true, lanes: 2, oneway: false });
+  const r2 = mkRoadArrays();
+  mkStreetArrays(r2, marked, () => 0, {});
+  assert.deepEqual(vec(r2.lanes, 0), [3, 2, 0]);
+  assert.deepEqual([r2.uvs[0], r2.uvs[2]], [0, 1]);
+  // Sidewalks: tops at kerb height, kerb faces toward the street (x = 200), skirts away.
+  const out = mkArrays();
+  mkWalkArrays(out, st, () => 50, {}, 0.1);
+  assertMesh(out);
+  let kerbs = 0;
+  let skirts = 0;
+  for (let i = 0; i < out.positions.length / 3; i++) {
+    const p = vec(out.positions, i);
+    const n = vec(out.normals, i);
+    const c = vec(out.colours, i);
+    if (n[1] === 1) {
+      close(p[1], 50.1, 1e-9, 'walk top');
+      continue;
+    }
+    const toStreet = Math.sign(200 - p[0]);
+    if (c[0] === 0.62) {
+      kerbs++;
+      assert.equal(Math.sign(n[0]), toStreet, 'kerb faces the street');
+    } else {
+      skirts++;
+      assert.equal(Math.sign(n[0]), -toStreet, 'skirt faces out');
+    }
+  }
+  assert.ok(kerbs > 0 && skirts > 0);
+});
+
+// --- the committed packs ------------------------------------------------------------
+
+test('fixture-town: every kept footprint clears the road, chunks hold everything once', () => {
+  const { cor, plan } = planChain('maps/fixture-town-01/2026.12', 'worlds/fixture-town/2026.12');
+  assert.equal(plan.stats.violations, 0);
+  assert.ok(plan.buildings.length > 0, 'the fixture has buildings by the road');
+  assert.ok(assertClear(plan, cor) > 0);
+  assertChunks(plan);
+});
+
+test('Ingolstadt: the pinned route\'s plan (counts change only with MK_PLAN_VERSION)', () => {
+  const { C, cor, plan } = planChain('maps/ingolstadt-01/2026.12', 'worlds/ingolstadt-01/2026.12');
+  assert.equal(MK_PLAN_VERSION, 1);
+  assert.ok(cor.nodes > C.routeEndNode, 'the corridor runs on past the route end');
+  const s = plan.stats;
+  assert.deepEqual(
+    { near: s.near, kept: s.kept, shrunk: s.shrunk, dropped: s.dropped, streets: s.streets, pieces: s.pieces, walks: s.walks, mouths: s.mouths, violations: s.violations },
+    { near: 774, kept: 768, shrunk: 0, dropped: 6, streets: 319, pieces: 324, walks: 274, mouths: 66, violations: 0 },
+  );
+  assert.deepEqual([plan.gaps.left.length, plan.gaps.right.length], [37, 23]);
+  assert.equal(cor.nodes, 432);
+  assert.equal(plan.chunks.size, 22);
+  assert.ok(assertClear(plan, cor) > 10000, 'outline points within reach of the road');
+  assertChunks(plan);
+  // The route's own edges are never drawn as side streets.
+  const own = new Set(C.edges.list.map((e) => e[0]));
+  assert.ok(plan.streets.every((st) => !own.has(st.id)));
+});

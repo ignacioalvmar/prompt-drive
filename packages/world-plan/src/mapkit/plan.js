@@ -1,0 +1,1032 @@
+// Map scenery plan (worlds-plan.md §4.8, WP16): what of a world pack stands
+// beside a map world's road, decided once, offline-exact, from the corridor.
+//
+// The engine road of a map world is the corridor's steer table run through
+// the recurrence from its start pose (WP15 matched 2,001 live nodes exactly),
+// so the plan replays it here instead of waiting for live nodes:
+//
+//   mkCorridor(opts)        the road's centre line as dense samples of the
+//                           engine's quadratic B-spline, with half-width,
+//                           pavement and a grid for nearest-point queries
+//   mkPlanMap(world, cor)   buildings (kept, shrunk or dropped by the
+//                           clearance rule), side-street pieces with their
+//                           junction mouths, kerb gaps, chunks, statistics
+//   mkClearance(cor, ring)  how far a footprint keeps from the road, the
+//                           independent check behind `violations`
+//
+// Clearance (§4.8): a footprint must keep `sidewalk + 0.3 m` from the road:
+// the carriageway half-width w, the street kit's pavement (kitOuter: kerb,
+// verge, sidewalk; 0 where the engine keeps its own verge) and 0.3 m. A
+// footprint that comes closer is cut along the road's normal, if the cut is
+// at most 2.5 m deep, else dropped. The run-out and lead-in run straight off
+// the map through whatever stands there; the same rule clears them.
+//
+// Side streets are scenery: every network edge the road does not follow is
+// drawn as a ribbon along its OpenStreetMap geometry, cut where it meets the
+// road's pavement. Where a street reaches the carriageway (a junction) its
+// ribbon runs on over the kerb line and MK_LIMITS.mouthOverlap metres onto
+// the road, so the patch covers the road's edge line, and the kerb and
+// sidewalk on that side get a gap the width of the street.
+//
+// Frame: the pack's (x east, z south, metres); a node normal is the driver's
+// right, and side +1 is that side.
+//
+// Pure and import-free (bundled into static/js/world.js): top-level names
+// carry the MK_ / mk prefix.
+
+export const MK_PLAN_VERSION = 1;
+
+export const MK_LIMITS = Object.freeze({
+  // Clear ground kept beyond the pavement (§4.8).
+  clearMargin: 0.3,
+  // Deepest cut before a footprint is dropped instead (§4.8).
+  shrinkMax: 2.5,
+  // A cut footprint smaller than this (m²), or than this share of its area, is dropped.
+  minArea: 12,
+  minShare: 0.3,
+  // Buildings and streets farther than this from the road are not drawn (m).
+  buildingRange: 150,
+  streetRange: 120,
+  // Footprint edges are checked every `edgeStep` metres; streets sampled every `streetStep`.
+  edgeStep: 1,
+  streetStep: 2.5,
+  // How far a junction patch reaches over the carriageway edge (m): over the edge line.
+  mouthOverlap: 0.6,
+  // Kerb gap beyond the street's edges, each way (nodes; 0.1 = 1 m).
+  gapPad: 0.1,
+  // Sidewalks of side streets (m): width, height of the kerb, depth of the outer face.
+  sideWalk: 2.0,
+  sideKerb: 0.1,
+  // Samples of the road per node (the spline between nodes is a quadratic Bezier).
+  samples: 5,
+  // Grid cells (m): fine, for clearance and cuts; coarse, for ranges.
+  fineCell: 8,
+  fineReach: 14,
+  coarseCell: 50,
+});
+
+// The engine recurrence (recurrence.js), restated: this file has no imports.
+const MK_RL = 0.463;
+const MK_LEG = 5;
+
+function mkWrap(a) {
+  if (a < -Math.PI) return a + Math.PI * 2;
+  if (a > Math.PI) return a - Math.PI * 2;
+  return a;
+}
+
+// --- the corridor ---------------------------------------------------------------
+
+/**
+ * The road as the engine builds it.
+ *
+ * opts: {
+ *   pose0: { x, z, a }   node 0
+ *   steerAt(k)           steer that creates node k + 1
+ *   widthAt(k)           carriageway half-width at node k (m)
+ *   outerAt(k)           pavement beyond the carriageway at node k (m, 0 none)
+ *   profileAt(k)         decoration profile name at node k (or null)
+ *   nodes                number of nodes (0 .. nodes - 1), at most
+ *   stop(k, x, z)        optional: true ends the road at node k (k >= 1)
+ * }
+ * Returns { nodes, x, z, a, w, outer, profile, sx, sz, sk, snx, snz, samples,
+ * fine, coarse, near, nearCells } with s* the samples (k fractional node
+ * index); `near` is the set of coarse cells within `nearCells` of the road,
+ * which lets mkNodeReach skip a point far from it without a scan.
+ */
+export function mkCorridor(opts) {
+  let N = Math.max(2, Math.floor(opts.nodes));
+  const S = MK_LIMITS.samples;
+  let x = new Float64Array(N);
+  let z = new Float64Array(N);
+  let a = new Float64Array(N);
+  const cx = new Float64Array(N);
+  const cz = new Float64Array(N);
+  let w = new Float64Array(N);
+  let outer = new Float64Array(N);
+  let profile = new Array(N);
+  let px = opts.pose0.x;
+  let pz = opts.pose0.z;
+  let pa = opts.pose0.a;
+  for (let k = 0; k < N; k++) {
+    x[k] = px;
+    z[k] = pz;
+    a[k] = pa;
+    const wk = opts.widthAt(k);
+    w[k] = typeof wk === 'number' && isFinite(wk) && wk > 0 ? wk : 3;
+    const ok = opts.outerAt ? opts.outerAt(k) : 0;
+    outer[k] = typeof ok === 'number' && isFinite(ok) && ok > 0 ? ok : 0;
+    profile[k] = opts.profileAt ? opts.profileAt(k) || null : null;
+    if (k >= 1 && k < N - 1 && opts.stop && opts.stop(k, px, pz)) {
+      N = k + 1;
+      x = x.slice(0, N);
+      z = z.slice(0, N);
+      a = a.slice(0, N);
+      w = w.slice(0, N);
+      outer = outer.slice(0, N);
+      profile = profile.slice(0, N);
+      break;
+    }
+    // stepNode, operation for operation.
+    let bT = opts.steerAt(k);
+    if (typeof bT !== 'number' || !isFinite(bT)) bT = 0;
+    const na = mkWrap(pa - bT * MK_RL);
+    const ccx = Math.cos(pa) * MK_LEG + px;
+    const ccz = Math.sin(pa) * MK_LEG + pz;
+    cx[k] = ccx;
+    cz[k] = ccz;
+    px = Math.cos(na) * MK_LEG + ccx;
+    pz = Math.sin(na) * MK_LEG + ccz;
+    pa = na;
+  }
+  // Samples of the quadratic Bezier (node k, control k, node k + 1).
+  const M = (N - 1) * S + 1;
+  const sx = new Float64Array(M);
+  const sz = new Float64Array(M);
+  const sk = new Float64Array(M);
+  const snx = new Float64Array(M);
+  const snz = new Float64Array(M);
+  let m = 0;
+  for (let k = 0; k < N - 1; k++) {
+    for (let j = 0; j < S; j++) {
+      const t = j / S;
+      const u = 1 - t;
+      sx[m] = u * u * x[k] + 2 * t * u * cx[k] + t * t * x[k + 1];
+      sz[m] = u * u * z[k] + 2 * t * u * cz[k] + t * t * z[k + 1];
+      // Tangent 2u(c - p0) + 2t(p1 - c); the normal is its right.
+      let tx = u * (cx[k] - x[k]) + t * (x[k + 1] - cx[k]);
+      let tz = u * (cz[k] - z[k]) + t * (z[k + 1] - cz[k]);
+      const l = Math.hypot(tx, tz) || 1;
+      tx /= l;
+      tz /= l;
+      snx[m] = -tz;
+      snz[m] = tx;
+      sk[m] = k + t;
+      m++;
+    }
+  }
+  sx[m] = x[N - 1];
+  sz[m] = z[N - 1];
+  sk[m] = N - 1;
+  snx[m] = -Math.sin(a[N - 1]);
+  snz[m] = Math.cos(a[N - 1]);
+  const cor = { nodes: N, x, z, a, w, outer, profile, sx, sz, sk, snx, snz, samples: M, fine: null, coarse: null };
+  mkIndex(cor);
+  return cor;
+}
+
+function mkKey(ix, iz) {
+  return (ix + 1048576) * 2097152 + (iz + 1048576);
+}
+
+function mkIndex(cor) {
+  const L = MK_LIMITS;
+  const fine = new Map();
+  const cell = L.fineCell;
+  const reach = L.fineReach;
+  for (let s = 0; s < cor.samples - 1; s++) {
+    const x0 = Math.min(cor.sx[s], cor.sx[s + 1]) - reach;
+    const x1 = Math.max(cor.sx[s], cor.sx[s + 1]) + reach;
+    const z0 = Math.min(cor.sz[s], cor.sz[s + 1]) - reach;
+    const z1 = Math.max(cor.sz[s], cor.sz[s + 1]) + reach;
+    for (let i = Math.floor(x0 / cell); i <= Math.floor(x1 / cell); i++) {
+      for (let j = Math.floor(z0 / cell); j <= Math.floor(z1 / cell); j++) {
+        const key = mkKey(i, j);
+        let list = fine.get(key);
+        if (!list) fine.set(key, (list = []));
+        list.push(s);
+      }
+    }
+  }
+  const coarse = new Map();
+  for (let s = 0; s < cor.samples; s += MK_LIMITS.samples) {
+    const key = mkKey(Math.floor(cor.sx[s] / L.coarseCell), Math.floor(cor.sz[s] / L.coarseCell));
+    let list = coarse.get(key);
+    if (!list) coarse.set(key, (list = []));
+    list.push(s);
+  }
+  // Coarse cells within reach of a sample, for the widest range asked: a
+  // point outside them has no node in range (one lookup instead of a scan).
+  const rr = Math.ceil(Math.max(L.buildingRange, L.streetRange) / L.coarseCell);
+  const near = new Set();
+  for (const s of coarse.values()) {
+    const ix = Math.floor(cor.sx[s[0]] / L.coarseCell);
+    const iz = Math.floor(cor.sz[s[0]] / L.coarseCell);
+    for (let i = ix - rr; i <= ix + rr; i++) {
+      for (let j = iz - rr; j <= iz + rr; j++) near.add(mkKey(i, j));
+    }
+  }
+  cor.fine = fine;
+  cor.coarse = coarse;
+  cor.near = near;
+  cor.nearCells = rr;
+}
+
+/** Half-width, pavement and profile of the road at fractional node k. */
+function mkRoadAt(cor, k) {
+  const N = cor.nodes;
+  const i = Math.max(0, Math.min(N - 1, Math.floor(k)));
+  const j = Math.min(N - 1, i + 1);
+  const t = Math.max(0, Math.min(1, k - i));
+  return { w: cor.w[i] + t * (cor.w[j] - cor.w[i]), outer: cor.outer[i], profile: cor.profile[i] };
+}
+
+/**
+ * Nearest point of the road's centre line to (x, z), if one is within
+ * MK_LIMITS.fineReach: { d, side, k, w, outer, profile, qx, qz } (side +1 on
+ * the driver's right), else null.
+ */
+export function mkNearest(cor, x, z) {
+  const list = cor.fine.get(mkKey(Math.floor(x / MK_LIMITS.fineCell), Math.floor(z / MK_LIMITS.fineCell)));
+  if (!list) return null;
+  let best = Infinity;
+  let bs = -1;
+  let bu = 0;
+  for (let n = 0; n < list.length; n++) {
+    const s = list[n];
+    const ax = cor.sx[s];
+    const az = cor.sz[s];
+    const dx = cor.sx[s + 1] - ax;
+    const dz = cor.sz[s + 1] - az;
+    const l2 = dx * dx + dz * dz;
+    let u = l2 > 0 ? ((x - ax) * dx + (z - az) * dz) / l2 : 0;
+    u = u < 0 ? 0 : u > 1 ? 1 : u;
+    const qx = ax + u * dx - x;
+    const qz = az + u * dz - z;
+    const d2 = qx * qx + qz * qz;
+    if (d2 < best) {
+      best = d2;
+      bs = s;
+      bu = u;
+    }
+  }
+  if (bs < 0) return null;
+  const qx = cor.sx[bs] + bu * (cor.sx[bs + 1] - cor.sx[bs]);
+  const qz = cor.sz[bs] + bu * (cor.sz[bs + 1] - cor.sz[bs]);
+  const nx = cor.snx[bs] + bu * (cor.snx[bs + 1] - cor.snx[bs]);
+  const nz = cor.snz[bs] + bu * (cor.snz[bs + 1] - cor.snz[bs]);
+  const k = cor.sk[bs] + bu * (cor.sk[bs + 1] - cor.sk[bs]);
+  const r = mkRoadAt(cor, k);
+  const d = Math.sqrt(best);
+  return { d, side: (x - qx) * nx + (z - qz) * nz < 0 ? -1 : 1, k, w: r.w, outer: r.outer, profile: r.profile, qx, qz };
+}
+
+/**
+ * Road nodes within `range` metres of (x, z): the nearest { k, d } and the
+ * first and last { k0, k1 }, or null when none is in range. A building is in
+ * view from the first approach to the last pass, so the scenery keeps it from
+ * k0 to k1 (the road may pass it twice).
+ */
+export function mkNodeReach(cor, x, z, range) {
+  const C = MK_LIMITS.coarseCell;
+  const r = Math.ceil(range / C);
+  const ix = Math.floor(x / C);
+  const iz = Math.floor(z / C);
+  if (r <= cor.nearCells && !cor.near.has(mkKey(ix, iz))) return null;
+  let best = range * range;
+  let bk = -1;
+  let k0 = Infinity;
+  let k1 = -Infinity;
+  for (let i = ix - r; i <= ix + r; i++) {
+    for (let j = iz - r; j <= iz + r; j++) {
+      const list = cor.coarse.get(mkKey(i, j));
+      if (!list) continue;
+      for (let n = 0; n < list.length; n++) {
+        const s = list[n];
+        const dx = cor.sx[s] - x;
+        const dz = cor.sz[s] - z;
+        const d2 = dx * dx + dz * dz;
+        if (d2 > range * range) continue;
+        const k = cor.sk[s];
+        if (d2 <= best) {
+          best = d2;
+          bk = k;
+        }
+        if (k < k0) k0 = k;
+        if (k > k1) k1 = k;
+      }
+    }
+  }
+  return bk < 0 ? null : { k: bk, d: Math.sqrt(best), k0, k1 };
+}
+
+/** Nearest road node to (x, z) within `range` metres: { k, d }, or null. */
+export function mkNearNode(cor, x, z, range) {
+  const r = mkNodeReach(cor, x, z, range);
+  return r && { k: r.k, d: r.d };
+}
+
+/** First and last road node within `range` metres of (x, z): { k0, k1 }, or null. */
+export function mkNodeSpan(cor, x, z, range) {
+  const r = mkNodeReach(cor, x, z, range);
+  return r && { k0: r.k0, k1: r.k1 };
+}
+
+/** Distance (m) the footprint point (x, z) must keep from the centre line there. */
+function mkNeed(near) {
+  return near.w + near.outer + MK_LIMITS.clearMargin;
+}
+
+/**
+ * Clearance of a closed ring [x0, z0, x1, z1, ...] (m): the smallest of
+ * (distance to the road's centre line - required distance) over its edges,
+ * sampled every MK_LIMITS.edgeStep metres, with the point where it occurs:
+ * { margin, x, z, near } (margin Infinity and near null when no part of the
+ * ring is within MK_LIMITS.fineReach of the road).
+ */
+export function mkClearance(cor, ring) {
+  const n = ring.length >> 1;
+  let worst = { margin: Infinity, x: 0, z: 0, near: null };
+  for (let i = 0; i < n; i++) {
+    const j = i + 1 === n ? 0 : i + 1;
+    const ax = ring[2 * i];
+    const az = ring[2 * i + 1];
+    const dx = ring[2 * j] - ax;
+    const dz = ring[2 * j + 1] - az;
+    const steps = Math.max(1, Math.ceil(Math.hypot(dx, dz) / MK_LIMITS.edgeStep));
+    for (let s = 0; s < steps; s++) {
+      const px = ax + (dx * s) / steps;
+      const pz = az + (dz * s) / steps;
+      const near = mkNearest(cor, px, pz);
+      if (!near) continue;
+      const m = near.d - mkNeed(near);
+      if (m < worst.margin) worst = { margin: m, x: px, z: pz, near };
+    }
+  }
+  return worst;
+}
+
+// --- polygons ---------------------------------------------------------------------
+
+function mkArea2(ring) {
+  const n = ring.length >> 1;
+  let s = 0;
+  for (let i = 0; i < n; i++) {
+    const j = i + 1 === n ? 0 : i + 1;
+    s += ring[2 * i + 1] * ring[2 * j] - ring[2 * i] * ring[2 * j + 1];
+  }
+  return s;
+}
+
+/** Ring clipped to the half-plane (p - q) . u >= c (Sutherland-Hodgman). */
+function mkClipRing(ring, qx, qz, ux, uz, c) {
+  const n = ring.length >> 1;
+  const out = [];
+  const f = (i) => (ring[2 * i] - qx) * ux + (ring[2 * i + 1] - qz) * uz - c;
+  for (let i = 0; i < n; i++) {
+    const j = i + 1 === n ? 0 : i + 1;
+    const fi = f(i);
+    const fj = f(j);
+    if (fi >= 0) out.push(ring[2 * i], ring[2 * i + 1]);
+    if ((fi >= 0) !== (fj >= 0)) {
+      const t = fi / (fi - fj);
+      out.push(ring[2 * i] + t * (ring[2 * j] - ring[2 * i]), ring[2 * i + 1] + t * (ring[2 * j + 1] - ring[2 * i + 1]));
+    }
+  }
+  // Drop repeated points (a vertex on the line is pushed twice).
+  const clean = [];
+  for (let i = 0; i < out.length; i += 2) {
+    const m = clean.length;
+    if (m && Math.abs(clean[m - 2] - out[i]) < 1e-9 && Math.abs(clean[m - 1] - out[i + 1]) < 1e-9) continue;
+    clean.push(out[i], out[i + 1]);
+  }
+  while (clean.length >= 4 && Math.abs(clean[0] - clean[clean.length - 2]) < 1e-9 && Math.abs(clean[1] - clean[clean.length - 1]) < 1e-9) clean.length -= 2;
+  return clean;
+}
+
+/** Triangles (flat x, z triples) clipped to the same half-plane. */
+function mkClipTris(tris, qx, qz, ux, uz, c) {
+  const out = [];
+  for (let t = 0; t < tris.length; t += 6) {
+    const poly = mkClipRing(tris.slice(t, t + 6), qx, qz, ux, uz, c);
+    const m = poly.length >> 1;
+    for (let i = 1; i < m - 1; i++) out.push(poly[0], poly[1], poly[2 * i], poly[2 * i + 1], poly[2 * i + 2], poly[2 * i + 3]);
+  }
+  return out;
+}
+
+/** Triangle coordinates of a footprint from its index list. */
+function mkTriCoords(outer, holes, tri) {
+  const pts = outer.slice();
+  for (const h of holes) for (let i = 0; i < h.length; i++) pts.push(h[i]);
+  const out = new Array(tri.length * 2);
+  for (let i = 0; i < tri.length; i++) {
+    out[2 * i] = pts[2 * tri[i]];
+    out[2 * i + 1] = pts[2 * tri[i] + 1];
+  }
+  return out;
+}
+
+// --- buildings ------------------------------------------------------------------
+
+// Height classes of OpenStreetMap building kinds: storeys when untagged.
+const MK_KIND_CLASS = Object.freeze({
+  garage: 'small', garages: 'small', shed: 'small', carport: 'small', kiosk: 'small', toilets: 'small',
+  container: 'small', roof: 'small', service: 'small', storage_tank: 'small', construction: 'small', ruins: 'small',
+  hut: 'small', cabin: 'small', transformer_tower: 'small',
+  house: 'house', detached: 'house', semidetached_house: 'house', terrace: 'house', farm: 'house', presbytery: 'house',
+  bungalow: 'house', farm_auxiliary: 'house',
+  church: 'church', chapel: 'church', cathedral: 'church', mosque: 'church', synagogue: 'church',
+  school: 'civic', university: 'civic', college: 'civic', kindergarten: 'civic', hospital: 'civic', public: 'civic',
+  civic: 'civic', government: 'civic', fire_station: 'civic', fortress: 'civic', bunker: 'civic', castle: 'civic',
+  retail: 'shop', commercial: 'shop', supermarket: 'shop', office: 'office', hotel: 'office',
+  industrial: 'industrial', warehouse: 'industrial', manufacture: 'industrial', parking: 'parking',
+});
+
+/** Class of a building kind (OSM `building=*`): small, house, church, civic, shop, office, industrial, parking or block. */
+export function mkKindClass(kind) {
+  return typeof kind === 'string' && Object.prototype.hasOwnProperty.call(MK_KIND_CLASS, kind) ? MK_KIND_CLASS[kind] : 'block';
+}
+
+/** 32-bit FNV-1a of a string: per-building variation that never changes. */
+export function mkHash(str) {
+  let h = 0x811c9dc5;
+  const s = String(str);
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h >>> 0;
+}
+
+/** Storey height (m) and ground-floor extra. */
+export const MK_STOREY = 3;
+
+/**
+ * Height (m), storeys and roof of a building: tagged height (h, decimetres)
+ * or levels first, else a default for its kind and the road's decoration
+ * profile, varied by a hash of its id. Roof: the tagged shape where the mesh
+ * builder has it (gabled, hipped, flat), a gable on houses, else flat.
+ */
+export function mkBuildingForm(b, profile, area) {
+  const cls = mkKindClass(b.kind);
+  const h0 = mkHash(b.id);
+  const pick = (lo, hi) => lo + (h0 % (hi - lo + 1));
+  let storeys;
+  if (cls === 'small') storeys = 1;
+  else if (cls === 'house') storeys = pick(1, 2);
+  else if (cls === 'industrial') storeys = 2;
+  else if (cls === 'parking') storeys = 3;
+  else if (cls === 'church') storeys = 5;
+  else if (cls === 'civic') storeys = pick(2, 4);
+  else if (cls === 'shop' || cls === 'office') storeys = profile === 'urban' ? pick(3, 5) : pick(1, 3);
+  else if (profile === 'urban') storeys = pick(3, 5);
+  else storeys = pick(2, 3);
+  // A small block is a small building.
+  if (cls === 'block' && area < 60) storeys = Math.min(storeys, 2);
+  let height = storeys * MK_STOREY + (cls === 'industrial' ? 3 : 0.5);
+  let source = 'default';
+  if (Number.isInteger(b.h) && b.h > 0) {
+    height = b.h / 10;
+    source = b.hSrc === 'derived' ? 'levels' : 'tagged';
+  } else if (Number.isInteger(b.levels) && b.levels > 0) {
+    height = b.levels * MK_STOREY + 0.5;
+    source = 'levels';
+  }
+  height = Math.max(2.5, Math.min(120, height));
+  storeys = Math.max(1, Math.round((height - 0.5) / MK_STOREY));
+  let roof = 'flat';
+  if (b.roof === 'gabled' || b.roof === 'half-hipped' || b.roof === 'gambrel' || b.roof === 'mansard' || b.roof === 'side_hipped') roof = 'gabled';
+  else if (b.roof === 'hipped' || b.roof === 'pyramidal' || b.roof === 'dome') roof = 'hipped';
+  else if (b.roof == null) {
+    if (cls === 'house' || cls === 'church') roof = 'gabled';
+    // About a third of the old town's untagged blocks get a pitched roof.
+    else if (cls === 'block' && profile === 'urban' && ((h0 >>> 8) % 3) === 0) roof = 'gabled';
+    else if (cls === 'block' && profile !== 'urban' && ((h0 >>> 8) % 2) === 0) roof = 'gabled';
+  }
+  return { cls, storeys, height, source, roof, hash: h0 };
+}
+
+/**
+ * Buildings near the road, checked against the clearance rule. Each kept
+ * building: { id, kind, cls, outer, holes, tris (flat x, z triples), area,
+ * k, d, side, profile, form, clip: 'none' | 'shrunk', cut }; dropped ones are
+ * counted in stats (and listed with `opts.keepDropped`).
+ */
+function mkPlanBuildings(cor, buildings, opts, stats) {
+  const L = MK_LIMITS;
+  const out = [];
+  const dropped = [];
+  for (const b of buildings) {
+    if (!b || !Array.isArray(b.outer) || b.outer.length < 6) continue;
+    let outer = b.outer.map((v) => v / 10);
+    let holes = (b.holes || []).map((h) => h.map((v) => v / 10));
+    let cx = 0;
+    let cz = 0;
+    const nv = outer.length >> 1;
+    for (let i = 0; i < nv; i++) {
+      cx += outer[2 * i];
+      cz += outer[2 * i + 1];
+    }
+    cx /= nv;
+    cz /= nv;
+    // Range: the nearest node to the centroid, then to any corner.
+    const reach = mkNodeReach(cor, cx, cz, L.buildingRange);
+    let nn = reach;
+    if (!nn) {
+      for (let i = 0; i < nv && !nn; i++) nn = mkNodeReach(cor, outer[2 * i], outer[2 * i + 1], L.buildingRange);
+      if (!nn) continue;
+    }
+    stats.near += 1;
+    const area0 = Math.abs(mkArea2(outer)) / 2;
+    let tris = mkTriCoords(outer, holes, b.tri || []);
+    let clip = 'none';
+    let cut = 0;
+    let c = mkClearance(cor, outer);
+    if (c.margin < 0) {
+      cut = -c.margin;
+      let ok = cut <= L.shrinkMax;
+      // Cut along the road's normal where it is worst, then again where it
+      // is worst after that (the road curves), at most four times.
+      for (let it = 0; ok && it < 4 && c.margin < 0; it++) {
+        const nr = c.near;
+        let ux = c.x - nr.qx;
+        let uz = c.z - nr.qz;
+        let ul = Math.hypot(ux, uz);
+        if (ul < 1e-6) {
+          ok = false;
+          break;
+        }
+        ux /= ul;
+        uz /= ul;
+        const need = mkNeed(nr) + 0.02;
+        outer = mkClipRing(outer, nr.qx, nr.qz, ux, uz, need);
+        tris = mkClipTris(tris, nr.qx, nr.qz, ux, uz, need);
+        if (outer.length < 6) {
+          ok = false;
+          break;
+        }
+        // A courtyard the cut reaches is not rebuilt: drop the building.
+        for (const h of holes) {
+          for (let i = 0; i < h.length; i += 2) {
+            if ((h[i] - nr.qx) * ux + (h[i + 1] - nr.qz) * uz < need) ok = false;
+          }
+        }
+        if (!ok) {
+          stats.droppedCourtyard += 1;
+          break;
+        }
+        c = mkClearance(cor, outer);
+        if (c.margin < 0) cut = Math.max(cut, cut - c.margin);
+      }
+      const area = outer.length >= 6 ? Math.abs(mkArea2(outer)) / 2 : 0;
+      if (ok && (c.margin < -1e-3 || area < L.minArea || area < L.minShare * area0 || cut > L.shrinkMax)) ok = false;
+      if (!ok) {
+        stats.dropped += 1;
+        dropped.push({ id: b.id, k: nn.k, cut: Math.round(cut * 100) / 100 });
+        continue;
+      }
+      clip = 'shrunk';
+      stats.shrunk += 1;
+    }
+    const near = mkNearest(cor, cx, cz);
+    const side = near ? near.side : mkSideOf(cor, nn.k, cx, cz);
+    const prof = cor.profile[Math.max(0, Math.min(cor.nodes - 1, Math.round(nn.k)))];
+    const area = Math.abs(mkArea2(outer)) / 2;
+    const form = mkBuildingForm(b, prof, area);
+    // A cut footprint keeps a flat roof: the pitched ones need the whole shape.
+    if (clip !== 'none') form.roof = 'flat';
+    const span = reach || { k0: nn.k, k1: nn.k };
+    out.push({
+      id: b.id,
+      kind: b.kind,
+      cls: form.cls,
+      outer,
+      holes,
+      tris,
+      area,
+      k: nn.k,
+      k0: Math.min(span.k0, nn.k),
+      k1: Math.max(span.k1, nn.k),
+      d: nn.d,
+      side,
+      profile: prof,
+      form,
+      clip,
+      cut: Math.round(cut * 100) / 100,
+      margin: c.margin,
+    });
+  }
+  stats.kept = out.length;
+  return { buildings: out, dropped };
+}
+
+/** Side of the road (normal of node k) on which (x, z) lies. */
+function mkSideOf(cor, k, x, z) {
+  const i = Math.max(0, Math.min(cor.nodes - 1, Math.round(k)));
+  const nx = -Math.sin(cor.a[i]);
+  const nz = Math.cos(cor.a[i]);
+  return (x - cor.x[i]) * nx + (z - cor.z[i]) * nz < 0 ? -1 : 1;
+}
+
+// --- side streets -------------------------------------------------------------------
+
+// Street classes drawn, and whether a ribbon of that class has lane markings.
+const MK_STREET_MARKED = Object.freeze({
+  motorway: true, trunk: true, primary: true, secondary: true, tertiary: true,
+  motorway_link: true, trunk_link: true, primary_link: true, secondary_link: true, tertiary_link: true,
+  unclassified: false, residential: false, living_street: false, service: false, road: false,
+});
+
+// Classes whose streets get sidewalks where they meet a kerbed road.
+const MK_STREET_WALKS = Object.freeze({
+  primary: true, secondary: true, tertiary: true, primary_link: true, secondary_link: true, tertiary_link: true,
+  unclassified: true, residential: true, living_street: true,
+});
+
+/** Polyline resampled so no step is longer than `step` (vertices kept). */
+function mkResample(pts, step) {
+  const out = [pts[0], pts[1]];
+  for (let i = 2; i < pts.length; i += 2) {
+    const ax = pts[i - 2];
+    const az = pts[i - 1];
+    const dx = pts[i] - ax;
+    const dz = pts[i + 1] - az;
+    const n = Math.max(1, Math.ceil(Math.hypot(dx, dz) / step));
+    for (let s = 1; s <= n; s++) out.push(ax + (dx * s) / n, az + (dz * s) / n);
+  }
+  return out;
+}
+
+/**
+ * Cross-sections of a ribbon of half-width hw (lateral offset `off`) along
+ * a centre line: { cx, cz, lx, lz, rx, rz, v } per sample, l on the left of
+ * the street's direction, v the arc length.
+ */
+function mkSections(pts, hw, off) {
+  const n = pts.length >> 1;
+  const out = [];
+  let v = 0;
+  for (let i = 0; i < n; i++) {
+    const p = i > 0 ? i - 1 : i;
+    const q = i < n - 1 ? i + 1 : i;
+    let tx = pts[2 * q] - pts[2 * p];
+    let tz = pts[2 * q + 1] - pts[2 * p + 1];
+    const l = Math.hypot(tx, tz) || 1;
+    tx /= l;
+    tz /= l;
+    // Right of the direction is (-tz, tx) in this frame (as a node normal).
+    const rx = -tz;
+    const rz = tx;
+    if (i > 0) v += Math.hypot(pts[2 * i] - pts[2 * i - 2], pts[2 * i + 1] - pts[2 * i - 1]);
+    const ox = pts[2 * i] + rx * off;
+    const oz = pts[2 * i + 1] + rz * off;
+    out.push({ cx: ox, cz: oz, lx: ox - rx * hw, lz: oz - rz * hw, rx: ox + rx * hw, rz: oz + rz * hw, v });
+  }
+  return out;
+}
+
+/** Margin of (x, z) beyond the carriageway edge (d - w), Infinity when far, and its road point. */
+function mkEdgeMargin(cor, x, z) {
+  const near = mkNearest(cor, x, z);
+  return near ? { m: near.d - near.w, near } : { m: Infinity, near: null };
+}
+
+/**
+ * Pieces of a ribbon that stay off the road. Sections whose centre is
+ * beyond the pavement are kept; a run of them ends where the ribbon meets
+ * the road: at the pavement's outer edge, or, where the street reaches the
+ * carriageway (a mouth), MK_LIMITS.mouthOverlap metres inside its edge. Each
+ * edge of the ribbon is cut where it crosses that line itself, so the end
+ * follows the road at any angle. Returns [{ left: [x, z, v, ...], right:
+ * [...], mouths: [{ end, side, k0, k1 }] }].
+ */
+function mkCutRibbon(cor, secs, allowMouth, blocked) {
+  const n = secs.length;
+  const cm = new Array(n);
+  const lm = new Array(n);
+  const rm = new Array(n);
+  const status = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const c = mkEdgeMargin(cor, secs[i].cx, secs[i].cz);
+    const outer = c.near ? c.near.outer : 0;
+    // O: the centre is beyond the pavement; C: on the carriageway; P between;
+    // X: on another street (sidewalks only).
+    status[i] = c.m < 0 ? 'C' : c.m >= outer ? 'O' : 'P';
+    if (status[i] === 'O' && blocked && blocked(secs[i].cx, secs[i].cz)) status[i] = 'X';
+    cm[i] = c;
+    lm[i] = mkEdgeMargin(cor, secs[i].lx, secs[i].lz);
+    rm[i] = mkEdgeMargin(cor, secs[i].rx, secs[i].rz);
+    // A kept section whose edge reaches into the pavement is narrowed to it
+    // (a street running close beside the road).
+    if (status[i] === 'O') {
+      for (const [m, ex, ez] of [[lm, 'lx', 'lz'], [rm, 'rx', 'rz']]) {
+        const e = m[i];
+        const cut = e.near ? e.near.outer : 0;
+        if (e.m < cut) {
+          const t = (c.m - cut) / (c.m - e.m);
+          secs[i] = Object.assign({}, secs[i]);
+          secs[i][ex] = secs[i].cx + t * (secs[i][ex] - secs[i].cx);
+          secs[i][ez] = secs[i].cz + t * (secs[i][ez] - secs[i].cz);
+          m[i] = { m: cut, near: e.near };
+        }
+      }
+    }
+  }
+  const pieces = [];
+  let i = 0;
+  while (i < n) {
+    if (status[i] !== 'O') {
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j + 1 < n && status[j + 1] === 'O') j++;
+    const piece = { left: [], right: [], mouths: [] };
+    const head = i > 0 ? mkCutEnd(cor, secs, cm, lm, rm, status, i, -1, allowMouth) : null;
+    const tail = j < n - 1 ? mkCutEnd(cor, secs, cm, lm, rm, status, j, 1, allowMouth) : null;
+    if (head) {
+      for (let s = head.left.length - 3; s >= 0; s -= 3) piece.left.push(head.left[s], head.left[s + 1], head.left[s + 2]);
+      for (let s = head.right.length - 3; s >= 0; s -= 3) piece.right.push(head.right[s], head.right[s + 1], head.right[s + 2]);
+      if (head.mouth) piece.mouths.push(Object.assign({ end: 'head' }, head.mouth));
+    }
+    for (let s = i; s <= j; s++) {
+      piece.left.push(secs[s].lx, secs[s].lz, secs[s].v);
+      piece.right.push(secs[s].rx, secs[s].rz, secs[s].v);
+    }
+    if (tail) {
+      for (let s = 0; s < tail.left.length; s += 3) piece.left.push(tail.left[s], tail.left[s + 1], tail.left[s + 2]);
+      for (let s = 0; s < tail.right.length; s += 3) piece.right.push(tail.right[s], tail.right[s + 1], tail.right[s + 2]);
+      if (tail.mouth) piece.mouths.push(Object.assign({ end: 'tail' }, tail.mouth));
+    }
+    if (piece.left.length >= 6 && piece.right.length >= 6) pieces.push(piece);
+    i = j + 1;
+  }
+  return pieces;
+}
+
+/**
+ * The end of a kept run at section `at` going `dir` (+1 forward, -1 back):
+ * points of each edge past `at` up to where that edge crosses the cut line,
+ * and the mouth if the street reaches the carriageway there.
+ */
+function mkCutEnd(cor, secs, cm, lm, rm, status, at, dir, allowMouth) {
+  const L = MK_LIMITS;
+  const n = secs.length;
+  // The inside run beyond `at`: is it a junction? (Not if it is another street.)
+  let mouth = false;
+  for (let s = at + dir; s >= 0 && s < n && status[s] !== 'O' && status[s] !== 'X'; s += dir) {
+    if (status[s] === 'C') {
+      mouth = true;
+      break;
+    }
+  }
+  mouth = mouth && allowMouth;
+  const res = { left: [], right: [], mouth: null };
+  // Another street beyond: the run simply ends at `at`.
+  if (at + dir >= 0 && at + dir < n && status[at + dir] === 'X') return res;
+  const edge = (pick, m) => {
+    const pts = [];
+    let crossed = false;
+    let prev = at;
+    for (let s = at + dir, guard = 0; s >= 0 && s < n && guard < 60; s += dir, guard++) {
+      const mp = m[prev];
+      const ms = m[s];
+      const cutP = mouth ? -L.mouthOverlap : mp.near ? mp.near.outer : 0;
+      const cutS = mouth ? -L.mouthOverlap : ms.near ? ms.near.outer : 0;
+      const fp = mp.m - cutP;
+      const fs = ms.m - cutS;
+      const P = pick(secs[prev]);
+      const S = pick(secs[s]);
+      if (fs < 0) {
+        const t = fp === Infinity ? 0.5 : fp <= 0 ? 0 : fp / (fp - fs);
+        pts.push(P[0] + t * (S[0] - P[0]), P[1] + t * (S[1] - P[1]), secs[prev].v + t * (secs[s].v - secs[prev].v));
+        crossed = true;
+        break;
+      }
+      pts.push(S[0], S[1], secs[s].v);
+      prev = s;
+    }
+    return crossed ? pts : [];
+  };
+  res.left = edge((c) => [c.lx, c.lz], lm);
+  res.right = edge((c) => [c.rx, c.rz], rm);
+  if (!res.left.length || !res.right.length) {
+    // An edge that never crossed: end both at the last kept section.
+    res.left = [];
+    res.right = [];
+    mouth = false;
+  }
+  if (mouth) {
+    // The kerb gap: where the street's edges cross the kerb line and the
+    // pavement's outer edge, on the side of the road it joins.
+    const ks = [];
+    let side = 0;
+    for (const pick of [(c) => [c.lx, c.lz], (c) => [c.rx, c.rz]]) {
+      for (let s = at; s >= 0 && s < n; s += dir) {
+        const P = pick(secs[s]);
+        const near = mkNearest(cor, P[0], P[1]);
+        if (!near) continue;
+        if (near.d - near.w <= near.outer + 0.5) {
+          ks.push(near.k);
+          if (!side) side = near.side;
+        }
+        if (near.d - near.w < 0) break;
+      }
+    }
+    const c0 = cm[at + dir] && cm[at + dir].near ? cm[at + dir].near : cm[at].near;
+    if (c0) side = c0.side;
+    if (ks.length && side) {
+      res.mouth = { side, k0: Math.min.apply(null, ks) - L.gapPad, k1: Math.max.apply(null, ks) + L.gapPad };
+    }
+  }
+  return res;
+}
+
+/** A network edge to draw: its resampled centre line and half-width, or null when out of range. */
+function mkStreetCandidate(cor, e) {
+  const L = MK_LIMITS;
+  if (!e || !Array.isArray(e.geom) || e.geom.length < 4 || !Object.prototype.hasOwnProperty.call(MK_STREET_MARKED, e.cls)) return null;
+  const pts0 = e.geom.map((v) => v / 10);
+  // Range: any vertex within streetRange of a node; nearest, first and last node.
+  let nk = null;
+  let k0 = Infinity;
+  let k1 = -Infinity;
+  for (let i = 0; i < pts0.length; i += 2) {
+    const n = mkNodeReach(cor, pts0[i], pts0[i + 1], L.streetRange);
+    if (!n) continue;
+    if (!nk || n.d < nk.d) nk = n;
+    k0 = Math.min(k0, n.k0);
+    k1 = Math.max(k1, n.k1);
+  }
+  if (!nk) return null;
+  const lanes = Math.max(1, (e.lanesF || 0) + (e.lanesB || 0));
+  const laneW = Number.isInteger(e.laneW) && e.laneW > 0 ? e.laneW / 10 : 3;
+  let hw = (lanes * laneW) / 2;
+  if (e.cls === 'service') hw = Math.min(hw, 2.5);
+  hw = Math.max(1.5, Math.min(9, hw));
+  return { e, pts: mkResample(pts0, L.streetStep), hw, k: nk.k, k0: Math.min(k0, nk.k), k1: Math.max(k1, nk.k) };
+}
+
+/** Grid of street centre segments: is (x, z) on a street's carriageway (other than `self`)? */
+function mkStreetGrid(cands) {
+  const cell = 16;
+  const grid = new Map();
+  cands.forEach((c, ci) => {
+    const p = c.pts;
+    for (let i = 0; i + 3 < p.length; i += 2) {
+      const r = c.hw + 0.5;
+      const x0 = Math.floor((Math.min(p[i], p[i + 2]) - r) / cell);
+      const x1 = Math.floor((Math.max(p[i], p[i + 2]) + r) / cell);
+      const z0 = Math.floor((Math.min(p[i + 1], p[i + 3]) - r) / cell);
+      const z1 = Math.floor((Math.max(p[i + 1], p[i + 3]) + r) / cell);
+      for (let a = x0; a <= x1; a++) {
+        for (let b = z0; b <= z1; b++) {
+          const key = mkKey(a, b);
+          let list = grid.get(key);
+          if (!list) grid.set(key, (list = []));
+          list.push(ci, i);
+        }
+      }
+    }
+  });
+  return (x, z, self) => {
+    const list = grid.get(mkKey(Math.floor(x / cell), Math.floor(z / cell)));
+    if (!list) return false;
+    for (let n = 0; n < list.length; n += 2) {
+      const c = cands[list[n]];
+      if (c === self) continue;
+      const p = c.pts;
+      const i = list[n + 1];
+      const dx = p[i + 2] - p[i];
+      const dz = p[i + 3] - p[i + 1];
+      const l2 = dx * dx + dz * dz;
+      let u = l2 > 0 ? ((x - p[i]) * dx + (z - p[i + 1]) * dz) / l2 : 0;
+      u = u < 0 ? 0 : u > 1 ? 1 : u;
+      if (Math.hypot(p[i] + u * dx - x, p[i + 1] + u * dz - z) < c.hw + 0.25) return true;
+    }
+    return false;
+  };
+}
+
+/** Ribbon pieces of one network edge (and its sidewalks). */
+function mkPlanStreet(cor, cand, onStreet, stats) {
+  const L = MK_LIMITS;
+  const e = cand.e;
+  const hw = cand.hw;
+  const secs = mkSections(cand.pts, hw, 0);
+  const pieces = mkCutRibbon(cor, secs, true, null);
+  if (!pieces.length) return null;
+  const marked = !!MK_STREET_MARKED[e.cls] && (e.oneway || (e.lanesF || 0) === (e.lanesB || 0));
+  const lanes = Math.max(1, (e.lanesF || 0) + (e.lanesB || 0));
+  const st = {
+    id: e.id,
+    cls: e.cls,
+    name: e.name || null,
+    hw,
+    lanes,
+    oneway: !!e.oneway,
+    marked,
+    pieces,
+    walks: [],
+    k: cand.k,
+    k0: cand.k0,
+    k1: cand.k1,
+  };
+  for (const p of pieces) stats.mouths += p.mouths.length;
+  // Sidewalks beside streets that meet a kerbed road, cut where they cross
+  // another street.
+  if (MK_STREET_WALKS[e.cls]) {
+    const kerbed = pieces.some((p) => p.mouths.length) || cor.outer[Math.max(0, Math.min(cor.nodes - 1, Math.round(cand.k)))] > 0;
+    if (kerbed) {
+      const blocked = (x, z) => onStreet(x, z, cand);
+      for (const off of [-1, 1]) {
+        const ws = mkSections(cand.pts, L.sideWalk / 2, off * (hw + L.sideWalk / 2));
+        const wp = mkCutRibbon(cor, ws, false, blocked);
+        for (const p of wp) st.walks.push({ side: off, left: p.left, right: p.right });
+      }
+    }
+  }
+  return st;
+}
+
+// --- the plan ---------------------------------------------------------------------
+
+/**
+ * Plan the map scenery of a decoded world pack (pack.js decodeWorldPack's
+ * `world`) along corridor `cor` (mkCorridor).
+ *
+ * opts: { skipEdges: Set or array of edge ids the road follows, chunkNodes }
+ * Returns { version, buildings, streets, gaps: { left: [[k0, k1]], right },
+ * chunks: Map(c -> { buildings: [index], streets: [index], k1 }), chunkNodes,
+ * dropped, stats }. Buildings and streets carry k (nearest node), k0 and k1
+ * (first and last node within range); a chunk holds what k0 puts in it and
+ * k1 is the last node any of it is in range of.
+ */
+export function mkPlanMap(world, cor, opts) {
+  const o = opts || {};
+  const chunkNodes = Number.isInteger(o.chunkNodes) && o.chunkNodes > 0 ? o.chunkNodes : 16;
+  const skip = o.skipEdges instanceof Set ? o.skipEdges : new Set(o.skipEdges || []);
+  const stats = { near: 0, kept: 0, shrunk: 0, dropped: 0, droppedCourtyard: 0, streets: 0, pieces: 0, walks: 0, mouths: 0, violations: 0 };
+  const areas = world && world.areas ? world.areas : { buildings: [] };
+  const network = world && world.network ? world.network : { edges: [] };
+  const pb = mkPlanBuildings(cor, areas.buildings || [], o, stats);
+  const streets = [];
+  const cands = [];
+  for (const e of network.edges || []) {
+    if (!e || skip.has(e.id)) continue;
+    const cand = mkStreetCandidate(cor, e);
+    if (cand) cands.push(cand);
+  }
+  const onStreet = mkStreetGrid(cands);
+  for (const cand of cands) {
+    const st = mkPlanStreet(cor, cand, onStreet, stats);
+    if (!st) continue;
+    streets.push(st);
+    stats.pieces += st.pieces.length;
+    stats.walks += st.walks.length;
+  }
+  stats.streets = streets.length;
+  // Kerb gaps per side, merged.
+  const gaps = { left: [], right: [] };
+  for (const st of streets) {
+    for (const p of st.pieces) {
+      for (const m of p.mouths) (m.side > 0 ? gaps.right : gaps.left).push([m.k0, m.k1]);
+    }
+  }
+  for (const side of ['left', 'right']) gaps[side] = mkMerge(gaps[side]);
+  // Chunks: a building or a street joins the chunk of the first node that
+  // comes within range of it, and the chunk is kept until the last such node
+  // (k1, the latest of its members) has been passed.
+  const chunks = new Map();
+  const add = (item, key, idx) => {
+    const c = Math.max(0, Math.floor(item.k0 / chunkNodes));
+    let rec = chunks.get(c);
+    if (!rec) chunks.set(c, (rec = { buildings: [], streets: [], k1: c * chunkNodes }));
+    rec[key].push(idx);
+    if (item.k1 > rec.k1) rec.k1 = item.k1;
+  };
+  pb.buildings.forEach((b, idx) => add(b, 'buildings', idx));
+  streets.forEach((st, idx) => add(st, 'streets', idx));
+  // The independent check: every kept footprint clears the road.
+  for (const b of pb.buildings) {
+    const c = mkClearance(cor, b.outer);
+    if (c.margin < -1e-3) stats.violations += 1;
+  }
+  return { version: MK_PLAN_VERSION, buildings: pb.buildings, streets, gaps, chunks, chunkNodes, dropped: pb.dropped, stats };
+}
+
+/** Merge overlapping [k0, k1] intervals. */
+function mkMerge(list) {
+  const s = list.slice().sort((a, b) => a[0] - b[0]);
+  const out = [];
+  for (const iv of s) {
+    const last = out[out.length - 1];
+    if (last && iv[0] <= last[1]) last[1] = Math.max(last[1], iv[1]);
+    else out.push([iv[0], iv[1]]);
+  }
+  return out;
+}
+
+/** True when fractional node k lies in one of the merged gaps. */
+export function mkInGap(list, k) {
+  let lo = 0;
+  let hi = list.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (list[mid][1] < k) lo = mid + 1;
+    else if (list[mid][0] > k) hi = mid - 1;
+    else return true;
+  }
+  return false;
+}

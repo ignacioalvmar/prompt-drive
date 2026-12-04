@@ -39,6 +39,14 @@
  * road: a blocking overlay says why, `map()` and the 'loadError' event carry
  * the error, and nothing falls back to another road.
  *
+ * Map scenery (WP16). Once the chain checks out, and before the engine builds
+ * the road, the pack's buildings and streets are planned along the corridor
+ * (scenery/source-osm.js): buildings kept, shrunk or dropped by the clearance
+ * rule, side streets cut where they meet the road, kerb gaps at their mouths.
+ * The scenery layer streams them (scenery/build-buildings.js), and every
+ * kept footprint clears the trees and field walls round it (_builtAt,
+ * _clearAt).
+ *
  * API:
  *   WorldRoads.get()              -> stored world config (applies on next load)
  *   WorldRoads.set(specOrConfig)  -> { ok, value } | { ok: false, code, message }
@@ -80,9 +88,10 @@
  *   WorldRoads.clearAt(x, z)      -> true when trees and field walls are
  *                                    cleared at world (x, z), from the raster
  *                                    the engine fills as the road is generated
+ *                                    (and a map world's building footprints)
  *   WorldRoads.live()             -> { attached, vehicleIndex, routeEndNode,
  *                                      routeEnded, steerErrors, edge,
- *                                      clearCells }
+ *                                      clearCells, builtCells }
  *   WorldRoads.map()              -> a map world's chain and load state:
  *                                    { state: 'loading' | 'ready' | 'failed',
  *                                    name, spec, hand, world { id, version,
@@ -110,12 +119,14 @@
  *                                    returns an unsubscribe function
  *   WorldRoads.scenery            -> the scenery layer (WP8: kerbs and
  *                                    sidewalks of kerbed zones; WP10: the
- *                                    highway kit of motorway zones; streamed
- *                                    along the road): state(), enabled(on?),
- *                                    features(from, to) (overpasses, gantries
- *                                    and noise walls by node),
- *                                    testBox({ ahead, side, size, offset }),
- *                                    clearTestBox()
+ *                                    highway kit of motorway zones; WP16: a
+ *                                    map world's buildings and side streets;
+ *                                    streamed along the road): state() (with
+ *                                    `violations` and a `map` section in map
+ *                                    worlds), enabled(on?), features(from, to)
+ *                                    (overpasses, gantries and noise walls by
+ *                                    node), testBox({ ahead, side, size,
+ *                                    offset }), clearTestBox()
  *
  * Query parameters (persisted like ?seed=):
  *   ?world=rural | highway | test:<name> | test:seg:<count>x<steer>,... |
@@ -149,6 +160,8 @@
  *                     adds the segment two nodes back (both normals final) to
  *                     the clear raster; returns _decoAt(node.i)
  *   _clearAt(x, z)    trees and field walls cleared at world (x, z)
+ *   _builtAt(x, z)    a map world's building stands in the 10 m cell of
+ *                     world (x, z) or next to it: no near tree there either
  *   _apron(k, w)      metres beyond the engine's verge where the terrain is
  *                     held at road level at node k of half-width w (the
  *                     pavement of its kit, or the highway kit's cross-section,
@@ -359,6 +372,11 @@ const worldClear = createClearRaster();
 // Cells last cleared by a node this far behind the car are dropped.
 const CLEAR_KEEP_BEHIND = 300;
 let worldClearPrunedAt = -Infinity;
+// Cells a map world's buildings stand in (WP16), filled once when the map
+// loads and never pruned: an engine reset may rebuild the road from any node.
+const worldBuilt = createClearRaster();
+// Metres round a footprint kept clear of trees.
+const BUILT_PAD = 1;
 
 const worldListeners = {
   attach: new Set(),
@@ -550,21 +568,44 @@ function featuresActive() {
 }
 
 let worldScenery = null;
+// A map world's scenery plan (source-osm.js), once its chain has loaded.
+let worldMapSource = null;
 
-/** Build the scenery layer for the active decoration table (once). */
+/** Build the scenery layer for the active decoration table or map (once). */
 function initScenery() {
   if (worldScenery) return;
   worldHasHighway = worldHasKit((kit) => kit.highway);
-  if (!worldHasKit((kit) => kit.kerb || kit.highway)) return;
+  if (!worldHasKit((kit) => kit.kerb || kit.highway) && !worldMapSource) return;
   worldScenery = new WorldScenery({
     kitAt: kitOf,
     layout: worldHasHighway ? SC_HIGHWAY_LAYOUT : null,
     features: featuresActive,
     featuresKey: () => (worldHasHighway ? 'hk' + HIGHWAY_KIT_VERSION + ':' + worldSeed.seed : ''),
     hand: handSign(),
+    map: worldMapSource,
   });
 }
 initScenery();
+
+/**
+ * Plan a loaded map world's scenery (WP16) and clear trees and field walls
+ * from its building footprints. null (and no map layer) if planning fails:
+ * the road is drivable without it.
+ */
+function planMapScenery(rt) {
+  let src = null;
+  try {
+    src = createMapSource(rt);
+  } catch (e) {
+    console.error('WorldRoads: map scenery not planned', e);
+    return null;
+  }
+  if (!src) return null;
+  for (const b of src.plan.buildings) worldBuilt.addRing(b.outer, Math.ceil(b.k1), BUILT_PAD);
+  const s = src.plan.stats;
+  console.log('WorldRoads: map scenery planned in ' + src.ms + ' ms (' + s.kept + ' buildings, ' + s.shrunk + ' shrunk, ' + s.dropped + ' dropped; ' + s.streets + ' side streets, ' + s.mouths + ' junction mouths; ' + s.violations + ' clearance violations)');
+  return src;
+}
 
 // --- Map worlds (WP15) ------------------------------------------------------
 // The corridor is fetched and checked (loader.js) while the page loads; the
@@ -587,6 +628,7 @@ function adoptMap(rt) {
   worldMap.runtime = rt;
   worldMap.ms = rt.ms;
   worldMap.state = 'ready';
+  worldMapSource = planMapScenery(rt);
   initScenery();
   console.log('WorldRoads: map world ' + worldMap.name + ' checked in ' + rt.ms + ' ms (' + rt.nodes + ' table nodes, route ends at node ' + rt.routeEndNode + ', ' + rt.edges.length + ' edges)');
   ldShowCredit(rt.licence);
@@ -742,6 +784,8 @@ const worldSceneryApi = {
   testBox: (opts) => (worldScenery ? worldScenery.testBox(opts) : sceneryRefusal()),
   clearTestBox: () => (worldScenery ? worldScenery.clearTestBox() : false),
   _debugChunks: () => (worldScenery ? worldScenery._debugChunks() : []),
+  _debugMapChunks: () => (worldScenery ? worldScenery._debugMapChunks() : []),
+  _debugMapBuilding: (id) => (worldScenery ? worldScenery._debugMapBuilding(id) : null),
 };
 
 const WorldRoads = {
@@ -782,11 +826,12 @@ const WorldRoads = {
   },
   deco: () => (worldActive.guided && worldActive.deco ? worldActive.deco.map((s) => [s[0], s[1]]) : null),
   decoAt: (k) => copyDeco(decoOf(k)),
-  clearAt: (x, z) => worldClear.clearedAt(x, z),
+  clearAt: (x, z) => worldClear.clearedAt(x, z) || worldBuilt.clearedAt(x, z),
   live() {
     const out = Object.assign({}, worldLive);
     out.firstSteerError = worldLive.firstSteerError ? Object.assign({}, worldLive.firstSteerError) : null;
     out.clearCells = worldClear.size();
+    out.builtCells = worldBuilt.size();
     return out;
   },
   /** A map world's chain and load state (see header), or null. */
@@ -847,7 +892,8 @@ const WorldRoads = {
     rasterSegment(node);
     return engineDecoOf(node.i);
   },
-  _clearAt: (x, z) => worldClear.clearedAt(x, z),
+  _clearAt: (x, z) => worldClear.clearedAt(x, z) || worldBuilt.clearedAt(x, z),
+  _builtAt: (x, z) => worldBuilt.clearedAt(x, z),
   _apron: (k, w) => apronOf(k, w),
   _walls: (k, w) => wallsOf(k, w),
   _terrain: () => activeTerrain(),

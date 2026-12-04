@@ -1332,8 +1332,8 @@ Default is **off**, so the normal app still shows the splash.
 The road can follow a precomputed layout instead of the native rural generator
 (design: [`worlds-plan.md`](worlds-plan.md)). This build ships the mechanism,
 development steer tables, the endless highway with its roadside kit, and one
-OpenStreetMap map world (*Map worlds*, below; its buildings and side streets
-come with worlds-plan.md WP16); suburban and urban worlds arrive later.
+OpenStreetMap map world with its buildings and side streets (*Map worlds* and
+*Map scenery*, below); suburban and urban worlds arrive later.
 Agents use [`PromptDrive.world.*`](#worlds--world) and the
 `world.*` config keys; underneath, the facade is `window.WorldRoads`
 (`src/world/` → `static/js/world.js`), described here.
@@ -1375,9 +1375,11 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   or the given, world stamp lanes), `deco()` (the active decoration table or
   `null`), `decoAt(k)` (node `k`'s profile `{ name, walls, signs, grass,
   trees }` or `null`), `clearAt(x, z)` (are trees and field walls cleared at
-  that world point), `terrain()` (the active profile's heightmap parameters,
-  `roadWidth` and `smoothWindow`; `null` on rural), `live()` (`vehicleIndex`,
-  `routeEndNode`, `routeEnded`, `steerErrors`, `clearCells`, `edge`), `error()`,
+  that world point, also round a map world's buildings), `terrain()` (the
+  active profile's heightmap parameters, `roadWidth` and `smoothWindow`;
+  `null` on rural), `live()` (`vehicleIndex`, `routeEndNode`, `routeEnded`,
+  `steerErrors`, `clearCells`, `builtCells` (10 m cells a map world's
+  buildings keep clear), `edge`), `error()`,
   `map()` (a map world's load state, as `world.info().map`; `null`
   otherwise), `roadAt(k)`, `toLocal(lat, lon)` and `toWgs84(x, z)` (map
   worlds; `null` when not loaded or for bad arguments),
@@ -1388,24 +1390,27 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   `corridor.json` (its LF text), its `route.json` (canonical JSON) and its
   world pack (the canonical manifest). At boot `src/world/loader.js` fetches
   `maps/<id>/<ver>/{corridor,route}.json` and
-  `worlds/<id>/<ver>/{manifest.json,LICENSE,NOTICE.md}`, checks each hash
-  and the chain between them (map id, world, route, hand, origin), then
-  decodes the corridor: steer runs, lane and decoration runs, start pose,
-  spawn, start and route-end nodes, edges per node and junctions. The
-  engine's `generate()` waits for the check (`WorldRoads._defer`, seam
-  `WR_defer`), so the first road node is already the map's. The check takes
-  about 20-250 ms. Error codes: `fetch_failed`, `hash_mismatch`,
-  `bad_json`, `bad_format`, `unsupported_version`, `bad_chain`,
-  `bad_content`. A map world takes no table, lanes, decoration, pose or
-  hand (`bad_config`). Its hand is the route's (right for Ingolstadt), its
-  terrain `gentle`, its progress key suffix `_world-map-<mapId>-<ver>`
-  (dots become dashes). `network.json` and `areas.json`, the pack's road
-  network and buildings, are not fetched yet: they come with the map
-  scenery (worlds-plan.md WP16).
-- **Terrain:** a guided world brings its own ground. Every guided kind uses
-  the `gentle` profile: rolling ground about 30-70 m high, with no water, sea
-  walls or bridges, and road grades under 8 % (about 4 % typical). The
-  `scene.topography` setting is ignored while a guided world is active.
+  `worlds/<id>/<ver>/{manifest.json,LICENSE,NOTICE.md,network.json,areas.json}`,
+  checks each hash and the chain between them (map id, world, route, hand,
+  origin), then decodes the corridor (steer runs, lane and decoration runs,
+  start pose, spawn, start and route-end nodes, edges per node and
+  junctions) and the pack's road network and buildings (2.5 MB for
+  Ingolstadt, 0.36 MB gzipped in transit). The engine's `generate()` waits
+  for the check and for the scenery plan (`WorldRoads._defer`, seam
+  `WR_defer`), so the first road node is already the map's;
+  `map().ms` reports how long the check took. Error codes:
+  `fetch_failed`, `hash_mismatch`, `bad_json`, `bad_format`,
+  `unsupported_version`, `bad_chain`, `bad_content`, each with the `file`
+  that failed, `network.json` and `areas.json` included. A map world takes
+  no table, lanes, decoration, pose or hand (`bad_config`). Its hand is the
+  route's (right for Ingolstadt), its terrain `flat`, its progress key
+  suffix `_world-map-<mapId>-<ver>` (dots become dashes).
+- **Terrain:** a guided world brings its own ground. The highway, test and
+  (future) suburban and urban kinds use the `gentle` profile: rolling ground
+  about 30-70 m high, with no water, sea walls or bridges, and road grades
+  under 8 % (about 4 % typical). Map worlds use `flat`: level ground at 50 m,
+  since OpenStreetMap has no elevation and buildings stand beside the road.
+  The `scene.topography` setting is ignored while a guided world is active.
 - **Highway:** `?world=highway` (or `world.kind: 'highway'`) is an endless
   motorway laid out from `scene.seed`: straights of 0.5-3 km and curves of
   radius 600-2,000 m turning 12-45°, entered and left on clothoid
@@ -1516,7 +1521,8 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   stricter zone. `test:deco` is a built-in example (702 nodes: rural 2+2,
   urban 2+2, suburban 1+1, rural 1+1, an 80° turn in 2 nodes in each).
   Urban, suburban and industrial zones get kerbs and sidewalks (next item);
-  buildings come later (worlds-plan.md WP16, WP18, WP19). In every guided
+  map worlds also get their buildings (*Map scenery*), synthetic worlds
+  later (worlds-plan.md WP18, WP19). In every guided
   world, drystone walls and their caps stand outside the node's own
   carriageway, and no wall's collision distance is inside it.
 - **Kerbs and sidewalks:** each decoration profile has a street kit, swept
@@ -1560,12 +1566,33 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   off the road, like any verge. The kit streams in 20-node chunks of two
   meshes each, from 120 m behind the car to 880 m ahead, at most 12 draw
   calls.
+- **Map scenery:** a map world gets the buildings and side streets of its
+  pack, planned once when the pack has loaded (Ingolstadt: about 120 ms)
+  along the road the corridor gives.
+  - **Buildings** within 150 m are extruded from their OpenStreetMap
+    footprints. Height comes from the tagged height, else `building:levels` ×
+    3 m, else a default for the building kind and zone. Roofs are flat,
+    gabled or hipped. Facades come from a texture painted at runtime;
+    windows glow at night, and no light is added.
+  - **Clearance:** a footprint keeps the carriageway half-width plus the
+    kit's pavement plus 0.3 m from the road. A footprint that comes closer
+    is cut along the road's normal (at most 2.5 m) or dropped.
+  - **Side streets** within 120 m are drawn as ribbons in the engine's road
+    material. Where one meets the road it runs 0.6 m onto the carriageway,
+    and the kerb and sidewalk on that side open for it. Side streets are
+    scenery: the car cannot turn into them.
+  - **Trees and field walls** are kept out of every building.
+  - **Streaming:** 16-node chunks of two meshes each, from 160 m behind the
+    car to 800 m ahead, built in small items against a budget of 2 ms per
+    frame while driving (40 ms while the game loads).
 - **Scenery API:** `WorldRoads.scenery` reads and checks the layer.
   - `state()` reports:
     - `active`, `enabled`, `attached`, `failed`, and `three` (how each three.js class was found);
     - `layout` (`{ chunkNodes, behind, ahead, buildsPerPass }`), `range` `{ from, to }` in nodes, `chunks`, `meshes`, `triangles`, `vertices`, `kits` (runs per kit in range), `objects` (overpasses and gantries in range), `paving` (where the paving material came from: `roadController`, or why it fell back to grey);
     - `builds`, `rebuilds`, `disposed`, `resets`, `testBox`, and `env` (the scene's fog and lights);
-    - in a highway world, `highway: { version, seed, seedSource, layout }`.
+    - in a highway world, `highway: { version, seed, seedSource, layout }`;
+    - `violations`: kept buildings that come closer to the road than the clearance allows (0 when the plan holds, always 0 outside map worlds);
+    - in a map world, `map`: the plan (`version`, `planMs`, `corridorNodes`, `chunkNodes`, `chunks`, `buildings { near, kept, shrunk, dropped, droppedCourtyard }`, `streets { streets, pieces, walks, mouths }`, `gaps { left, right }`) and the layer (`layout`, `range`, `built` chunks, `meshes`, `triangles`, `vertices`, `inRange`, `building` (the chunk being built), `warm`, `atlas`, `night`, `sun`, `stats` with frame and item timings). `meshes`, `triangles` and `vertices` at the top include the map layer's.
   - `features(from, to)` lists the highway kit's pieces between two nodes (at most 100,000 apart): `{ ok, from, to, seed, overpasses: [node], gantries: [{ node, far }], walls: [{ side: 'left' | 'right', from, to }] }`. `far` marks a gantry over the mirrored carriageway. It answers `no_highway` in a world without a motorway zone, and `bad_range` for a bad range.
   - `enabled(on?)` hides or shows the layer for this page.
   - `testBox({ ahead, side, size, offset })` puts a grey box of `size` m (default 2) on the road `ahead` m from the car (default 30), `side` m to its right, in the kerb material, to check lighting and fog. `clearTestBox()` removes it.

@@ -20,6 +20,12 @@
 // engine's own road material, so asphalt and markings match the road. A test
 // box (testBox) shows the light binding in the acceptance checks.
 //
+// A map world (WP16) adds the map layer (build-buildings.js): the buildings,
+// side streets and their sidewalks the OpenStreetMap source (source-osm.js)
+// planned, streamed in their own chunks against a time budget every frame.
+// Where a side street meets the road, its mouth cuts a gap into the kerb and
+// sidewalk on that side (the frames' gapL / gapR).
+//
 // The facade (WorldRoads.js) calls attach / update / reset from the engine
 // seams. Nothing here may throw into the engine: a failure turns the layer
 // off and is reported by state().
@@ -61,9 +67,12 @@ class WorldScenery {
    * seed); chunks built with another key are rebuilt.
    * opts.hand: 1 (default) or -1 for right-hand traffic, which reflects the
    * highway kit's cross-section (kerbs and sidewalks are symmetric).
+   * opts.map: a map world's source (createMapSource), or null.
    */
   constructor(opts) {
     const o = opts || {};
+    this.mapSource = o.map || null;
+    this.mapLayer = this.mapSource ? new ScMapLayer(this.mapSource) : null;
     this.hand = o.hand === -1 ? -1 : 1;
     this.kitAt = typeof o.kitAt === 'function' ? o.kitAt : () => null;
     this.features = typeof o.features === 'function' ? o.features : () => null;
@@ -100,10 +109,13 @@ class WorldScenery {
   update(dt) {
     if (!this.h || this.failed || !this.on) return;
     this.timer += scFinite(dt) && dt > 0 ? dt : 0;
-    if (this.timer < SC_PERIOD) return;
-    this.timer = 0;
     try {
+      // The map layer works every frame, within its time budget.
+      if (this.mapLayer) this._streamMap();
+      if (this.timer < SC_PERIOD) return;
+      this.timer = 0;
       this._stream();
+      if (this.mapLayer) this.mapLayer.updateLight(this);
     } catch (e) {
       this._fail(e);
     }
@@ -113,6 +125,7 @@ class WorldScenery {
   reset() {
     this.stats.resets += 1;
     this._clearChunks();
+    if (this.mapLayer) this.mapLayer.reset();
     this.clearTestBox();
     this.range = null;
     this.h = null;
@@ -124,8 +137,10 @@ class WorldScenery {
   setEnabled(on) {
     this.on = on !== false;
     if (this.root) this.root.visible = this.on;
-    if (!this.on) this._clearChunks();
-    else this.timer = SC_PERIOD;
+    if (!this.on) {
+      this._clearChunks();
+      if (this.mapLayer) this.mapLayer.clear();
+    } else this.timer = SC_PERIOD;
     return this.on;
   }
 
@@ -154,6 +169,22 @@ class WorldScenery {
       if (this.root.parent) this.root.parent.remove(this.root);
       parent.add(this.root);
     }
+  }
+
+  /** One frame of the map layer: buildings and side streets round the car. */
+  _streamMap() {
+    const road = this.h.roadState;
+    const car = road && road.vehicleNode;
+    const k = road && road.vehicleIndex;
+    if (!car || !Number.isInteger(k) || !car.p) return;
+    if (!this.root || !this.root.parent) this._ensureRoot();
+    if (!this.mapLayer.ensure(this)) return;
+    this.mapLayer.step(this, k, scFinite(car.p.y) ? car.p.y : 0);
+  }
+
+  /** True when the kerb on `side` (-1 left, +1 right) has a side street's mouth at node k. */
+  _gap(side, k) {
+    return !!(this.mapSource && this.mapSource.gapAt(side, k));
   }
 
   _stream() {
@@ -228,7 +259,9 @@ class WorldScenery {
   /**
    * Frames for the kit builders: every sample of nodes start .. end of chunk
    * c, plus the closing one. Each { x, y, z, nx, nz, w, lanes, k, kit }: k is
-   * the sample's position in nodes (node + sample / samples per node).
+   * the sample's position in nodes (node + sample / samples per node). In a
+   * map world a frame whose segment is a side street's mouth also has gapL /
+   * gapR (kits.js).
    */
   _frames(c, start, nodes) {
     const frames = [];
@@ -253,7 +286,14 @@ class WorldScenery {
         // chord from node j to node j + 1.
         let t = len2 > 0 ? ((p.x - n.p.x) * ex + (p.z - n.p.z) * ez) / len2 : 0;
         t = t < 0 ? 0 : t > 1 ? 1 : t;
-        frames.push({ x: p.x, y: p.y, z: p.z, nx: q.x, nz: q.z, w: n.w + t * (next.w - n.w), lanes: la + t * (lb - la), k: j + s / n.ps.length, kit: kit });
+        const f = { x: p.x, y: p.y, z: p.z, nx: q.x, nz: q.z, w: n.w + t * (next.w - n.w), lanes: la + t * (lb - la), k: j + s / n.ps.length, kit: kit };
+        if (this.mapSource) {
+          // The segment to the next sample, at its middle.
+          const mid = j + (s + 0.5) / n.ps.length;
+          if (this._gap(-1, mid)) f.gapL = true;
+          if (this._gap(1, mid)) f.gapR = true;
+        }
+        frames.push(f);
       }
     }
     const end = nodes.get(j1);
@@ -294,6 +334,13 @@ class WorldScenery {
       capStart: j0 > c * this.chunkNodes || this.kitAt(j0 - 1) !== this.kitAt(j0),
       capEnd: this.kitAt(j1) !== this.kitAt(j1 - 1),
     };
+    if (this.mapSource) {
+      // Per side: a side street's mouth across the chunk boundary seals it too.
+      const half = 0.5 / 10;
+      const on = (side, k, kit) => (this._gap(side, k) ? null : kit);
+      caps.capStart = [-1, 1].map((side) => j0 > c * this.chunkNodes || on(side, j0 - half, this.kitAt(j0 - 1)) !== this.kitAt(j0));
+      caps.capEnd = [-1, 1].map((side) => on(side, j1 + half, this.kitAt(j1)) !== this.kitAt(j1 - 1));
+    }
     const kerbs = buildKerbArrays(frames, caps);
     let hw = null;
     let pieces = { objects: [], walls: [] };
@@ -389,6 +436,7 @@ class WorldScenery {
     console.error('WorldRoads scenery disabled: ' + this.failed);
     try {
       this._clearChunks();
+      if (this.mapLayer) this.mapLayer.clear();
       this.clearTestBox();
       if (this.root && this.root.parent) this.root.parent.remove(this.root);
     } catch (_e) {
@@ -486,6 +534,7 @@ class WorldScenery {
       for (const o of rec.objects) objects[o.type] = (objects[o.type] || 0) + 1;
     }
     const scene = this.root ? scSceneOf(this.root) : null;
+    const map = this.mapLayer ? this.mapLayer.state() : null;
     return {
       active: true,
       enabled: this.on,
@@ -496,10 +545,14 @@ class WorldScenery {
       layout: { chunkNodes: this.chunkNodes, behind: this.behind, ahead: this.ahead, buildsPerPass: this.buildsPerPass },
       range: this.range ? { from: this.range[0] * this.chunkNodes, to: (this.range[1] + 1) * this.chunkNodes } : null,
       chunks: this.chunks.size,
-      // Meshes in the scene: one draw call each.
-      meshes: meshes + (this.box ? 1 : 0),
-      triangles: triangles,
-      vertices: vertices,
+      // Meshes in the scene: one draw call each (the map layer's included).
+      meshes: meshes + (map ? map.meshes : 0) + (this.box ? 1 : 0),
+      triangles: triangles + (map ? map.triangles : 0),
+      vertices: vertices + (map ? map.vertices : 0),
+      // Map worlds: kept buildings that come closer to the road than the
+      // clearance rule allows (0 when the plan holds; none elsewhere).
+      violations: map ? map.violations : 0,
+      map: map,
       kits: kits,
       objects: objects,
       paving: this.paving ? this.paving.source : null,
@@ -536,6 +589,15 @@ class WorldScenery {
           walls: r.walls.map((w) => Object.assign({}, w)),
         };
       });
+  }
+
+  /** Map-layer chunks for tests and debugging (empty outside map worlds). */
+  _debugMapChunks() {
+    return this.mapLayer ? this.mapLayer._debugChunks() : [];
+  }
+
+  _debugMapBuilding(id) {
+    return this.mapLayer ? this.mapLayer._debugBuilding(id) : null;
   }
 }
 

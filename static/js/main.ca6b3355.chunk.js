@@ -3783,8 +3783,17 @@
     if (dNext !== d && WR_ahead(node.next, x, z) > -WR_GRASS_JITTER) level = Math.min(level, WR_vegOf(dNext, edge));
     cell.wrVeg[t] = level;
   };
+  // A map world's building stands at world (x, z) (WP16): no tree there.
+  const WR_builtAt = (x, z) => {
+    try {
+      const w = WR_get();
+      return !!w && typeof w._builtAt === "function" && w._builtAt(x, z) === true;
+    } catch (wrErr) {
+      return false;
+    }
+  };
   // A near tree at world (x, z), edgeDist outside the carriageway by ii.
-  const WR_nearTreeOk = (node, edgeDist, x, z) => !(node && node.wrDeco) || WR_vegLevel(node, WR_edgeNear(node, edgeDist, x, z)) === 3;
+  const WR_nearTreeOk = (node, edgeDist, x, z) => (!(node && node.wrDeco) || WR_vegLevel(node, WR_edgeNear(node, edgeDist, x, z)) === 3) && !WR_builtAt(x, z);
   // Trees and field walls cleared at world (x, z), beyond the near terrain.
   const WR_clearAt = (x, z) => {
     try {

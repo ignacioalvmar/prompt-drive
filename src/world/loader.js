@@ -22,8 +22,10 @@
  * Codes: fetch_failed, hash_mismatch, bad_json, bad_format,
  * unsupported_version, bad_chain, bad_content.
  *
- * network.json and areas.json are not fetched: nothing reads them yet. The
- * map scenery (WP16) checks them against the manifest verified here.
+ * The pack's data, network.json and areas.json (WP16), come in the same
+ * fetch and are checked against the manifest verified here (pack.js
+ * decodeWorldPack, which re-checks the pack id): the map scenery stands its
+ * buildings and side streets from them. They fail closed like the rest.
  *
  * Bundled into world.js in one scope with registry.js (checkSegments,
  * checkPose, WORLD_LIMITS, worldLaneWidth, expandWorldSegments) and the
@@ -31,6 +33,7 @@
  */
 
 import { pkSha256Hex, pkCanonicalJson } from '../../packages/world-plan/src/pack/hash.js';
+import { decodeWorldPack } from '../../packages/world-plan/src/pack/pack.js';
 import { createProjection } from '../../packages/world-plan/src/projection.js';
 import { checkLaneSegments, compileStamps } from '../../packages/world-plan/src/stamps.js';
 import { checkDecoSegments, compileDeco } from '../../packages/world-plan/src/deco.js';
@@ -42,6 +45,12 @@ const LD_FORMAT_VERSION = 1;
 
 /** Pack files the loader checks besides the manifest (the licence travels with the data). */
 const LD_PACK_FILES = ['LICENSE', 'NOTICE.md'];
+
+/** The pack's data, for the map scenery (WP16): fetched last, checked after the chain. */
+const LD_DATA_FILES = ['network.json', 'areas.json'];
+
+/** decodeWorldPack codes as the loader reports them. */
+const LD_PACK_CODES = { missing_file: 'fetch_failed', pinned_mismatch: 'hash_mismatch' };
 
 /** Highest steer quantisation step a corridor may use (corridor/steer.js uses 1e4). */
 const LD_MAX_QUANT = 1e6;
@@ -78,7 +87,21 @@ function ldUrls(name, pin, base) {
     'manifest.json': worldDir + 'manifest.json',
   };
   for (const f of LD_PACK_FILES) urls[f] = worldDir + f;
+  for (const f of LD_DATA_FILES) urls[f] = worldDir + f;
   return urls;
+}
+
+/**
+ * Decode the pack's data against the manifest the chain check accepted
+ * (texts holds every pack file). { ok: true, world } or a failure.
+ */
+function ldDecodePack(pin, texts) {
+  const files = { 'manifest.json': texts['manifest.json'] };
+  for (const f of LD_PACK_FILES.concat(LD_DATA_FILES)) files[f] = texts[f];
+  const res = decodeWorldPack(files, { expect: pin.worldSha256 });
+  if (res.ok) return { ok: true, world: res.world };
+  const file = res.file || 'manifest.json';
+  return ldFail(LD_PACK_CODES[res.code] || res.code, file, res.message);
 }
 
 function ldParse(text, file) {
@@ -262,6 +285,10 @@ function ldVerifyChain(name, pin, texts) {
   // 4. Tables the engine can run.
   const dec = ldDecodeCorridor(c);
   if (!dec.ok) return dec;
+
+  // 5. The pack's data (WP16): network and areas as the manifest pins them.
+  const pack = ldDecodePack(pin, texts);
+  if (!pack.ok) return pack;
   const lic = man.licence && typeof man.licence === 'object' ? man.licence : {};
   return {
     ok: true,
@@ -273,6 +300,7 @@ function ldVerifyChain(name, pin, texts) {
       corridor: corridorSha,
       licence: { id: typeof lic.id === 'string' ? lic.id : null, attribution: typeof lic.attribution === 'string' ? lic.attribution : null },
       osmBase: man.source && typeof man.source.osmBase === 'string' ? man.source.osmBase : null,
+      pack: { network: pack.world.network, areas: pack.world.areas },
     }),
   };
 }

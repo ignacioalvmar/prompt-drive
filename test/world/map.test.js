@@ -190,8 +190,8 @@ test('a map world holds the engine until its corridor checks out, then serves it
   assert.equal(runs, 10, 'the engine was released once');
   assert.equal(WR._defer(() => { runs += 100; }), false, 'later generate() calls go ahead');
   assert.equal(runs, 10);
-  assert.deepEqual(fetched.sort(), [MAP_DIR + 'corridor.json', MAP_DIR + 'route.json', WORLD_DIR + 'LICENSE', WORLD_DIR + 'NOTICE.md', WORLD_DIR + 'manifest.json'].sort(),
-    'network.json and areas.json are left to the map scenery');
+  assert.deepEqual(fetched.sort(), [MAP_DIR + 'corridor.json', MAP_DIR + 'route.json', WORLD_DIR + 'LICENSE', WORLD_DIR + 'NOTICE.md', WORLD_DIR + 'manifest.json',
+    WORLD_DIR + 'network.json', WORLD_DIR + 'areas.json'].sort(), 'the chain, and the pack data the map scenery stands on (WP16)');
   assert.equal(m.nodes, CORRIDOR.nodes);
   assert.equal(m.routeEndNode, CORRIDOR.routeEndNode);
   assert.equal(m.edges, CORRIDOR.edges.list.length);
@@ -343,6 +343,63 @@ test('a wrong hash anywhere in the chain blocks the load', async () => {
   // Re-formatting a JSON file keeps its content, so its hash: still loads.
   const page = load({ fetch: repoFetch({ 'route.json': JSON.stringify(ROUTE, null, 2), 'manifest.json': JSON.stringify(MANIFEST, null, 1) }) });
   assert.equal((await settle(page.WR)).state, 'ready');
+});
+
+test('the map scenery is planned once the chain checks out: buildings clear the road, trees keep off them (WP16)', async () => {
+  const { WR } = load();
+  assert.equal(WR.live().builtCells, 0, 'nothing planned before the pack arrives');
+  await settle(WR);
+  const s = host(WR.scenery.state());
+  assert.equal(s.violations, 0);
+  const m = s.map;
+  assert.equal(m.version, 1);
+  assert.equal(m.violations, 0);
+  assert.deepEqual(m.buildings, { near: 774, kept: 768, shrunk: 0, dropped: 6, droppedCourtyard: 0 });
+  assert.deepEqual(m.streets, { streets: 319, pieces: 324, walks: 274, mouths: 66 });
+  assert.deepEqual(m.gaps, { left: 37, right: 23 });
+  assert.equal(m.chunkNodes, 16);
+  assert.equal(m.chunks, 22);
+  assert.ok(m.corridorNodes > CORRIDOR.routeEndNode, 'the plan follows the run-out off the map');
+  assert.equal(m.built, 0, 'nothing is built before the engine attaches');
+  assert.equal(m.warm, true);
+  // Kept footprints mark the decoration raster, so trees and walls keep off them.
+  assert.ok(WR.live().builtCells > 1000, String(WR.live().builtCells));
+  const b = host(WR.scenery._debugMapBuilding('w208115389'));
+  assert.equal(b.side, 1, 'on the driver\'s right, as on the map');
+  assert.equal(b.clip, 'none');
+  assert.equal(b.mesh, null, 'its chunk is not built yet');
+  let cx = 0;
+  let cz = 0;
+  for (let i = 0; i < b.outer.length; i += 2) {
+    cx += b.outer[i] / (b.outer.length / 2);
+    cz += b.outer[i + 1] / (b.outer.length / 2);
+  }
+  assert.equal(WR._builtAt(cx, cz), true);
+  assert.equal(WR._clearAt(cx, cz), true, 'the engine asks one raster');
+  const at = WR.toWgs84(cx, cz);
+  assert.ok(Math.abs(at.lat - 48.768402) < 2e-6 && Math.abs(at.lon - 11.407081) < 3e-6, 'the OpenStreetMap way\'s place: ' + JSON.stringify(at));
+  assert.equal(WR._builtAt(CORRIDOR.pose0.x, CORRIDOR.pose0.z), false, 'the road is not built on');
+  assert.equal(WR.scenery._debugMapBuilding('w0'), null);
+});
+
+test('the rural road has no map scenery', () => {
+  const { WR } = load({ search: '', fetch: false });
+  assert.equal(WR.live().builtCells, 0);
+  assert.equal(WR._builtAt(0, 0), false);
+  assert.equal(WR.scenery._debugMapBuilding('w208115389'), null);
+});
+
+test('tampered or missing pack data blocks the load like the rest of the chain', async () => {
+  const net = read(WORLD_DIR + 'network.json');
+  const areas = read(WORLD_DIR + 'areas.json');
+  await expectBlocked(load({ fetch: repoFetch({ 'network.json': net.replace('"cls":"primary"', '"cls":"secondary"') }) }), 'hash_mismatch', 'network.json');
+  assert.ok(areas.includes('"levels":null'));
+  await expectBlocked(load({ fetch: repoFetch({ 'areas.json': areas.replace('"levels":null', '"levels":40') }) }), 'hash_mismatch', 'areas.json');
+  await expectBlocked(load({ fetch: repoFetch({ 'areas.json': '{"buildings":' }) }), 'bad_json', 'areas.json');
+  // Re-formatted, the same content: still loads.
+  assert.equal((await settle(load({ fetch: repoFetch({ 'areas.json': areas + '\n' }) }).WR)).state, 'ready');
+  await expectBlocked(load({ fetch: repoFetch({ 'areas.json': { status: 404 } }) }), 'fetch_failed', 'areas.json');
+  await expectBlocked(load({ fetch: repoFetch({ 'network.json': { throws: 'offline' } }) }), 'fetch_failed', 'network.json');
 });
 
 test('missing files, failed fetches and unreadable JSON block the load', async () => {

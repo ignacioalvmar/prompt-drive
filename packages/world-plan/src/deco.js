@@ -221,9 +221,67 @@ export function createClearRaster(cellSize) {
     return marked;
   }
 
+  /**
+   * Clear every cell a closed ring [x0, z0, x1, z1, ...] (m) may touch, grown
+   * by `pad` metres: a cell whose centre lies inside the ring, or within half
+   * a diagonal plus `pad` of its edge. A map world's building footprints
+   * (WP16) keep trees and field walls out this way. `node` as for add.
+   */
+  function addRing(ring, node, pad) {
+    const n = Array.isArray(ring) ? ring.length >> 1 : 0;
+    if (n < 3) return 0;
+    const p = pad > 0 ? pad : 0;
+    const reach = halfDiag + p;
+    let x0 = Infinity;
+    let z0 = Infinity;
+    let x1 = -Infinity;
+    let z1 = -Infinity;
+    for (let i = 0; i < n; i++) {
+      const x = ring[2 * i];
+      const z = ring[2 * i + 1];
+      if (!isFinite(x) || !isFinite(z)) return 0;
+      if (x < x0) x0 = x;
+      if (x > x1) x1 = x;
+      if (z < z0) z0 = z;
+      if (z > z1) z1 = z;
+    }
+    const nodeIdx = node | 0;
+    let marked = 0;
+    for (let cx = Math.floor((x0 - p) / cell); cx <= Math.floor((x1 + p) / cell); cx++) {
+      const x = cx * cell + half;
+      for (let cz = Math.floor((z0 - p) / cell); cz <= Math.floor((z1 + p) / cell); cz++) {
+        const z = cz * cell + half;
+        let inside = false;
+        let near = false;
+        for (let i = 0, j = n - 1; i < n; j = i++) {
+          const ax = ring[2 * j];
+          const az = ring[2 * j + 1];
+          const bx = ring[2 * i];
+          const bz = ring[2 * i + 1];
+          if ((bz > z) !== (az > z) && x < ((ax - bx) * (z - bz)) / (az - bz) + bx) inside = !inside;
+          const dx = bx - ax;
+          const dz = bz - az;
+          const l2 = dx * dx + dz * dz;
+          let t = l2 > 0 ? ((x - ax) * dx + (z - az) * dz) / l2 : 0;
+          t = t < 0 ? 0 : t > 1 ? 1 : t;
+          const ex = ax + t * dx - x;
+          const ez = az + t * dz - z;
+          if (ex * ex + ez * ez <= reach * reach) near = true;
+        }
+        if (!inside && !near) continue;
+        const key = keyOf(cx, cz);
+        const prev = cells.get(key);
+        if (prev === undefined || prev < nodeIdx) cells.set(key, nodeIdx);
+        marked++;
+      }
+    }
+    return marked;
+  }
+
   return {
     cell: cell,
     add: add,
+    addRing: addRing,
     /** True when trees and field walls are cleared at (x, z). */
     clearedAt(x, z) {
       if (cells.size === 0) return false;

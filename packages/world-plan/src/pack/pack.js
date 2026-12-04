@@ -164,12 +164,29 @@ function pkHashText(name, text) {
   return pkSha256Hex(String(text).replace(/\r\n/g, '\n'));
 }
 
+/**
+ * Hash of a parsed JSON pack file. The writer stores canonical JSON plus a
+ * newline, so the stored text (less that newline) usually hashes to the
+ * expected value as it is; equal hashes mean it is that canonical JSON, and
+ * building it again is skipped (most of the time of a browser load). Any
+ * other text is hashed as canonical JSON of its value, as before.
+ */
+function pkHashJson(text, value, expect) {
+  const t = String(text);
+  const body = t.endsWith('\n') ? t.slice(0, -1) : t;
+  if (expect && body.length && body.indexOf('\r') < 0) {
+    const fast = pkSha256Hex(body);
+    if (fast === expect) return fast;
+  }
+  return pkSha256Hex(pkCanonicalJson(value));
+}
+
 // --- Content checks (fail closed on any shape the writer never produces) ---
 
-const isInt = Number.isSafeInteger;
-const isStrOrNull = (v) => v === null || typeof v === 'string';
-const isIntOrNull = (v) => v === null || isInt(v);
-const isBool = (v) => v === true || v === false;
+const pkIsInt = Number.isSafeInteger;
+const pkIsStrOrNull = (v) => v === null || typeof v === 'string';
+const pkIsIntOrNull = (v) => v === null || pkIsInt(v);
+const pkIsBool = (v) => v === true || v === false;
 
 function pkCheckNetwork(n) {
   if (!n || typeof n !== 'object') return 'network is not an object';
@@ -179,31 +196,31 @@ function pkCheckNetwork(n) {
   if (!n.strings.every((s) => typeof s === 'string')) return 'network.strings holds a non-string';
   const vpos = new Map();
   for (const v of n.vertices) {
-    if (!v || !isInt(v.id) || v.id === 0 || !isInt(v.x) || !isInt(v.z) || PK_VERTEX_KINDS.indexOf(v.kind) < 0) return 'bad vertex ' + JSON.stringify(v);
+    if (!v || !pkIsInt(v.id) || v.id === 0 || !pkIsInt(v.x) || !pkIsInt(v.z) || PK_VERTEX_KINDS.indexOf(v.kind) < 0) return 'bad vertex ' + JSON.stringify(v);
     if (vpos.has(v.id)) return 'duplicate vertex ' + v.id;
     vpos.set(v.id, v);
   }
   const ids = new Set();
-  const str = (i) => i === null || (isInt(i) && i >= 0 && i < n.strings.length);
+  const str = (i) => i === null || (pkIsInt(i) && i >= 0 && i < n.strings.length);
   for (const e of n.edges) {
     const where = 'edge ' + (e && e.id);
     if (!e || typeof e.id !== 'string' || !/^e\d+_\d+$/.test(e.id)) return 'bad edge id ' + JSON.stringify(e && e.id);
     if (ids.has(e.id)) return 'duplicate ' + where;
     ids.add(e.id);
     if (!vpos.has(e.from) || !vpos.has(e.to)) return where + ' joins an unknown vertex';
-    if (!Array.isArray(e.ways) || !e.ways.length || !e.ways.every((w) => isInt(w) && w > 0)) return where + ' has bad ways';
+    if (!Array.isArray(e.ways) || !e.ways.length || !e.ways.every((w) => pkIsInt(w) && w > 0)) return where + ' has bad ways';
     if (typeof e.cls !== 'string' || !e.cls) return where + ' has no class';
-    if (!isBool(e.routable) || !isBool(e.oneway) || !isBool(e.bridge) || !isBool(e.tunnel)) return where + ' has a bad flag';
-    if (!isBool(e.lanesClamped) || !isBool(e.laneWClamped)) return where + ' has a bad clamp flag';
+    if (!pkIsBool(e.routable) || !pkIsBool(e.oneway) || !pkIsBool(e.bridge) || !pkIsBool(e.tunnel)) return where + ' has a bad flag';
+    if (!pkIsBool(e.lanesClamped) || !pkIsBool(e.laneWClamped)) return where + ' has a bad clamp flag';
     if (!(e.noRoute === null || e.noRoute === 'class' || e.noRoute === 'access')) return where + ' has a bad noRoute';
     if (PK_ONEWAY_SRC.indexOf(e.onewaySrc) < 0) return where + ' has a bad onewaySrc';
     for (const k of ['lanesSrc', 'laneWSrc', 'vmaxSrc']) if (PK_SRC.indexOf(e[k]) < 0) return where + ' has a bad ' + k;
-    if (!isInt(e.lanesF) || e.lanesF < 1 || e.lanesF > 5 || !isInt(e.lanesB) || e.lanesB < 0 || e.lanesB > 5) return where + ' has bad lanes';
+    if (!pkIsInt(e.lanesF) || e.lanesF < 1 || e.lanesF > 5 || !pkIsInt(e.lanesB) || e.lanesB < 0 || e.lanesB > 5) return where + ' has bad lanes';
     if (e.oneway ? e.lanesB !== 0 : e.lanesB < 1) return where + ' has lanes that disagree with oneway';
-    if (!isInt(e.laneW) || e.laneW < 24 || e.laneW > 38) return where + ' has a bad lane width';
-    if (!isIntOrNull(e.vmaxF) || !isIntOrNull(e.vmaxB)) return where + ' has a bad speed limit';
+    if (!pkIsInt(e.laneW) || e.laneW < 24 || e.laneW > 38) return where + ' has a bad lane width';
+    if (!pkIsIntOrNull(e.vmaxF) || !pkIsIntOrNull(e.vmaxB)) return where + ' has a bad speed limit';
     if (!str(e.name) || !str(e.ref)) return where + ' has a bad string index';
-    if (!isInt(e.layer) || e.layer < -5 || e.layer > 5) return where + ' has a bad layer';
+    if (!pkIsInt(e.layer) || e.layer < -5 || e.layer > 5) return where + ' has a bad layer';
     if (!(e.junction === null || e.junction === 'roundabout' || e.junction === 'circular')) return where + ' has a bad junction';
     const g = pkUndelta(e.geom);
     if (!g || g.length < 4) return where + ' has bad geometry';
@@ -212,14 +229,14 @@ function pkCheckNetwork(n) {
     if (g[0] !== a.x || g[1] !== a.z || g[g.length - 2] !== b.x || g[g.length - 1] !== b.z) return where + ' does not end at its vertices';
   }
   for (const r of n.roundabouts) {
-    if (!r || !isInt(r.id) || !Array.isArray(r.ways) || !isBool(r.collapsed) || !isBool(r.closed)) return 'bad roundabout ' + JSON.stringify(r && r.id);
+    if (!r || !pkIsInt(r.id) || !Array.isArray(r.ways) || !pkIsBool(r.collapsed) || !pkIsBool(r.closed)) return 'bad roundabout ' + JSON.stringify(r && r.id);
     if (r.collapsed && !vpos.has(r.vertex)) return 'roundabout ' + r.id + ' collapses to an unknown vertex';
   }
   for (const r of n.restrictions) {
-    if (!r || !isInt(r.id) || typeof r.type !== 'string' || !Array.isArray(r.from) || !Array.isArray(r.to) || !r.via) return 'bad restriction ' + JSON.stringify(r && r.id);
+    if (!r || !pkIsInt(r.id) || typeof r.type !== 'string' || !Array.isArray(r.from) || !Array.isArray(r.to) || !r.via) return 'bad restriction ' + JSON.stringify(r && r.id);
   }
   for (const p of n.points) {
-    if (!p || !isInt(p.node) || !isInt(p.x) || !isInt(p.z) || typeof p.kind !== 'string') return 'bad point ' + JSON.stringify(p && p.node);
+    if (!p || !pkIsInt(p.node) || !pkIsInt(p.x) || !pkIsInt(p.z) || typeof p.kind !== 'string') return 'bad point ' + JSON.stringify(p && p.node);
   }
   return null;
 }
@@ -233,14 +250,14 @@ function pkCheckAreas(a) {
   if (!a || typeof a !== 'object') return 'areas is not an object';
   for (const k of ['strings', 'buildings', 'zones']) if (!Array.isArray(a[k])) return 'areas.' + k + ' is not a list';
   if (!a.strings.every((s) => typeof s === 'string')) return 'areas.strings holds a non-string';
-  const str = (i) => i === null || (isInt(i) && i >= 0 && i < a.strings.length);
+  const str = (i) => i === null || (pkIsInt(i) && i >= 0 && i < a.strings.length);
   const ids = new Set();
   for (const b of a.buildings) {
     const where = 'building ' + (b && b.id);
     if (!b || typeof b.id !== 'string' || ids.has('b' + b.id)) return 'bad or duplicate ' + where;
     ids.add('b' + b.id);
     if (!str(b.kind) || b.kind === null || !str(b.roof)) return where + ' has a bad string index';
-    if (!isIntOrNull(b.h) || !(b.hSrc === null || b.hSrc === 'explicit' || b.hSrc === 'derived')) return where + ' has a bad height';
+    if (!pkIsIntOrNull(b.h) || !(b.hSrc === null || b.hSrc === 'explicit' || b.hSrc === 'derived')) return where + ' has a bad height';
     if (!(b.levels === null || (typeof b.levels === 'number' && isFinite(b.levels)))) return where + ' has bad levels';
     if (!pkCheckRing(b.outer, 3) || !Array.isArray(b.holes)) return where + ' has a bad outline';
     let count = b.outer.length >> 1;
@@ -248,7 +265,7 @@ function pkCheckAreas(a) {
       if (!pkCheckRing(h, 3)) return where + ' has a bad hole';
       count += h.length >> 1;
     }
-    if (!Array.isArray(b.tri) || !b.tri.length || b.tri.length % 3 || !b.tri.every((i) => isInt(i) && i >= 0 && i < count)) return where + ' has bad triangles';
+    if (!Array.isArray(b.tri) || !b.tri.length || b.tri.length % 3 || !b.tri.every((i) => pkIsInt(i) && i >= 0 && i < count)) return where + ' has bad triangles';
   }
   for (const z of a.zones) {
     const where = 'zone ' + (z && z.id);
@@ -301,8 +318,12 @@ export function decodeWorldPack(files, opts) {
     if (typeof text !== 'string') return pkFail('missing_file', name + ' is missing', name);
     let hash;
     try {
-      hash = pkHashText(name, text);
-      if (PK_JSON[name]) parsed[name] = JSON.parse(text);
+      if (PK_JSON[name]) {
+        parsed[name] = JSON.parse(text);
+        hash = pkHashJson(text, parsed[name], listed[name].sha256);
+      } else {
+        hash = pkHashText(name, text);
+      }
     } catch (e) {
       return pkFail('bad_json', name + ': ' + e.message, name);
     }
