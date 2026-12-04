@@ -10,6 +10,13 @@
  *
  * Fail closed: any pack/map/tools mismatch leaves the service in phase
  * "failed" — no tools, no tasks, no HMI content — with a session_error logged.
+ *
+ * Live road regeneration (scene-menu road complexity, scene or seed change, or
+ * a view/detail LOD change, without a reload): the road recorder starts over on the new road and the session
+ * verifies its map again. Until the new road passes, tool calls are refused
+ * and no POI signs are shown; a different map (or none within MAP_WAIT_MS)
+ * fails the session closed. Logged as effects `road_regenerated` and
+ * `map_reverified`, or a `session_error`.
  */
 
 import {
@@ -40,6 +47,7 @@ export class ContentService {
       try { if (bridgeEmit) bridgeEmit(ev, payload); } catch (_e) {}
     };
     this.road = new RoadGraph();
+    this.road.onRegenerate(() => this._roadRegenerated());
     this.log = new EventLog(this.emit);
     this.h = null;
     this.phase = 'idle'; // idle | loading | ready | failed | ended
@@ -49,6 +57,7 @@ export class ContentService {
     this.resolver = null;
     this.header = null;
     this.mapEntry = null;
+    this._recheck = null; // { since_ms } while the session's map is verified on a regenerated road
     this.localTime0 = parseLocalTime(DEFAULT_LOCAL_TIME);
     this.vstate = this._emptyState();
     this.task = null;
@@ -84,6 +93,11 @@ export class ContentService {
     return this.phase === 'ready';
   }
 
+  /** The road regenerated under the session and its map is not verified again yet. */
+  get mapVerifying() {
+    return this.phase === 'ready' && !!this._recheck;
+  }
+
   get locale() {
     return (this.pack && this.pack.locale) || 'en-US';
   }
@@ -98,6 +112,8 @@ export class ContentService {
     this.phase = 'loading';
     this.error = null;
     this.session = Object.assign({}, s);
+    this.mapEntry = null;
+    this._recheck = null;
     this._changed('phase');
     try {
       for (const k of ['session_id', 'pack_id', 'pack_version', 'content_hash', 'tools_version']) {
@@ -282,6 +298,42 @@ export class ContentService {
     return last || { ok: false, code: 'map_not_loaded', message: 'Map did not load in time' };
   }
 
+  /** RoadGraph listener: the engine replaced the road under the session. */
+  _roadRegenerated() {
+    if (this.phase !== 'ready' || !this.mapEntry) return;
+    if (!this._recheck) {
+      this._effect('road_regenerated', null, { map_id: this.mapEntry.map_id, map_version: this.mapEntry.map_version, road_generation: this.road.generation });
+    }
+    this._recheck = { since_ms: svcNowMs() };
+    this._changed('map');
+  }
+
+  /** Per tick while re-verifying: pass, keep waiting for the new road, or fail closed. */
+  _recheckMap() {
+    const entry = this.mapEntry;
+    const r = checkLiveMap(entry, this.h, this.road);
+    if (r.ok) {
+      this._recheck = null;
+      this._effect('map_reverified', null, { map_id: entry.map_id, map_version: entry.map_version, road_generation: this.road.generation });
+      this._changed('map');
+      return;
+    }
+    const pending = r.code === 'map_pending' || r.code === 'map_not_loaded';
+    if (pending && svcNowMs() - this._recheck.since_ms < MAP_WAIT_MS) return;
+    this._recheck = null;
+    const code = pending ? 'map_not_loaded' : r.code === 'map_start_offset' ? 'map_start_offset' : 'map_mismatch';
+    this._failSession(code, 'The road regenerated: ' + r.message, r.detail);
+  }
+
+  /** Fail a running session: close what it has open, then fail closed as a load would. */
+  _failSession(code, message, detail) {
+    if (this.task) this._closeTask({ outcome: 'timeout', reason: 'session error: ' + code, ended_by: 'timeout' });
+    if (this.vstate.active_call) this.hangUp('session_error');
+    if (this.vstate.playback) this.stopPlayback('session_error');
+    if (this.vstate.route) this.cancelRoute('session_error');
+    return this._fail(code, message, detail);
+  }
+
   _collectParticipantNames(pack) {
     const out = [];
     for (const c of pack.contacts || []) {
@@ -404,6 +456,9 @@ export class ContentService {
     const a = args == null ? {} : args;
     if (this.phase !== 'ready') {
       return { status: 'error', error_code: 'unsupported', message: this.phase === 'failed' ? 'Session stopped: ' + this.error.message : 'No content pack loaded' };
+    }
+    if (this._recheck) {
+      return { status: 'error', error_code: 'unsupported', message: 'The road regenerated; the map is being verified again' };
     }
     if (m.turn != null && this.task) this._checkTurnLimit(m.turn);
 
@@ -873,15 +928,20 @@ export class ContentService {
       this.log.finish();
     }
     this.phase = this.phase === 'failed' ? 'failed' : 'ended';
+    this._recheck = null;
     this._changed('phase');
     this.emit('contentSession', { phase: this.phase });
     return { ok: true, value: this.log.status() };
   }
 
-  /** Per-frame upkeep (engine seam): road recorder, timers, arrivals. */
+  /** Per-frame upkeep (engine seam): road recorder, map re-check, timers, arrivals. */
   tick(nowMs) {
     this.road.poll(nowMs);
     if (this.phase !== 'ready') return;
+    if (this._recheck) {
+      this._recheckMap();
+      if (this.phase !== 'ready') return;
+    }
     const call = this.vstate.active_call;
     if (call && this.t() - call.started_t >= CALL_MAX_S) this.hangUp('timeout_20s');
     const task = this.task;
@@ -889,7 +949,7 @@ export class ContentService {
       this._closeTask({ outcome: 'timeout', reason: `time limit ${task.limits.max_seconds}s reached`, ended_by: 'timeout' });
     }
     const route = this.vstate.route;
-    if (route) {
+    if (route && !this._recheck) {
       const vArc = this._vehicleArc();
       if (vArc != null) {
         const stops = this._routeStops();
@@ -918,7 +978,7 @@ export class ContentService {
       phase: this.phase,
       error: this.error,
       pack: this.pack ? { pack_id: this.pack.pack_id, pack_version: this.pack.pack_version, content_hash: this.pack.content_hash, locale: this.pack.locale } : null,
-      map: this.mapEntry ? { map_id: this.mapEntry.map_id, map_version: this.mapEntry.map_version } : null,
+      map: this.mapEntry ? { map_id: this.mapEntry.map_id, map_version: this.mapEntry.map_version, verifying: this.mapVerifying } : null,
       t: this.t(),
       local_time: this.phase === 'ready' ? this.localTime() : null,
       active_call: this.vstate.active_call ? Object.assign({}, this.vstate.active_call) : null,

@@ -16,6 +16,15 @@
  * survives node retirement and can be exported as JSON. Map-local coordinates
  * are (x, y) = (world x, world z); the road graph is a chain, so the network
  * distance between two nodes is the arc length between them.
+ *
+ * The engine can also replace the whole road without a page reload (scene-menu
+ * road complexity, scene or seed change, a view/detail LOD change, or a
+ * bad-seed restart while loading): it
+ * rebuilds the midline from node 0 out of NEW node objects. The recorder keeps
+ * the engine node it recorded last; when that object is no longer the live
+ * node at its index, the recording belongs to a road that is gone, so the live
+ * recording starts over on the new road (a seeded committed graph is kept) and
+ * `onRegenerate` listeners run. `generation` counts the roads recorded.
  */
 
 const ROAD_FINAL_LAG = 520; // > engine retract window (vt = 500 nodes)
@@ -32,10 +41,14 @@ export class RoadGraph {
     this.seeded = null; // { map_id, map_version } when seeded from an export
     this.mismatches = []; // live nodes that disagree with the seeded graph
     this.live = new Map(); // i -> [x, y] as recorded from the live road
+    this.generation = 0; // bumps every time the engine replaces the live road
+    this._seedRange = null; // [minI, maxI] of the seeded (committed) nodes
+    this._anchor = null; // engine node recorded last (identifies the live road)
     this._arc = null; // Float64Array cumulative arc from minI (lazy)
     this._arcMax = null;
     this._lastPoll = 0;
     this._listeners = [];
+    this._regenListeners = [];
   }
 
   attach(h) {
@@ -50,12 +63,18 @@ export class RoadGraph {
     this._listeners.push(fn);
   }
 
+  /** fn(roadGraph) after the engine replaced the live road and the recording restarted. */
+  onRegenerate(fn) {
+    this._regenListeners.push(fn);
+  }
+
   /** Called every frame by the engine seam; throttled internally. */
   poll(nowMs) {
     const rs = this.h && this.h.roadState;
     if (!rs || !rs.head || !rs.tail) return;
     if (nowMs - this._lastPoll < ROAD_POLL_MS) return;
     this._lastPoll = nowMs;
+    if (this._anchor && this._roadReplaced(rs)) this._resetLive();
     const finalUpTo = rs.tail.i - ROAD_FINAL_LAG;
     if (this.liveMaxI != null && finalUpTo <= this.liveMaxI) return;
     let n = rs.head;
@@ -93,6 +112,7 @@ export class RoadGraph {
           }
         }
         this.liveMaxI = n.i;
+        this._anchor = n;
       }
       n = n.next;
     }
@@ -104,15 +124,62 @@ export class RoadGraph {
     }
   }
 
+  /**
+   * Is the anchor (the engine node recorded last) gone from the live road?
+   * Nodes are contiguous by index, so walk the live chain to the anchor's index
+   * and compare identity: a regeneration leaves a different object there, or a
+   * chain that ends before it (the new road is still loading). Retiring nodes
+   * behind the vehicle keeps the retired nodes' `next` links, so an anchor the
+   * head has passed must still lead to the live head.
+   */
+  _roadReplaced(rs) {
+    const a = this._anchor;
+    const head = rs.head;
+    if (typeof head.i !== 'number') return false;
+    if (head.i <= a.i) {
+      let n = head;
+      while (n && n.i < a.i) n = n.next;
+      return n !== a;
+    }
+    let k = a;
+    while (k && k.i < head.i) k = k.next;
+    return k !== head;
+  }
+
+  /** The recorded road is gone: drop the live recording, keep a seeded committed graph. */
+  _resetLive() {
+    this.live = new Map();
+    this.liveMaxI = null;
+    this.mismatches = [];
+    this._anchor = null;
+    if (this.seeded && this._seedRange) {
+      const [lo, hi] = this._seedRange;
+      for (const i of Array.from(this.nodes.keys())) {
+        if (i < lo || i > hi) this.nodes.delete(i); // recorded beyond the export
+      }
+      this.minI = lo;
+      this.maxI = hi;
+    } else {
+      this.nodes = new Map();
+      this.minI = null;
+      this.maxI = null;
+    }
+    this._arc = null;
+    this.generation++;
+    for (const fn of this._regenListeners) {
+      try { fn(this); } catch (_e) {}
+    }
+  }
+
   /** Seed the authoritative geometry from a committed road-graph export. */
   seed(graph) {
     if (!graph || !Array.isArray(graph.nodes) || !graph.nodes.length) return false;
-    const live = this.nodes;
+    const prev = this.nodes;
     this.nodes = new Map();
     for (const nd of graph.nodes) {
       const i = typeof nd.i === 'number' ? nd.i : RoadGraph.indexOf(nd.id);
       if (i == null) continue;
-      const l = live.get(i);
+      const l = prev.get(i);
       this.nodes.set(i, {
         i,
         x: nd.x,
@@ -128,13 +195,14 @@ export class RoadGraph {
     const idx = Array.from(this.nodes.keys()).sort((a, b) => a - b);
     this.minI = idx[0];
     this.maxI = idx[idx.length - 1];
+    this._seedRange = [this.minI, this.maxI];
     this.seeded = { map_id: graph.map_id, map_version: graph.map_version };
     this.mismatches = [];
-    // Re-check everything recorded so far against the seed.
-    for (const [i, rec] of live) {
+    // Re-check everything recorded from the live road so far against the seed.
+    for (const [i, xy] of this.live) {
       const known = this.nodes.get(i);
-      if (known && (Math.abs(known.x - rec.x) > ROAD_TOLERANCE_M || Math.abs(known.y - rec.y) > ROAD_TOLERANCE_M)) {
-        if (this.mismatches.length < 50) this.mismatches.push({ i, expected: [known.x, known.y], live: [rec.x, rec.y] });
+      if (known && (Math.abs(known.x - xy[0]) > ROAD_TOLERANCE_M || Math.abs(known.y - xy[1]) > ROAD_TOLERANCE_M)) {
+        if (this.mismatches.length < 50) this.mismatches.push({ i, expected: [known.x, known.y], live: [xy[0], xy[1]] });
       }
     }
     this._arc = null;
