@@ -40,17 +40,21 @@
  * engine builds the heightmap from it instead of the scene's topography.
  *
  * A synthetic kind lays out an endless road from the scene seed instead of a
- * table (worlds-plan.md §4.10): { kind: 'highway' }, string form 'highway'.
- * Its steers come from packages/world-plan/src/synth/highway.js through
+ * table (worlds-plan.md §4.10): { kind: 'highway' } or { kind: 'suburban' },
+ * string form 'highway' or 'suburban'. Its steers come from
+ * packages/world-plan/src/synth/highway.js or suburban.js through
  * corridor/steer.js; the facade builds them once the engine names the seed.
- * It brings its own lanes and decoration (HIGHWAY_LANES, HIGHWAY_DECO) and
- * takes no table, lanes, deco or pose.
+ * It brings its own lanes and decoration (HIGHWAY_LANES and HIGHWAY_DECO,
+ * SUBURBAN_LANES and SUBURBAN_DECO) and takes no table, lanes, deco or pose.
+ * A suburban world also plans its houses and cul-de-sacs from the seed
+ * (packages/world-plan/src/suburb/plan.js, WP18).
  *
  * Every guided world drives on one side of the road (its traffic hand,
  * worlds-plan.md WP11): `hand: 'left'` (the default: left-hand traffic, the
  * engine's own) or `hand: 'right'` (right-hand traffic: the ego, the
  * autopilot, traffic, the markings and the highway kit are mirrored). In the
  * string form it follows everything else: 'highway;hand:right',
+ * 'suburban;hand:right',
  * 'test:lanes;hand:right', 'test:seg:300x0;lanes:300x2+1;hand:right'. The
  * rural road is left-hand traffic; a map world will bring its own hand.
  *
@@ -68,6 +72,7 @@ import { TERRAIN_PROFILES } from '../../packages/world-plan/src/terrain.js';
 import { checkLaneSegments, compileStamps } from '../../packages/world-plan/src/stamps.js';
 import { DECO_PROFILES, checkDecoSegments, compileDeco } from '../../packages/world-plan/src/deco.js';
 import { HIGHWAY_VERSION, HIGHWAY_LANES, HIGHWAY_DECO } from '../../packages/world-plan/src/synth/highway.js';
+import { SUBURBAN_VERSION, SUBURBAN_LANES, SUBURBAN_DECO } from '../../packages/world-plan/src/synth/suburban.js';
 
 /** Every kind the design knows about (worlds-plan.md §4.4). */
 const WORLD_KINDS = ['rural', 'highway', 'suburban', 'urban', 'map', 'test'];
@@ -75,8 +80,8 @@ const WORLD_KINDS = ['rural', 'highway', 'suburban', 'urban', 'map', 'test'];
 /** Traffic hands: the side of the road traffic keeps to (see header). */
 const WORLD_HANDS = ['left', 'right'];
 
-/** Kinds this build can load. The rest arrive with WP18-WP19. */
-const WORLD_AVAILABLE = { rural: true, highway: true, map: true, test: true };
+/** Kinds this build can load. Urban arrives with WP19. */
+const WORLD_AVAILABLE = { rural: true, highway: true, suburban: true, map: true, test: true };
 
 /**
  * Synthetic kinds: laid out from the scene seed by a generator, endless, with
@@ -88,6 +93,12 @@ const WORLD_SYNTHETIC = {
     label: 'Highway: endless, laid out from the scene seed; 3 lanes each way at 130 km/h, median, guardrails, overpasses, gantries',
     lanes: HIGHWAY_LANES,
     deco: HIGHWAY_DECO,
+  },
+  suburban: {
+    version: SUBURBAN_VERSION,
+    label: 'Suburban: endless curvy collector laid out from the scene seed; 1 lane each way at 50 km/h, kerbs and sidewalks, detached houses, cul-de-sacs',
+    lanes: SUBURBAN_LANES,
+    deco: SUBURBAN_DECO,
   },
 };
 
@@ -468,7 +479,7 @@ function normaliseWorld(input) {
     if (cfg.test != null || cfg.segments != null || cfg.lanes != null || cfg.deco != null || cfg.pose != null) {
       return worldError('bad_config', 'the rural world takes no test, segments, lanes, deco or pose');
     }
-    if (right) return worldError('bad_config', 'the rural road is left-hand traffic; right-hand traffic needs a guided world (highway or test)');
+    if (right) return worldError('bad_config', 'the rural road is left-hand traffic; right-hand traffic needs a guided world (highway, suburban or test)');
     return { ok: true, value: { kind: 'rural' } };
   }
   if (hasOwn(WORLD_SYNTHETIC, kind)) {

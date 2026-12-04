@@ -1584,12 +1584,13 @@ src = replaceOnce(
   };
   // The midline starts a road from this seed (every load, every retry and
   // every live regeneration), before its first steer. A synthetic world lays
-  // its road out from it.
-  const WR_begin = seed => {
+  // its road out from it; a suburban world plans its houses from a little
+  // behind the car's start node (initial) on.
+  const WR_begin = (seed, initial) => {
     if (!WR_on()) return;
     try {
       const wr = WR_get();
-      if (wr._engineBegin) wr._engineBegin({ seed: seed });
+      if (wr._engineBegin) wr._engineBegin({ seed: seed, initial: initial });
     } catch (wrErr) {}
   };
   // Pose { x, z, a } of node 0, or null to keep the engine's own origin.
@@ -1782,6 +1783,26 @@ src = replaceOnce(
   const WR_GRASS_JITTER = Math.SQRT1_2;
   const WR_ahead = (node, x, z) => node.n.z * (x - node.p.x) - node.n.x * (z - node.p.z);
   const WR_vegOf = (d, edge) => (!d ? 3 : d.grass > 0 && edge < d.grass + WR_GRASS_JITTER ? 0 : edge < d.trees ? 1 : 3);
+  // A suburban world's cul-de-sacs (WP18): paving at world (x, z), within a
+  // blade's reach, where no grass grows. The facade says once whether its
+  // world has any (_paves); the others never pay for the call.
+  let WR_pavedFn;
+  const WR_pavedAt = (x, z) => {
+    if (WR_pavedFn === undefined) {
+      try {
+        const w = WR_get();
+        WR_pavedFn = w && typeof w._pavedAt === "function" && typeof w._paves === "function" && w._paves() === true ? w._pavedAt : null;
+      } catch (wrErr) {
+        WR_pavedFn = null;
+      }
+    }
+    if (!WR_pavedFn) return false;
+    try {
+      return WR_pavedFn(x, z) === true;
+    } catch (wrErr) {
+      return false;
+    }
+  };
   const WR_vegNear = (cell, t, node, edgeDist, x, z) => {
     const size = cell.res1 * cell.res1;
     if (!cell.wrVeg || cell.wrVeg.length !== size) cell.wrVeg = new Uint8Array(size);
@@ -1800,6 +1821,7 @@ src = replaceOnce(
     let level = WR_vegOf(d, edge);
     if (dPrev !== d && WR_ahead(node, x, z) < WR_GRASS_JITTER) level = Math.min(level, WR_vegOf(dPrev, edge));
     if (dNext !== d && WR_ahead(node.next, x, z) > -WR_GRASS_JITTER) level = Math.min(level, WR_vegOf(dNext, edge));
+    if (level > 0 && WR_pavedAt(x, z)) level = 0;
     cell.wrVeg[t] = level;
   };
   // A map world's building stands at world (x, z) (WP16): no tree there.
@@ -1969,7 +1991,7 @@ src = replaceOnce(
       this.revert();
       laneSync();
       this.rand = new window.alea(e);
-      WR_begin(e);`,
+      WR_begin(e, jh.initialNode);`,
   'WorldRoads begin',
 );
 

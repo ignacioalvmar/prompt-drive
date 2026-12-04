@@ -13,10 +13,21 @@
  * the nodes as they always do. Saved progress is keyed per world (S6) and the
  * facade follows the drive (S7).
  *
- * A test world's steers come from its table. A synthetic world (highway)
- * has no table: when the engine starts a road it names its seed
+ * A test world's steers come from its table. A synthetic world (highway,
+ * suburban) has no table: when the engine starts a road it names its seed
  * (_engineBegin), and the steers come from a generator laid out from that
  * seed (packages/world-plan/src/synth/, corridor/steer.js), endlessly.
+ *
+ * Suburban worlds (WP18). Beside the collector stand detached houses and
+ * cul-de-sacs, planned from the same seed chunk by chunk
+ * (packages/world-plan/src/suburb/plan.js) as the engine creates the road's
+ * nodes, placed on the live road from its first node
+ * (scenery/source-suburb.js) and streamed by the map layer. Their footprints
+ * and paving keep trees out (_builtAt, _clearAt) and the paving grass
+ * (_pavedAt); a cul-de-sac's mouth cuts the kerb like a map world's side
+ * street. A chunk's content does not depend on where the road lies or which
+ * chunk was planned first: scenery.hashes(from, to) is the same after a
+ * reload and in Node.
  *
  * The world is read once per page load. `set()` stores the intent for the next
  * load and `apply()` reloads, the same model as `LaneRoads` and the seed.
@@ -121,17 +132,21 @@
  *                                    sidewalks of kerbed zones; WP10: the
  *                                    highway kit of motorway zones; WP16: a
  *                                    map world's buildings and side streets;
- *                                    streamed along the road): state() (with
- *                                    `violations` and a `map` section in map
- *                                    worlds), enabled(on?), features(from, to)
+ *                                    WP18: a suburban world's houses and
+ *                                    cul-de-sacs; streamed along the road):
+ *                                    state() (with `violations` and a `map`
+ *                                    section in map and suburban worlds),
+ *                                    enabled(on?), features(from, to)
  *                                    (overpasses, gantries and noise walls by
- *                                    node), testBox({ ahead, side, size,
- *                                    offset }), clearTestBox()
+ *                                    node), hashes(from, to) (a suburban
+ *                                    world's chunk hashes), testBox({ ahead,
+ *                                    side, size, offset }), clearTestBox()
  *
  * Query parameters (persisted like ?seed=):
- *   ?world=rural | highway | test:<name> | test:seg:<count>x<steer>,... |
- *          map:<id>@<ver>, a highway or test spec optionally ending in
- *          ;hand:right (right-hand traffic)
+ *   ?world=rural | highway | suburban | test:<name> |
+ *          test:seg:<count>x<steer>,... | map:<id>@<ver>, a highway,
+ *          suburban or test spec optionally ending in ;hand:right
+ *          (right-hand traffic)
  *   ?map=<id>@<ver>               short for ?world=map:<id>@<ver>
  *   &worldPose=x,z,heading        pose of node 0, test worlds only
  * A later set() / reset() removes them from the address bar, so the reload
@@ -160,8 +175,13 @@
  *                     adds the segment two nodes back (both normals final) to
  *                     the clear raster; returns _decoAt(node.i)
  *   _clearAt(x, z)    trees and field walls cleared at world (x, z)
- *   _builtAt(x, z)    a map world's building stands in the 10 m cell of
- *                     world (x, z) or next to it: no near tree there either
+ *   _builtAt(x, z)    a map world's building (or a suburban world's house or
+ *                     cul-de-sac) stands in the 10 m cell of world (x, z) or
+ *                     next to it: no near tree there either
+ *   _paves()          boolean, constant for the page: the world has paving
+ *                     off the road (a suburban world's cul-de-sacs)
+ *   _pavedAt(x, z)    world (x, z) lies on, or within a grass blade's reach
+ *                     of, that paving: no grass there
  *   _apron(k, w)      metres beyond the engine's verge where the terrain is
  *                     held at road level at node k of half-width w (the
  *                     pavement of its kit, or the highway kit's cross-section,
@@ -178,9 +198,11 @@
  *                     world's corridor is loading (run() is called once it
  *                     checks out; only the latest run is kept) or after it
  *                     failed to load (run() is never called)
- *   _engineBegin({ seed })  the engine starts a road from this seed (each
- *                     load and live regeneration, before the first _steer);
- *                     a synthetic world lays its road out from it
+ *   _engineBegin({ seed, initial })  the engine starts a road from this seed
+ *                     (each load and live regeneration, before the first
+ *                     _steer), with the car at node `initial`; a synthetic
+ *                     world lays its road out from the seed, a suburban one
+ *                     plans its houses from a little behind `initial`
  *   _engineAttach(h)  { roadState, ego, sceneConfig, THREE, world } once the
  *                     car is placed (THREE: the engine's three.js module,
  *                     world: its world manager, whose container the scenery
@@ -193,11 +215,13 @@
 import { terrainProfile } from '../../packages/world-plan/src/terrain.js';
 import { stampAt } from '../../packages/world-plan/src/stamps.js';
 import { decoAt, isNativeDeco, createClearRaster } from '../../packages/world-plan/src/deco.js';
-import { kitForProfile } from '../../packages/world-plan/src/kits.js';
+import { kitForProfile, kitOuter } from '../../packages/world-plan/src/kits.js';
 import { HIGHWAY_KIT_VERSION, HIGHWAY_KIT_STREAM, createHighwayFeatures, highwayKitApron, highwayKitWalls } from '../../packages/world-plan/src/hwkit.js';
 import { createSynthRng } from '../../packages/world-plan/src/synth/rng.js';
 import { createCurvatureProfile } from '../../packages/world-plan/src/synth/profile.js';
 import { HIGHWAY_STREAM, HIGHWAY_RULES, highwayFeatureSource } from '../../packages/world-plan/src/synth/highway.js';
+import { SUBURBAN_STREAM, SUBURBAN_RULES, suburbanFeatureSource } from '../../packages/world-plan/src/synth/suburban.js';
+import { SUBURB_CHUNK } from '../../packages/world-plan/src/suburb/plan.js';
 import { createSteerCorridor } from '../../packages/world-plan/src/corridor/steer.js';
 
 /**
@@ -224,10 +248,17 @@ function readEngineSeed() {
   return seed ? String(seed) : null;
 }
 
+/** Generators of the synthetic kinds: PRNG stream, feature source, rules. */
+const WORLD_SYNTH_SOURCES = {
+  highway: { stream: HIGHWAY_STREAM, source: highwayFeatureSource, rules: HIGHWAY_RULES },
+  suburban: { stream: SUBURBAN_STREAM, source: suburbanFeatureSource, rules: SUBURBAN_RULES },
+};
+
 /** Steer source of a synthetic world for a seed (packages/world-plan/src/synth/build.js, inlined). */
 function buildSynth(generator, seed, source) {
-  const profile = createCurvatureProfile(highwayFeatureSource(createSynthRng(seed, HIGHWAY_STREAM)));
-  return { kind: generator.kind, version: generator.version, seed: seed, source: source, profile: profile, corridor: createSteerCorridor(profile) };
+  const def = WORLD_SYNTH_SOURCES[generator.kind];
+  const profile = createCurvatureProfile(def.source(createSynthRng(seed, def.stream)));
+  return { kind: generator.kind, version: generator.version, seed: seed, source: source, profile: profile, corridor: createSteerCorridor(profile), rules: def.rules };
 }
 
 function readWorldQuery() {
@@ -328,7 +359,7 @@ let worldSynth = null;
 
 function synthActive() {
   if (!worldActive.generator) return null;
-  if (!worldSynth) worldSynth = buildSynth(worldActive.generator, worldBootSeed || 'highway', worldBootSeed ? 'storage' : 'default');
+  if (!worldSynth) worldSynth = buildSynth(worldActive.generator, worldBootSeed || worldActive.generator.kind, worldBootSeed ? 'storage' : 'default');
   return worldSynth;
 }
 
@@ -343,7 +374,7 @@ function describeSynth() {
     features: s.profile.count(),
     laidOutMetres: Math.round(s.profile.length()),
     corridor: s.corridor.stats(),
-    rules: JSON.parse(JSON.stringify(HIGHWAY_RULES)),
+    rules: JSON.parse(JSON.stringify(s.rules)),
   };
 }
 
@@ -374,6 +405,9 @@ const CLEAR_KEEP_BEHIND = 300;
 let worldClearPrunedAt = -Infinity;
 // Cells a map world's buildings stand in (WP16), filled once when the map
 // loads and never pruned: an engine reset may rebuild the road from any node.
+// A suburban world's houses and cul-de-sacs (WP18) as their chunks are
+// planned, pruned behind the car like worldClear and cleared when the engine
+// starts another road.
 const worldBuilt = createClearRaster();
 // Metres round a footprint kept clear of trees.
 const BUILT_PAD = 1;
@@ -568,8 +602,109 @@ function featuresActive() {
 }
 
 let worldScenery = null;
-// A map world's scenery plan (source-osm.js), once its chain has loaded.
+// The map layer's source: a map world's scenery plan (source-osm.js), once
+// its chain has loaded; a suburban world's suburb proxy (below), from load.
 let worldMapSource = null;
+
+// --- Suburban worlds (WP18) ---------------------------------------------------
+// The houses and cul-de-sacs are planned from the seed the engine names, in
+// the plan's own frame, and placed on the live road from its first node
+// (source-suburb.js). A chunk is planned as the engine creates its nodes, from
+// a little behind the start node on, so its footprints are in the clear
+// raster before the engine decorates the terrain round them.
+const WORLD_SUBURB = !!(worldActive.generator && worldActive.generator.kind === 'suburban');
+// Chunks are planned from this many nodes behind the engine's start node.
+const WORLD_SUBURB_BEHIND = 100;
+// The engine's start node (_engineBegin), or 0 until it names it.
+let worldStartNode = 0;
+let worldSuburb = null;
+
+/** Mark a placed chunk's houses and cul-de-sac in the clear raster. */
+function markSuburbChunk(c, rec) {
+  for (const b of rec.buildings) worldBuilt.addRing(b.outer, Math.ceil(b.k1), BUILT_PAD);
+  const s = rec.stub;
+  if (!s) return;
+  const k1 = Math.ceil(rec.k1);
+  // The street and its sidewalks as a box, the turning circle as a 16-gon.
+  const dx = s.qx - s.px;
+  const dz = s.qz - s.pz;
+  const l = Math.hypot(dx, dz) || 1;
+  const nx = (-dz / l) * s.r1;
+  const nz = (dx / l) * s.r1;
+  worldBuilt.addRing([s.px + nx, s.pz + nz, s.qx + nx, s.qz + nz, s.qx - nx, s.qz - nz, s.px - nx, s.pz - nz], k1, BUILT_PAD);
+  const ring = [];
+  for (let i = 0; i < 16; i++) {
+    const a = (i / 16) * Math.PI * 2;
+    ring.push(s.bx + s.r2 * Math.cos(a), s.bz + s.r2 * Math.sin(a));
+  }
+  worldBuilt.addRing(ring, k1, BUILT_PAD);
+}
+
+/** The suburb source of the seed the road is laid out from (rebuilt when it changes). */
+function suburbActive() {
+  if (!WORLD_SUBURB) return null;
+  const syn = synthActive();
+  if (!worldSuburb || worldSuburb.seed !== syn.seed) {
+    if (worldSuburb) worldBuilt.clear();
+    const corridor = syn.corridor;
+    worldSuburb = createSuburbSource({
+      seed: syn.seed,
+      steerAt: (k) => corridor.steerAt(k),
+      widthAt: (k) => {
+        const s = stampOf(k);
+        return s && s.w > 0 ? s.w : null;
+      },
+      outerAt: (k) => {
+        const kit = kitOf(k);
+        return kit && kit.kerb ? kitOuter(kit) : 0;
+      },
+      onChunk: markSuburbChunk,
+    });
+  }
+  return worldSuburb;
+}
+
+// Index of the last node seen: a node at or before it means the engine
+// started the road over (a retry from node 0 with another heading).
+let worldSuburbLast = -1;
+
+/** A new node of a suburban road: place the plan on the road, plan its chunk. */
+function suburbNode(node) {
+  const src = suburbActive();
+  if (!src || !node || !Number.isInteger(node.i) || node.i < 0) return;
+  if (node.i <= worldSuburbLast && src.aligned()) {
+    src.unalign();
+    worldBuilt.clear();
+  }
+  worldSuburbLast = node.i;
+  if (!src.aligned() && !src.align(node)) return;
+  const from = Math.max(0, worldStartNode - WORLD_SUBURB_BEHIND);
+  if (node.i >= from) src.planTo(node.i, from);
+}
+
+// What the map layer and the kerbs read: always the current seed's source.
+const worldSuburbProxy = WORLD_SUBURB
+  ? {
+    chunkNodes: SUBURB_CHUNK,
+    gapAt: (side, k) => suburbActive().gapAt(side, k),
+    wanted: (k, ahead, behind) => suburbActive().wanted(k, ahead, behind),
+    items: (c) => suburbActive().items(c),
+    findBuilding: (id) => suburbActive().findBuilding(id),
+    state: () => suburbActive().state(),
+  }
+  : null;
+if (worldSuburbProxy) worldMapSource = worldSuburbProxy;
+
+/** Chunk hashes of a suburban world's plan, chunks from..to (WP18 acceptance). */
+function suburbHashes(from, to) {
+  const src = suburbActive();
+  if (!src) return { ok: false, code: 'no_suburb', message: 'only a suburban world plans houses from the seed' };
+  const a = Math.floor(Number(from));
+  const b = Math.floor(Number(to));
+  if (!isFinite(a) || !isFinite(b) || a < 0 || b < a) return { ok: false, code: 'bad_range', message: 'from and to must be chunk indices with 0 <= from <= to' };
+  if (b - a >= 256) return { ok: false, code: 'bad_range', message: 'at most 256 chunks at a time' };
+  return { ok: true, seed: src.seed, version: src.version, chunkNodes: src.chunkNodes, from: a, to: b, hashes: src.hashes(a, b) };
+}
 
 /** Build the scenery layer for the active decoration table or map (once). */
 function initScenery() {
@@ -775,6 +910,8 @@ const worldSceneryApi = {
   state: () => sceneryState(),
   /** Overpasses, gantries and noise walls of the highway kit between two nodes. */
   features: (from, to) => sceneryFeatures(from, to),
+  /** A suburban world's chunk hashes (its plan, independent of where the road lies). */
+  hashes: (from, to) => suburbHashes(from, to),
   /** Show (default) or hide the layer for this page; returns whether it is shown. */
   enabled(on) {
     if (!worldScenery) return false;
@@ -890,10 +1027,19 @@ const WorldRoads = {
   _decoNode(node) {
     if (!node) return null;
     rasterSegment(node);
+    if (WORLD_SUBURB) {
+      try {
+        suburbNode(node);
+      } catch (e) {
+        console.error('WorldRoads: suburb chunk not planned at node ' + node.i, e);
+      }
+    }
     return engineDecoOf(node.i);
   },
   _clearAt: (x, z) => worldClear.clearedAt(x, z) || worldBuilt.clearedAt(x, z),
   _builtAt: (x, z) => worldBuilt.clearedAt(x, z),
+  _paves: () => WORLD_SUBURB,
+  _pavedAt: (x, z) => !!(worldSuburb && worldSuburb.pavedAt(x, z)),
   _apron: (k, w) => apronOf(k, w),
   _walls: (k, w) => wallsOf(k, w),
   _terrain: () => activeTerrain(),
@@ -901,16 +1047,26 @@ const WorldRoads = {
   _engineBegin(info) {
     // The engine starts a road from this seed (every load and every live
     // regeneration). A synthetic world lays its road out from it, and the
-    // highway kit its overpasses, gantries and noise walls.
+    // highway kit its overpasses, gantries and noise walls. `initial` is the
+    // node the car starts at: a suburban world plans its houses from a
+    // little behind it on.
     if (!worldActive.guided || !info || info.seed == null) return;
     const seed = String(info.seed);
     worldSeed = { seed: seed, source: 'engine' };
+    if (typeof info.initial === 'number' && isFinite(info.initial) && info.initial >= 0) worldStartNode = Math.floor(info.initial);
     if (!worldActive.generator) return;
     if (worldSynth && worldSynth.seed === seed) {
       worldSynth.source = 'engine';
-      return;
+    } else {
+      worldSynth = buildSynth(worldActive.generator, seed, 'engine');
     }
-    worldSynth = buildSynth(worldActive.generator, seed, 'engine');
+    // A new road: its node 0 may lie elsewhere, so the houses are placed and
+    // planned again from its first nodes.
+    if (worldSuburb) {
+      worldSuburb.unalign();
+      worldBuilt.clear();
+    }
+    worldSuburbLast = -1;
   },
   _engineAttach(handles) {
     worldHandles = handles || null;
@@ -930,6 +1086,11 @@ const WorldRoads = {
     if (k - worldClearPrunedAt >= 100) {
       worldClearPrunedAt = k;
       worldClear.prune(k - CLEAR_KEEP_BEHIND);
+      // A suburban world's houses behind the car (a map world's stay).
+      if (worldSuburb) {
+        worldSuburb.prune(k);
+        worldBuilt.prune(k - CLEAR_KEEP_BEHIND);
+      }
     }
     // A map world reports the OpenStreetMap edge the car moves onto.
     if (worldMap && worldMap.runtime) {
@@ -951,6 +1112,7 @@ const WorldRoads = {
     worldHandles = null;
     worldLive.attached = false;
     if (worldScenery) worldScenery.reset();
+    if (worldSuburb) worldSuburb.unalign();
     worldLive.vehicleIndex = null;
     worldLive.routeEnded = false;
     worldLive.edge = null;

@@ -1,11 +1,17 @@
 // Map layer of the scenery (worlds-plan.md §4.8, WP16): the buildings, side
-// streets and side-street sidewalks of a map world, streamed along the road.
+// streets and side-street sidewalks of a map world, streamed along the road;
+// and a suburban world's houses and cul-de-sacs (WP18).
 //
-// The plan (source-osm.js) sorts everything into chunks of 16 nodes by the
-// first node that comes within range of it, and records the last such node
-// (k1). A chunk is in range from `ahead` nodes before its first node until
-// the car is `behind` nodes past its k1, so a building the road passes twice
-// stays up in between. A chunk is at most two meshes (two draw calls):
+// A source sorts everything into chunks of 16 nodes and records for each the
+// last node any of it is within range of (k1): a map world's plan
+// (source-osm.js) by the first node that comes within range of each building
+// or street, a suburban world's plan (source-suburb.js) by the stretch of
+// road it lines. A chunk is in range from `ahead` nodes before its first
+// node until the car is `behind` nodes past its k1, so a building the road
+// passes twice stays up in between. The layer asks the source for the chunks
+// in range (wanted(k, ahead, behind)) and for a chunk's buildings and streets
+// in world coordinates (items(c)). A chunk is at most two meshes (two draw
+// calls):
 //
 //   buildings and sidewalks  one Lambert material with vertex colours, the
 //                            facade atlas (atlas.js) as its map and the
@@ -65,7 +71,11 @@ function scNightOf(sun) {
 }
 
 class ScMapLayer {
-  /** source: createMapSource's result. */
+  /**
+   * source: createMapSource's or createSuburbSource's result: { chunkNodes,
+   * wanted(k, ahead, behind) -> [c], items(c) -> { buildings, streets, k1 }
+   * or null, findBuilding(id) -> { b, c } or null, state() }.
+   */
   constructor(source) {
     this.src = source;
     this.cn = source.chunkNodes;
@@ -118,11 +128,7 @@ class ScMapLayer {
 
   /** Chunks the car at node k needs: [c], nearest first. */
   _wanted(k) {
-    const out = [];
-    for (const [c, rec] of this.src.plan.chunks) {
-      if (c * this.cn > k + this.ahead || rec.k1 < k - this.behind) continue;
-      out.push(c);
-    }
+    const out = this.src.wanted(k, this.ahead, this.behind).slice();
     out.sort((a, b) => Math.abs(a * this.cn - k) - Math.abs(b * this.cn - k));
     return out;
   }
@@ -170,26 +176,24 @@ class ScMapLayer {
   }
 
   _startJob(sc, c, yRef) {
-    const rec = this.src.plan.chunks.get(c);
-    const plan = this.src.plan;
-    // Items: [type, index, part, cost]. A street is one item per ribbon
-    // piece and one per sidewalk, so no item is long; cost counts the ground
-    // samples, which take most of an item's time.
+    const rec = this.src.items(c) || { buildings: [], streets: [], k1: c * this.cn };
+    // Items: [type, building or street, part, cost]. A street is one item per
+    // ribbon piece and one per sidewalk, so no item is long; cost counts the
+    // ground samples, which take most of an item's time.
     const items = [];
-    for (const i of rec.buildings) items.push(['b', i, 0, plan.buildings[i].outer.length / 2]);
-    for (const i of rec.streets) {
-      const st = plan.streets[i];
-      st.pieces.forEach((p, j) => items.push(['p', i, j, (p.left.length + p.right.length) / 3]));
-      st.walks.forEach((w, j) => items.push(['w', i, j, (w.left.length + w.right.length) / 3]));
+    for (const b of rec.buildings) items.push(['b', b, 0, b.outer.length / 2]);
+    for (const st of rec.streets) {
+      st.pieces.forEach((p, j) => items.push(['p', st, j, (p.left.length + p.right.length) / 3]));
+      st.walks.forEach((w, j) => items.push(['w', st, j, (w.left.length + w.right.length) / 3]));
     }
     // Origin: the first member's first point, rounded (float precision).
     let ox = 0;
     let oz = 0;
     if (rec.buildings.length) {
-      ox = Math.round(plan.buildings[rec.buildings[0]].outer[0]);
-      oz = Math.round(plan.buildings[rec.buildings[0]].outer[1]);
+      ox = Math.round(rec.buildings[0].outer[0]);
+      oz = Math.round(rec.buildings[0].outer[1]);
     } else if (rec.streets.length) {
-      const p = plan.streets[rec.streets[0]].pieces[0];
+      const p = rec.streets[0].pieces[0];
       ox = Math.round(p.left[0]);
       oz = Math.round(p.left[1]);
     }
@@ -214,9 +218,8 @@ class ScMapLayer {
    * sample) waits for the next frame, unless it is the frame's first.
    */
   _runJob(sc, job, t0, budget, frame) {
-    const plan = this.src.plan;
     while (job.pos < job.items.length) {
-      const [type, i, j, cost] = job.items[job.pos];
+      const [type, it, j, cost] = job.items[job.pos];
       const ti = scNowMs();
       if (frame.items > 0 && ti - t0 + cost * this.msPerSample > budget) {
         frame.yielded = true;
@@ -225,7 +228,7 @@ class ScMapLayer {
       job.pos += 1;
       frame.items += 1;
       if (type === 'b') {
-        const b = plan.buildings[i];
+        const b = it;
         let lo = Infinity;
         let hi = -Infinity;
         for (let v = 0; v + 1 < b.outer.length; v += 2) {
@@ -235,7 +238,7 @@ class ScMapLayer {
         }
         job.tris.buildings += mkBuildingArrays(job.out, b, { base: hi, low: lo }, job.opts);
       } else {
-        const st = plan.streets[i];
+        const st = it;
         const at = (x, z) => job.heightAt(x, z) + SC_STREET_LIFT;
         if (type === 'p') job.tris.streets += mkStreetArrays(job.road, { ...st, pieces: [st.pieces[j]] }, at, job.opts);
         else job.tris.walks += mkWalkArrays(job.out, { ...st, walks: [st.walks[j]] }, at, job.opts, MK_LIMITS.sideKerb);
@@ -245,7 +248,7 @@ class ScMapLayer {
       if (cost > 0) this.msPerSample = 0.7 * this.msPerSample + 0.3 * (dt / cost);
       if (dt > this.stats.maxItemMs) {
         this.stats.maxItemMs = Math.round(dt * 100) / 100;
-        this.stats.maxItem = type + i + (type === 'b' ? '' : '.' + j);
+        this.stats.maxItem = type + ':' + it.id + (type === 'b' ? '' : '.' + j);
       }
       if (now - t0 >= budget) {
         frame.yielded = true;
@@ -413,12 +416,10 @@ class ScMapLayer {
    * road's frame (the scenery root), for spot checks against the map.
    */
   _debugBuilding(id) {
-    const plan = this.src.plan;
-    const i = plan.buildings.findIndex((b) => b.id === id);
-    if (i < 0) return null;
-    const b = plan.buildings[i];
-    let c = null;
-    for (const [cc, rec] of plan.chunks) if (rec.buildings.indexOf(i) >= 0) c = cc;
+    const found = this.src.findBuilding(id);
+    if (!found) return null;
+    const b = found.b;
+    const c = found.c;
     const res = { id: b.id, k: b.k, k0: b.k0, k1: b.k1, d: b.d, side: b.side, profile: b.profile, clip: b.clip, chunk: c, outer: b.outer.slice(), mesh: null };
     const rec = c === null ? null : this.chunks.get(c);
     const mesh = rec ? rec.meshes.find((m) => /^world-scenery-map-/.test(m.name)) : null;
@@ -446,7 +447,7 @@ class ScMapLayer {
       .map((r) => ({
         c: r.c,
         nodes: [r.c * this.cn, (r.c + 1) * this.cn],
-        k1: this.src.plan.chunks.get(r.c).k1,
+        k1: (this.src.items(r.c) || { k1: null }).k1,
         buildings: r.buildings,
         streets: r.streets,
         triangles: r.triangles,

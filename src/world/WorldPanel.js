@@ -164,8 +164,8 @@ class WorldPanel {
     this.specIn.placeholder = 'test:seg:40x0,3x-1.13;lanes:20x1+1;hand:right';
     this.specRow.appendChild(this.specIn);
 
-    // Traffic hand (WP11) of a highway or built-in test world; a custom spec
-    // says it itself (;hand:right).
+    // Traffic hand (WP11) of a synthetic or built-in test world; a custom
+    // spec says it itself (;hand:right).
     this.handRow = wpEl('label', 'pd-wrow');
     this.handRow.appendChild(wpEl('span', null, 'Traffic'));
     this.handSel = wpEl('select');
@@ -230,10 +230,10 @@ class WorldPanel {
     return text || null;
   }
 
-  /** Whether the form offers a traffic hand: a highway or a built-in test table. */
+  /** Whether the form offers a traffic hand: a synthetic world or a built-in test table. */
   _handShown() {
     const kind = this.kindSel.value;
-    return kind === 'highway' || (kind === 'test' && this.testSel.value !== WP_CUSTOM);
+    return kind === 'highway' || kind === 'suburban' || (kind === 'test' && this.testSel.value !== WP_CUSTOM);
   }
 
   _load() {
@@ -312,7 +312,9 @@ class WorldPanel {
     const notes = [];
     if (bootErr) notes.push('The address bar asked for <b>' + wpEsc(bootErr.spec) + '</b>, which was refused (' + wpEsc(bootErr.code) + ').');
     if (stored !== a.spec) notes.push('Stored for the next load: <b>' + wpEsc(stored) + '</b>.');
-    if (kind === 'highway' || synth) notes.push('The highway is endless and lays its road out from the seed: the same seed always gives the same highway, another seed (scene menu) another one.');
+    const synthKind = kind === 'highway' || kind === 'suburban' ? kind : synth ? synth.kind : null;
+    if (synthKind === 'highway') notes.push('The highway is endless and lays its road out from the seed: the same seed always gives the same highway, another seed (scene menu) another one.');
+    if (synthKind === 'suburban') notes.push('The suburb is endless and lays its road, houses and cul-de-sacs out from the seed: the same seed always gives the same streets, another seed (scene menu) another one.');
     if (kind === 'map' || map) {
       notes.push('A map world follows a pinned route through OpenStreetMap data (map data © OpenStreetMap contributors, ODbL). ' +
         'It loads only when its files match this build exactly; the seed shapes the ground, not the route. Traffic keeps to the side the map drives on.');

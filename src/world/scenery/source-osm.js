@@ -69,7 +69,9 @@ function scPackBox(pack) {
  *   ms              planning time
  *   gapAt(side, k)  true when the kerb on that side (-1 the driver's left,
  *                   +1 right) has a side street's mouth at fractional node k
- *   chunk(c)        { buildings, streets, k1 } of chunk c, or null
+ *   chunk(c)        { buildings, streets, k1 } of chunk c (plan indices), or null
+ *   wanted(k, ahead, behind), items(c), findBuilding(id)
+ *                   the map layer's contract (build-buildings.js)
  *   state()         counts for WorldRoads.scenery.state().map
  *
  * Returns null when the runtime has no pack data.
@@ -121,6 +123,29 @@ function createMapSource(rt) {
     },
     chunk(c) {
       return plan.chunks.get(c) || null;
+    },
+    /** Chunks in range of the car at node k (the map layer's contract). */
+    wanted(k, ahead, behind) {
+      const out = [];
+      for (const [c, rec] of plan.chunks) {
+        if (c * SC_MAP_CHUNK > k + ahead || rec.k1 < k - behind) continue;
+        out.push(c);
+      }
+      return out;
+    },
+    /** Buildings and streets of chunk c (the map layer's contract), or null. */
+    items(c) {
+      const rec = plan.chunks.get(c);
+      if (!rec) return null;
+      return { buildings: rec.buildings.map((i) => plan.buildings[i]), streets: rec.streets.map((i) => plan.streets[i]), k1: rec.k1 };
+    },
+    /** The planned building with OSM id `id` and its chunk { b, c }, or null. */
+    findBuilding(id) {
+      const i = plan.buildings.findIndex((b) => b.id === id);
+      if (i < 0) return null;
+      let c = null;
+      for (const [cc, rec] of plan.chunks) if (rec.buildings.indexOf(i) >= 0) c = cc;
+      return { b: plan.buildings[i], c };
     },
     chunkRange() {
       return cMin === Infinity ? null : [cMin, cMax];

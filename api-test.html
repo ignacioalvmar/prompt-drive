@@ -145,7 +145,7 @@
               <option value="spec">Custom spec…</option>
               <option value="map">Map world…</option>
               <option value="highway">Highway (endless, from the seed)</option>
-              <option value="suburban" disabled>Suburban (later)</option>
+              <option value="suburban">Suburban (endless, from the seed)</option>
               <option value="urban" disabled>Urban (later)</option>
             </select></div>
           <div class="row" id="s-world-test-row" style="display:none"><label>Test table</label>
@@ -163,7 +163,7 @@
           <p class="hint" id="s-world-now">Current world: unknown until a sim answers.</p>
           <p class="hint"><b>Load map now</b> applies only the fields above (seed, start node, road complexity, world)
             and reloads the sim. <b>Recover</b> restarts a sim stuck on “Critical Error” or a bad seed. Both work while the
-            engine is not running, as long as the sim page answers. Guided worlds ignore road complexity; the seed shapes their terrain, and lays out the highway.</p>
+            engine is not running, as long as the sim page answers. Guided worlds ignore road complexity; the seed shapes their terrain, and lays out the highway and the suburb.</p>
           <pre class="out" id="world-out" style="display:none"></pre>
         </div>
       </div>
@@ -1142,7 +1142,7 @@
   function collectWorld() {
     const w = val('s-world');
     const text = val('s-world-spec').trim();
-    // Right-hand traffic needs a guided highway or test world.
+    // Right-hand traffic needs a guided highway, suburban or test world.
     const hand = val('s-world-hand') === 'right' ? { 'world.hand': 'right' } : {};
     if (w === 'rural') return { 'world.kind': w };
     if (w === 'highway' || w === 'suburban' || w === 'urban') return Object.assign({ 'world.kind': w }, hand);
@@ -1169,7 +1169,7 @@
     const w = val('s-world');
     document.getElementById('s-world-test-row').style.display = w === 'test' ? '' : 'none';
     document.getElementById('s-world-spec-row').style.display = w === 'spec' || w === 'map' ? '' : 'none';
-    document.getElementById('s-world-hand-row').style.display = w === 'highway' || w === 'test' ? '' : 'none';
+    document.getElementById('s-world-hand-row').style.display = w === 'highway' || w === 'suburban' || w === 'test' ? '' : 'none';
     document.getElementById('s-world-spec-label').textContent = w === 'map' ? 'Map' : 'Spec';
     document.getElementById('s-world-spec').placeholder = w === 'map'
       ? '<mapId>@<version>, e.g. ingolstadt-01@2027.01'

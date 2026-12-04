@@ -9,6 +9,7 @@ export * from './src/hwkit.js';
 export * from './src/synth/rng.js';
 export * from './src/synth/profile.js';
 export * from './src/synth/highway.js';
+export * from './src/synth/suburban.js';
 export * from './src/synth/build.js';
 export * from './src/corridor/steer.js';
 export * from './src/corridor/poses.js';

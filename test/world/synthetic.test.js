@@ -189,6 +189,189 @@ test('rural and test worlds have no generator', () => {
   assert.equal(t.WR._steer(107), -1.13, 'the table is unchanged');
 });
 
+// --- suburban (WP18) ---------------------------------------------------------------
+
+const SUBURB_GOLDEN = [
+  'e8c0e925073d7bf720d112403d63c565f6e31ec63642e23a841a85fdc515757f',
+  'e02e5ef826fdbaf576d6cef47fbdb4cb1e45c6ca947a699028a1fb509592d83c',
+  '31c36cd1fa6d046890986965cbdaeb8b4494f4f1361376acb764ebd79327033e',
+  '62c655b372a831f9f89e83e4e39d8cced7c0d64f298e794aface1b8fcd8e45e7',
+];
+
+const plan = () => import(pathToFileURL(path.join(repo, 'packages/world-plan/src/suburb/plan.js')).href);
+
+/**
+ * Live nodes of the suburban road of `seed` as the engine makes them, from
+ * `origin` (node 0's pose): { i, p, a, n, w, prev }, the fields the facade
+ * reads.
+ */
+async function liveNodes(seed, origin, count) {
+  const { createSynthCorridor, runCorridor } = await pkg();
+  const poses = runCorridor(origin, createSynthCorridor('suburban', seed).corridor.steerAt, count);
+  const out = [];
+  for (let i = 0; i <= count; i++) {
+    const q = poses[i];
+    out.push({ i, p: { x: q.x, y: 0, z: q.z }, a: q.a, n: { x: Math.sin(q.a), y: 0, z: -Math.cos(q.a) }, w: 3.25, prev: i > 0 ? out[i - 1] : null });
+  }
+  return out;
+}
+
+/** The plan's (x, z) on a road whose node 0 has pose `origin`. */
+function onRoad(origin, x, z) {
+  const th = origin.a - Math.PI / 2;
+  return [origin.x + Math.cos(th) * x - Math.sin(th) * z, origin.z + Math.sin(th) * x + Math.cos(th) * z];
+}
+
+const centroid = (ring) => {
+  let x = 0;
+  let z = 0;
+  for (let i = 0; i < ring.length; i += 2) { x += ring[i]; z += ring[i + 1]; }
+  return [x / (ring.length / 2), z / (ring.length / 2)];
+};
+
+test('?world=suburban lays out a curvy collector with a two-lane street kit', async () => {
+  const { createSynthCorridor } = await pkg();
+  const { WR, storage, warnings } = load({ search: '?world=suburban', storage: makeStorage({ seed: '3b2f86cd' }) });
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(JSON.parse(storage.getItem('pd-world-config')), { kind: 'suburban' });
+  const a = host(WR.active());
+  assert.match(a.label, /^Suburban/);
+  delete a.label;
+  assert.deepEqual(a, {
+    id: 'suburban', kind: 'suburban', spec: 'suburban', guided: true, hand: 'left', nodes: null, pose0: null, suffix: '_world-suburban', terrain: 'gentle', lanes: true, deco: true,
+  });
+  assert.equal(host(WR.synth()).kind, 'suburban');
+  assertSameSteers(WR, createSynthCorridor('suburban', '3b2f86cd').corridor, 20000, 'suburban');
+  assert.deepEqual(host(WR.lanes()), [[1, { forward: 1, backward: 1, width: 3.25, vmax: 13.9 }]]);
+  for (const k of [1, 500, 123456]) {
+    const st = host(WR._stamp(k));
+    assert.equal(st.laneTotal, 2);
+    assert.equal(st.laneWidth, 3.25);
+    assert.equal(st.w, 3.25);
+    assert.equal(st.vmax, 13.9);
+  }
+  assert.deepEqual(host(WR.deco()), [[1, 'suburban']]);
+  assert.equal(host(WR.decoAt(777)).name, 'suburban');
+  assert.equal(WR._paves(), true);
+  const st = host(WR.scenery.state());
+  assert.equal(st.active, true);
+  assert.equal(st.map.kind, 'suburb');
+  assert.equal(st.map.version, 1);
+  assert.equal(st.map.seed, '3b2f86cd');
+  assert.equal(st.map.aligned, null, 'placed from the first live node');
+  assert.equal(st.violations, 0);
+});
+
+test('a suburban world plans its houses as the engine creates its nodes, on the live road', async () => {
+  const { createSuburbPlan } = await plan();
+  const { createSynthCorridor } = await pkg();
+  const seed = '3b2f86cd';
+  const { WR } = load({ search: '?world=suburban', storage: makeStorage({ seed }) });
+  // A start after a "Bad seed" retry: node 0 elsewhere, another heading.
+  const origin = { x: 1234.5, z: -876.25, a: Math.PI / 2 + 0.7 };
+  WR._engineBegin({ seed, initial: 0 });
+  for (const node of await liveNodes(seed, origin, 400)) WR._decoNode(node);
+  const m = host(WR.scenery.state()).map;
+  assert.equal(m.aligned.node, 0);
+  assert.ok(Math.abs(m.aligned.theta - 0.7) < 1e-12);
+  assert.deepEqual(m.planned, { from: 0, to: 25 });
+  assert.equal(m.totals.chunks, 26);
+  assert.equal(m.totals.violations, 0);
+  assert.ok(m.totals.houses > 300 && m.totals.stubs > 8, JSON.stringify(m.totals));
+  assert.ok(WR.live().builtCells > 0);
+  // Every house of chunk 5 stands where the package plan puts it on this road.
+  const pk = createSuburbPlan({ seed, steerAt: createSynthCorridor('suburban', seed).corridor.steerAt, widthAt: () => 3.25, outerAt: () => 2.75 });
+  const ch = pk.chunk(5);
+  assert.ok(ch.buildings.length > 10);
+  for (const b of ch.buildings) {
+    const [x, z] = onRoad(origin, ...centroid(b.outer));
+    assert.equal(WR._builtAt(x, z), true, b.id);
+    assert.equal(WR._clearAt(x, z), true, b.id);
+  }
+  // A cul-de-sac's turning circle is paved: no grass, no trees.
+  const stub = pk.chunk(6);
+  assert.ok(stub.axis, 'seed 3b2f86cd has a cul-de-sac in chunk 6');
+  const [bx, bz] = onRoad(origin, stub.axis.bx, stub.axis.bz);
+  assert.equal(WR._pavedAt(bx, bz), true);
+  assert.equal(WR._builtAt(bx, bz), true);
+  const [ax, az] = onRoad(origin, (stub.axis.px + stub.axis.cx) / 2, (stub.axis.pz + stub.axis.cz) / 2);
+  assert.equal(WR._pavedAt(ax, az), true, 'its street too');
+  assert.equal(WR._pavedAt(bx + 500, bz + 500), false);
+  // The same plan, wherever the road lies: the hashes are the package's.
+  const h = host(WR.scenery.hashes(0, 3));
+  assert.deepEqual(h, { ok: true, seed, version: 1, chunkNodes: 16, from: 0, to: 3, hashes: SUBURB_GOLDEN });
+  assert.deepEqual(host(WR.scenery.hashes(20, 23)).hashes, [20, 21, 22, 23].map((c) => pk.hash(c)));
+});
+
+test('the same seed gives the same chunk hashes after a reload', async () => {
+  const seed = '3b2f86cd';
+  const first = load({ search: '?world=suburban', storage: makeStorage({ seed }) });
+  first.WR._engineBegin({ seed, initial: 0 });
+  for (const node of await liveNodes(seed, { x: 0, z: 0, a: Math.PI / 2 }, 200)) first.WR._decoNode(node);
+  const before = host(first.WR.scenery.hashes(0, 40)).hashes;
+  // A reload: a fresh page, the stored world and seed, the road elsewhere.
+  const again = load({ storage: first.storage });
+  assert.equal(again.WR.active().id, 'suburban');
+  again.WR._engineBegin({ seed, initial: 640 });
+  for (const node of await liveNodes(seed, { x: -50, z: 300, a: Math.PI / 2 - 1.1 }, 900)) again.WR._decoNode(node);
+  assert.deepEqual(host(again.WR.scenery.hashes(0, 40)).hashes, before);
+  // Planned from 100 nodes behind the start node on.
+  assert.equal(host(again.WR.scenery.state()).map.planned.from, 33);
+  // Another seed, other houses.
+  again.WR._engineBegin({ seed: 'b4e6eba7', initial: 0 });
+  assert.notDeepEqual(host(again.WR.scenery.hashes(0, 40)).hashes, before);
+  assert.equal(again.WR.scenery.hashes(0, 40).seed, 'b4e6eba7');
+});
+
+test('a retried road moves the houses; the car leaves them behind', async () => {
+  const seed = '3b2f86cd';
+  const { WR } = load({ search: '?world=suburban', storage: makeStorage({ seed }) });
+  const { createSuburbPlan } = await plan();
+  const { createSynthCorridor } = await pkg();
+  const pk = createSuburbPlan({ seed, steerAt: createSynthCorridor('suburban', seed).corridor.steerAt });
+  const b = pk.chunk(3).buildings[0];
+  const o1 = { x: 0, z: 0, a: Math.PI / 2 };
+  const o2 = { x: 400, z: 400, a: Math.PI / 2 + 2 };
+  WR._engineBegin({ seed, initial: 0 });
+  for (const node of await liveNodes(seed, o1, 120)) WR._decoNode(node);
+  const at1 = onRoad(o1, ...centroid(b.outer));
+  assert.equal(WR._builtAt(...at1), true);
+  // The engine starts over from node 0 (another heading): placed again.
+  for (const node of await liveNodes(seed, o2, 120)) WR._decoNode(node);
+  const at2 = onRoad(o2, ...centroid(b.outer));
+  assert.equal(WR._builtAt(...at1), false, 'the first placement is forgotten');
+  assert.equal(WR._builtAt(...at2), true);
+  assert.ok(Math.abs(host(WR.scenery.state()).map.aligned.theta - 2) < 1e-12);
+  // The car drives on: chunks it has left 300 nodes behind are pruned.
+  for (const node of (await liveNodes(seed, o2, 1200)).slice(121)) WR._decoNode(node);
+  const before = host(WR.scenery.state()).map;
+  assert.equal(before.chunks, 76, 'chunks 0 to 75');
+  const handles = { roadState: { vehicleIndex: 0 } };
+  WR._engineAttach(handles);
+  handles.roadState.vehicleIndex = 1000;
+  WR._engineUpdate(0.016);
+  const after = host(WR.scenery.state()).map;
+  assert.ok(after.chunks < before.chunks && after.totals.pruned > 0, JSON.stringify(after.totals));
+  assert.equal(WR._builtAt(...at2), false, 'chunk 3 is far behind');
+  // A new road (scene menu, same seed): every placement forgotten until its first node.
+  WR._engineBegin({ seed, initial: 0 });
+  assert.equal(host(WR.scenery.state()).map.aligned, null);
+  assert.equal(WR.live().builtCells, 0);
+});
+
+test('only a suburban world plans houses and paves cul-de-sacs', () => {
+  for (const search of ['', '?world=highway', '?world=test:basic']) {
+    const { WR } = load({ search });
+    assert.equal(WR._paves(), false, search);
+    assert.equal(WR._pavedAt(0, 0), false, search);
+    assert.equal(WR.scenery.hashes(0, 3).code, 'no_suburb', search);
+  }
+  const { WR } = load({ search: '?world=suburban' });
+  for (const [a, b] of [[3, 1], [-1, 2], [0, 256], ['x', 3]]) assert.equal(WR.scenery.hashes(a, b).code, 'bad_range', `${a}..${b}`);
+  assert.equal(WR.scenery.hashes(0, 255).hashes.length, 256);
+  assert.equal(WR._pavedAt(0, 0), false, 'nothing is placed before the road starts');
+});
+
 test('the highway takes no table, lanes, decoration or pose', () => {
   const { WR } = load();
   const ok = host(WR.check('highway'));

@@ -1,6 +1,6 @@
 # Worlds plan — highway, suburban, urban and OpenStreetMap map worlds
 
-**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 (router and corridor) done on 2026-12-04, results in Appendix P. WP14 (Ingolstadt pack) done on 2026-12-04, results in Appendix Q. WP15 (map runtime) done on 2026-12-04, results in Appendix R. WP16 (map scenery, **Milestone B**) done on 2026-12-04, results in Appendix S. WP17 (content integration) done on 2026-12-04, results in Appendix T. WP18 onward not started.
+**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 (router and corridor) done on 2026-12-04, results in Appendix P. WP14 (Ingolstadt pack) done on 2026-12-04, results in Appendix Q. WP15 (map runtime) done on 2026-12-04, results in Appendix R. WP16 (map scenery, **Milestone B**) done on 2026-12-04, results in Appendix S. WP17 (content integration) done on 2026-12-04, results in Appendix T. WP18 (suburban) done on 2026-12-04, results in Appendix U. WP19 onward not started.
 **Audience:** AI coding agents implementing and verifying the work packages in §6. Every claim is anchored to a file (and line where load-bearing). `D` = `src-extracted/deobfuscated.js`. Verify anchors before patching — line numbers drift.
 
 Companion docs: [`AGENTS.md`](AGENTS.md) (build pipeline, extension pattern, engine symbol map), [`API.md`](API.md) (integration API), [`docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md`](docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md) (content packs; names `wgs84` / OSM as the future extension point).
@@ -236,6 +236,8 @@ Each kind is a seeded, index-addressable generator of reference-polyline chunks 
 
 *Highway as built (WP9, Appendix L):* each curve turns 12-45° on an arc of R 600-2,000 m between two clothoid transitions of R/8 (80-250 m); curves near the ±60° limit turn back toward the drift direction. The layout is a curvature profile, quantised straight to steers, with no reference polyline in between (L.4).
 
+*Suburban as built (WP18, Appendix U):* the collector uses the highway's machinery (curvature profile, steer corridor) with its own rules: straights of 80-300 m, curves turning 15-90° on arcs of R 40-200 m between clothoid transitions of R/3 (20-60 m). ±100° does not keep the road off itself, so every curve is replayed on the engine's own nodes before it is used and redrawn if it comes back within 70 m inside 64 nodes, or within 240 m from 65 to 1,000 nodes back (U.2). There are no junctions on the road itself: cul-de-sacs leave it as scenery, at most one per 16-node chunk, and the houses are planned beside it in the same chunks (U.3).
+
 ---
 
 ## 5. Limits and how they are handled
@@ -387,11 +389,12 @@ Sizes are T-shirt sizes. Every WP ends with `npm run build`, the tests, and the 
 - **Acceptance:** a content session on the map world reaches `ready`; a wrong world fails closed.
 - **As built:** `ingolstadt-01@2026.12` is a content map. Its registry entry names the map world and repeats its two pins (corridor and pack, T.1). `world:route` derives `road-graph.json` from the corridor replay and `slots.json` from the pack. The Ingolstadt route has 51 slots: 18 residential, 1 commercial and 32 rural. Slots keep 15 m from the corridor's junctions and stay clear of buildings, side streets and the road (T.2, T.3). `world:check` rebuilds both files byte for byte. In the Browser pane a session on the map world reached `ready`. `search_poi` and `navigate_to` worked, the 40 POI signs stood on their slots, and a 500 m drive kept 0 mismatches. Every wrong world failed closed: the rural road, the rural pack, another corridor, a failed or loading map world (T.5). With no world the rural pin still passes.
 
-### WP18 — Suburban — **M**
+### WP18 — Suburban — **M** — done (U)
 
 - **Goal:** curvy collector, cul-de-sac stubs, detached lots.
-- **Depends on:** WP9, WP16.
+- **Files (new):** `packages/world-plan/src/synth/suburban.js`, `packages/world-plan/src/suburb/plan.js`, `src/world/scenery/source-suburb.js`. **Depends on:** WP9, WP16.
 - **Acceptance:** same seed gives the same chunk hash after reload; gabled houses visible to 600 m.
+- **As built:** `?world=suburban` (or `world.kind: 'suburban'`, optionally `;hand:right`) is an endless collector laid out from the scene seed: one 3.25 m lane each way at 50 km/h, the suburban street kit, on `gentle` terrain (U.2). Beside it the suburb plan (`suburb/plan.js`) lays out 16-node chunks of detached houses on 20 m lots, about 80% gabled, some with a garage, and a cul-de-sac in about half the chunks, each a pure function of the seed and the chunk index (U.3). The facade plans a chunk when the engine creates its nodes and places it on the live road by one rigid motion from the first live node; the map layer of WP16 streams the chunks, the kerb opens at each cul-de-sac's mouth, and trees and grass keep off the houses and the paving (U.4). In the Browser pane chunks 0-40 hashed the same as in Node on the first load and after a reload from storage, and houses stood on screen up to 772 m from the camera, each of them visible against the sky from 500 m out (U.5). 70 draw calls in all; 0 violations; the rural pin still passes. Not built: street trees, lamp posts and other props; the cul-de-sacs are scenery, not drivable (U.7).
 
 ### WP19 — Urban — **M** — *Milestone C*
 
@@ -2059,3 +2062,114 @@ A session waits for `map_pending` (up to 90 s, as for a road still generating). 
 - **`search_poi` distances run along the chain** (the third pharmacy, on `s_215_R`, was 2,099 m away: that slot's `arc_m`). Side streets are scenery, so no route leads into them.
 - **Traffic on a map world** was still not checked with a session running (S.7).
 - **The route end.** Past node 311 the car drives the run-out and the session keeps working, but no POI stands there. A route that ends at a POI needs a later WP.
+
+## Appendix U — WP18 results (suburban)
+
+WP18 adds the second synthetic kind. `?world=suburban` (or `world.kind: 'suburban'`) is an endless, curvy collector laid out from the scene seed, lined with detached houses and cul-de-sacs that are planned from the same seed. The road reuses WP9's machinery (curvature profile, steer corridor) with its own rules. The houses reuse WP16's map layer, meshes and clearance rule, through a new source that plans them chunk by chunk instead of once. The engine gained two small seams: `WR_begin` now passes the car's start node, and `WR_pavedAt` keeps grass off the cul-de-sacs. With no world, `content.map.check('synth-town-01', '2026.11')` still gives `{ ok: true }`.
+
+### U.1 What changed
+
+| File | Change |
+| --- | --- |
+| `packages/world-plan/src/synth/suburban.js` (new) | `SUBURBAN_RULES`, `suburbanFeatureSource(rng)` (with `stats()`), `suburbanTransition`, `SUBURBAN_LANES`, `SUBURBAN_DECO`, `SUBURBAN_VERSION` 1, `SUBURBAN_STREAM` `suburban/layout/v1`. Bundled, import-free, `SU_` / `su` names |
+| `packages/world-plan/src/suburb/plan.js` (new) | `createSuburbPlan`: `poseAt(k)`, `chunk(c)`, `gapAt(side, k)`, `hash(c)`, `stats()`; `SUBURB_RULES`, `SUBURB_CHUNK` 16, `SUBURB_PLAN_VERSION` 1. Imports only `mapkit/plan.js`, `synth/rng.js` and `pack/hash.js`; `SB_` / `sb` names |
+| `packages/world-plan/src/synth/build.js`, `index.js` | `createSynthCorridor('suburban', seed)`, which also returns the feature `source`; `SYNTH_KINDS` is `['highway', 'suburban']` |
+| `src/world/scenery/source-suburb.js` (new) | `createSuburbSource`: aligns the plan to the live road, places chunks in world coordinates, keeps the paving index, prunes behind the car, and serves the map layer's contract (`wanted`, `items`, `findBuilding`, `gapAt`, `state`). `SC_SUBURB_` / `scSuburb` names |
+| `src/world/scenery/build-buildings.js`, `source-osm.js`, `Scenery.js` | The map layer reads its source through `wanted(k, ahead, behind)`, `items(c)` and `findBuilding(id)` instead of the OSM plan's arrays, so both sources serve it. `source-osm.js` gained those three; its output is unchanged |
+| `src/world/registry.js` | `suburban` is available and synthetic, with its lanes and decoration; `;hand:right` is allowed |
+| `src/world/WorldRoads.js` | The suburban section: suburb source per seed, planning in `_decoNode`, clear raster marks, `_paves()` / `_pavedAt(x, z)`, pruning in `_engineUpdate`, `scenery.hashes(from, to)`; `_engineBegin({ seed, initial })` |
+| `src/world/WorldPanel.js` | Suburban in the kind list, the traffic-hand selector and a note on the seed |
+| `scripts/build-main.js` | `WR_begin(e, jh.initialNode)`; `WR_pavedAt` in `WR_vegNear` (U.4) |
+| `scripts/build-world.js` | Bundles `synth/suburban.js`, `suburb/plan.js` and `source-suburb.js` |
+| `api-test.html` | Suburban is selectable, with the traffic hand |
+| Tests | `packages/world-plan/test/suburban.test.js` (new), `suburb-plan.test.js` (new, 9 tests), `synth.test.js` (`urban` is now the unknown kind); `test/world/synthetic.test.js` (5 new tests), `facade.test.js`, `api.test.js` |
+| `API.md`, `README.md`, `AGENTS.md` | The suburban world |
+
+`world.js` grew by about 1,900 lines (the plan, the collector rules and the source).
+
+### U.2 The collector
+
+- **Shape** (`SUBURBAN_RULES`): a straight of 80-300 m, then a curve turning 15-90° in all on an arc of R 40-200 m, between two clothoid transitions of R/3 rounded to 10 m, 20-60 m long and at most half the curve. The heading stays within ±100° of node 0's (the drift direction), and a curve prefers to turn back toward it the further the road has strayed. Each attempt draws four numbers in a fixed order (straight, radius, turn, direction) from the seed's `suburban/layout/v1` stream.
+- **Self-avoidance.** ±100° alone lets two legs meet, so each curve is checked before it is used. The source replays the recurrence over the quantised steers the corridor will serve, from the curve's straight to 300 m of straight beyond it, and rejects the curve if:
+  - **near:** a node comes within 70 m of one fewer than 64 nodes back after the road went away and came back (the turn-aware rule of `corridor/proximity.js`);
+  - **far:** a node comes within 240 m of one 64 to 1,000 nodes back. This keeps two passes far enough apart that houses and cul-de-sacs planned round one (up to about 110 m out) never reach the other, and it rules out U-turns.
+
+  A rejected curve is drawn again, up to 12 times; then the road turns home on the widest arc. If even that were rejected it would be used anyway and counted (`stats().forced`).
+- **Lanes and roadside:** one 3.25 m lane each way at 50 km/h (`vmax` 13.9 m/s), and the `suburban` decoration profile with its street kit (kerb, 1 m verge, 1.6 m sidewalk) on every node. Terrain is `gentle`, like the highway's.
+- **Measured** over 100,000 nodes (1,000 km) for three seeds (`3b2f86cd`, `b4e6eba7`, `prompt drive`): 2,990-3,003 curves, 0 rejected, 0 fallbacks, 0 forced. Arc radii run from 40 m (median 119-122 m). Laying out the 100,000 nodes takes 296-405 ms in Node.
+
+### U.3 The suburb plan
+
+- **Chunks.** 16 nodes (160 m). A chunk depends only on the seed, the chunk index and the road 64 nodes either side of it (its *window*: one `mkCorridor` replay from a pose cache with a 64-node stride), and on seeded draws per chunk, lot and house. Any order of planning gives the same chunk.
+- **Lots.** 8 lots of 20 m per side per chunk. A lot is empty (10%) or holds one house, set back 6-9 m behind the sidewalk:
+  - ridge along the street (65%: 11-14 m wide, 8-10 m deep) or gable to it (8-10 m wide, 11-13 m deep);
+  - one or two storeys (55% two), height `storeys × 3 + 0.5` m; gabled roof, or hipped (20%);
+  - a garage (3.5 × 6.5 m, flat roof, 2.8 m high, 1 m from the house) where the rule draws one (45%) and the lot has room for it. About 27% of houses keep one.
+- **Cul-de-sacs.** From chunk 2, a chunk has a stub with chance 0.55: a 6 m street that leaves the collector at node 2-13 of the chunk, 10° off the normal, and runs 35-75 m beyond the sidewalk (shortened in 10 m steps to 25 m until it clears the road) to a turning circle of 9 m radius with a 2 m sidewalk round it. Houses stand on 18 m lots along both sides, set back 4-6 m, and three round the end (at −75°, 0° and 75°). The stub is planned by `mkPlanMap` as a side street, so its mouth cuts the collector's kerb exactly like a map world's junction (`gapAt`). The turning circle is a fan of the same ribbon, and its sidewalk a ring.
+- **Precedence**, which keeps chunks independent of each other:
+  - a lot's house is dropped if it overlaps the *drawn* (not the kept) house of one of the six lots before it on its side;
+  - a stub is dropped if it comes near the drawn stub of one of the 4 chunks before it;
+  - a stub's house is dropped if it overlaps a kept lot house within 4 chunks either way, or a drawn stub house of an earlier chunk within 4.
+
+  Every house must also clear the road by the clearance rule plus 1 m (`mkClearance` on the window), and every stub's street, sidewalks and turning circle within 4 chunks either way, plus 2 m. The 4-chunk reach (the window's 64 nodes) covers a hairpin; beyond it the far rule keeps the road 240 m away.
+- **Ids.** Lot houses are `ml<lot>` / `mr<lot>` (lot = 8c + index), stub houses `s<c>:<side><metres>`, and a garage adds `:g`.
+- **Hash.** `hash(c)` is the SHA-256 of the canonical JSON of the chunk's content with coordinates in centimetres: plan version, chunk index, each building's id, class, storeys, roof, form hash and outline, the stub's ribbon pieces and sidewalks, and the kerb gaps (in thousandths of a node). Seed `3b2f86cd`, chunks 0-3:
+  - `e8c0e925073d7bf720d112403d63c565f6e31ec63642e23a841a85fdc515757f`
+  - `e02e5ef826fdbaf576d6cef47fbdb4cb1e45c6ca947a699028a1fb509592d83c`
+  - `31c36cd1fa6d046890986965cbdaeb8b4494f4f1361376acb764ebd79327033e`
+  - `62c655b372a831f9f89e83e4e39d8cced7c0d64f298e794aface1b8fcd8e45e7`
+
+  Chunks 0-40 joined by commas hash to `4e1197178ec3320cbd045e9e086d6bca09192523c676618f687854e0e909bc0a`.
+- **Measured** over 250 chunks (40 km) for the three seeds:
+
+  | | |
+  | --- | --- |
+  | Houses per chunk | 15.7-15.9 (lots and stubs), plus 4.2-4.4 garages |
+  | Roofs, storeys | 80-80.4% gabled; 54.5-56.3% two-storey |
+  | Lots | 3,585-3,614 drawn, 3,306-3,324 kept; 119-144 dropped for an earlier lot's house, 142-165 for a stub, 0 for the road |
+  | Stubs | in 47-54% of chunks from chunk 2; 35-75 m long (mean 54-57 m); 594-665 stub houses |
+  | Clearance | the worst footprint clears the whole road (not only its window) by 1.79 m beyond the rule |
+  | Time | 2.05-2.77 ms per chunk in Node, planned in order |
+
+### U.4 Runtime
+
+- **Placement.** The plan works in its own frame (node 0 at the origin, heading +z). The live road is the same road from wherever the engine put node 0, so `align(node)` takes one rigid motion from the first live node the facade sees: world = W + R(θ)(local − L), with θ = `node.a` − `poseAt(i).a`. Chunks are moved into world coordinates once, as they are planned.
+- **Planning at node creation.** `_decoNode` plans every chunk up to the one holding the new node, from 100 nodes behind the engine's start node on (`_engineBegin` now receives `initial`). Nodes are created at the midline's horizon, well before the engine decorates the terrain round them, so each chunk is planned before a tree or a blade of grass could stand in it. Loading plans about 126-132 chunks.
+- **Trees and grass.** Each placed chunk adds its footprints, the stub's street box and its turning circle (a 16-gon) to the `worldBuilt` clear raster, which `_builtAt` and `_clearAt` read (no trees). The paving index (64 m cells) answers `_pavedAt(x, z)` within 0.75 m of a stub's street, sidewalks or turning circle. The new seam `WR_pavedAt` in `WR_vegNear` sets the grass level to 0 there. It asks `_paves()` once per page, so other worlds never call it.
+- **Pruning.** Every 100 nodes the source forgets chunks the car has left 300 nodes behind, and the clear raster drops their cells.
+- **A new road.** `_engineBegin` (each load, retry and live regeneration) and a node index that goes back both unalign the source and clear its chunks and cells. The next node places the plan again. A new seed builds a new source.
+- **Streaming.** The facade hands the map layer a proxy of the current source, so `build-buildings.js` streams suburb chunks exactly as it streams a map world's: 16-node chunks of two meshes (houses and sidewalks with the facade atlas; the stub's ribbon in the engine's road material), from 16 nodes behind to 80 ahead, within 2 ms of work per frame while driving. The kerb kit reads `gapAt` for the mouths.
+- **API.** `WorldRoads.scenery.hashes(from, to)` gives `{ ok, seed, version, chunkNodes, from, to, hashes }` (at most 256 chunks; `no_suburb` in other worlds, `bad_range`). `scenery.state().map` has `kind: 'suburb'`, `aligned`, `planned`, `chunks`, `planMs`, `maxPlanMs`, `totals` (`chunks`, `houses`, `stubs`, `pruned`, `violations`) and the layer's fields.
+
+### U.5 Acceptance
+
+| Criterion | Result |
+| --- | --- |
+| Same seed gives the same chunk hash after reload | **Pass.** In the Browser pane (rAF pump, seed `3b2f86cd`), `scenery.hashes(0, 40)` joined and hashed gave `4e1197…bc0a`, the Node value (U.3), on the first load and again after a reload from storage. `synthetic.test.js` plans on a live road at another origin (x 1,234.5, z −876.25, heading π/2 + 0.7) and gets the golden hashes; after a reload at start node 640 (chunks planned from 33 on) the hashes are the same, and another seed gives others. `suburb-plan.test.js` gets the same hashes planned forward, backward, scattered and after eviction |
+| Gabled houses visible to 600 m | **Pass.** Houses were streamed up to 772 m from the camera (camera far plane 1,400 m, no scene fog). At car nodes 33-45, for every house on screen at 500 m or more, the pixel at its centre was read with the layer shown and hidden: all differed (500-600 m: 4 of 4; 600-700 m: 7 of 7 to 10 of 10; 700 m+: 2 of 2). Screenshots show gabled and hipped houses, a garage and a cul-de-sac mouth |
+| Budget | **Pass.** 70 draw calls for the whole frame; the scenery about 17k triangles, 3.7k of them the map layer. Within +40 draw calls and +80k triangles |
+| Clearance | `state().violations` 0 in every run; the plan's own check is 0 over 750 chunks in Node |
+| Drive | Two autopilot drives of about 22 s each: 0 frames off the road, 0 NaN, 0 wrong-way, 0 console errors, cruising at 13.8 m/s under the 13.9 m/s limit |
+| Planning cost (browser) | Per chunk: median 2.3 ms, p90 5.9 ms, max 12.3 ms; one cold seek 57 ms. Loading plans 126-132 chunks in 470-950 ms; the load completes in 5.3-11 s (the highway: 5.7 s) |
+| Rural pin | **Pass.** `?seed=b4e6eba7` with no world: `content.map.check('synth-town-01', '2026.11')` gives `{ ok: true }` |
+| Tests | `test:world` 257 tests, all pass (was 235). `test:content` 42 and `test:build` 6 pass. `world:check`: "2 worlds, 2 maps checked, all identical" |
+
+Whole-frame spikes under the rAF pump (p99 about 230 ms) are the engine's own road and terrain generation: the highway shows the same (p99 304 ms, max 585 ms), and the suburb's planning is at most 12 ms per chunk.
+
+### U.6 Changes from the plan
+
+1. **No junctions on the road.** §4.10 planned "a junction every 80-200 m". The engine has one road, so the junctions are cul-de-sacs: scenery stubs, at most one per 160 m chunk, in about half of them.
+2. **Self-avoidance is checked, not only bounded.** ±100° does not keep the road off itself, so every curve is replayed on the engine's nodes before it is used (near and far rules, U.2). The far rule also bounds the plan's window to 64 nodes.
+3. **The plan is chunked and independent of order** instead of planned once like a map world's, because the road is endless and the loader may start anywhere. Precedence between chunks uses drawn, not kept, neighbours (U.3).
+4. **Fewer garages than drawn.** The rule draws a garage for 45% of houses; one is kept only where the lot has room, about 27%.
+5. **Planning prewarm.** A chunk first plans the lot houses 4 chunks ahead. Planned in order, each chunk then builds about one road window, instead of a stub's chunk building up to eight at once. Outputs are unchanged; the browser's worst chunk fell to 12 ms.
+6. **The map layer reads a source contract** (`wanted`, `items`, `findBuilding`) instead of the OSM plan's arrays, so map and suburban worlds share it.
+
+### U.7 Not verified, known limits
+
+- **No props.** No street trees, lamp posts, fences, driveways or parked cars; lots are bare ground between houses.
+- **Garages have flat roofs only**, and every house is a box with one roof; no annexes or L-shapes.
+- **Cul-de-sacs are scenery.** The car cannot turn into them (§5).
+- **Pruning was checked in Node only.** The browser drives were too short to leave a chunk 300 nodes behind (`totals.pruned` 0).
+- **A right-hand suburb** passes the facade tests but was not driven in the browser.
+- **Traffic** was not checked against the stubs: oncoming cars drive the collector only.

@@ -23,8 +23,10 @@
 // A map world (WP16) adds the map layer (build-buildings.js): the buildings,
 // side streets and their sidewalks the OpenStreetMap source (source-osm.js)
 // planned, streamed in their own chunks against a time budget every frame.
-// Where a side street meets the road, its mouth cuts a gap into the kerb and
-// sidewalk on that side (the frames' gapL / gapR).
+// A suburban world (WP18) adds the same layer over its suburb source
+// (source-suburb.js): houses and cul-de-sacs. Where a side street or a
+// cul-de-sac meets the road, its mouth cuts a gap into the kerb and sidewalk
+// on that side (the frames' gapL / gapR).
 //
 // The facade (WorldRoads.js) calls attach / update / reset from the engine
 // seams. Nothing here may throw into the engine: a failure turns the layer
@@ -67,7 +69,8 @@ class WorldScenery {
    * seed); chunks built with another key are rebuilt.
    * opts.hand: 1 (default) or -1 for right-hand traffic, which reflects the
    * highway kit's cross-section (kerbs and sidewalks are symmetric).
-   * opts.map: a map world's source (createMapSource), or null.
+   * opts.map: the map layer's source (a map world's createMapSource, a
+   * suburban world's suburb source; see build-buildings.js), or null.
    */
   constructor(opts) {
     const o = opts || {};
