@@ -175,4 +175,25 @@ function stable(rec) {
   return c;
 }
 
-module.exports = { createSim, session, makeStorage, stable, host, PACK, TASKS, GRAPH };
+/**
+ * Simulate a live road regeneration (scene-menu road complexity / seed change):
+ * the engine rebuilds the midline out of NEW node objects into the same
+ * roadState. opts: { perturb(i)->bool, upTo (last node generated so far), scene }
+ */
+function regenerate(sim, opts) {
+  const o = opts || {};
+  const road = buildRoad(o.perturb);
+  let tail = road.tail;
+  if (o.upTo != null) {
+    tail = road.byI.get(o.upTo);
+    tail.next = null;
+  }
+  const rs = sim.handles.roadState;
+  rs.head = road.head;
+  rs.tail = tail;
+  rs.vehicleNode = road.byI.get(5);
+  if (o.scene) Object.assign(sim.handles.sceneConfig.value, o.scene);
+  return road;
+}
+
+module.exports = { createSim, session, makeStorage, stable, host, regenerate, PACK, TASKS, GRAPH };

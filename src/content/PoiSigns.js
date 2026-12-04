@@ -300,7 +300,8 @@ export class PoiSigns {
     if (this.disabled || !this.h || nowMs - this._last < SIGN_UPDATE_MS) return;
     this._last = nowMs;
     const svc = this.svc;
-    if (!svc.active || !this.enabled) {
+    // No signs while the road under the session regenerates (rebuilt once it is verified again).
+    if (!svc.active || !this.enabled || svc.mapVerifying) {
       if (this.signs.size) this.clear();
       return;
     }

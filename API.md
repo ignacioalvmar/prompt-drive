@@ -715,6 +715,21 @@ fixes it. A session that loads a map also resets that saved progress and stops
 saving it for the rest of the page, so a study drive never leaves a resume point
 for the next one.
 
+**Live road regeneration.** When the engine rebuilds the road without a page
+reload (scene-menu road complexity, scene or seed change, or a view-distance /
+detail LOD change, which also rebuilds the world), the road recorder starts
+over on the new road, so `content.map.check()` / `content.map.info()` always
+describe the road that is live (`map_pending` until the new road has generated
+past the fingerprint nodes). A running session verifies its map again on the
+new road: until it passes, `content.status().map.verifying` is `true`, tool
+calls answer `status:'error', error_code:'unsupported'` ("The road regenerated;
+the map is being verified again") and no roadside signs are shown. The log gets
+`effect` events `road_regenerated` and `map_reverified`. If the new road is a
+different map (scene config or geometry), or the check is still pending after
+90 s, the session fails closed as a load would (`map_mismatch` /
+`map_not_loaded`, `session_error`, overlay): the open task ends as `timeout`,
+and the call, playback and route stop.
+
 **Tools.** `content.tools.list(format)` returns the 12 definitions —
 `'openai'` (OpenAI-compatible `tools`, e.g. GPT-oss), `'gemini'` (function
 declarations), or the provider-neutral JSON Schemas (default). The same files
