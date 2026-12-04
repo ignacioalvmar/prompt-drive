@@ -1961,6 +1961,15 @@ __def("src/content/RoadGraph.js", function (__exports, __req) {
  * survives node retirement and can be exported as JSON. Map-local coordinates
  * are (x, y) = (world x, world z); the road graph is a chain, so the network
  * distance between two nodes is the arc length between them.
+ *
+ * The engine can also replace the whole road without a page reload (scene-menu
+ * road complexity, scene or seed change, a view/detail LOD change, or a
+ * bad-seed restart while loading): it
+ * rebuilds the midline from node 0 out of NEW node objects. The recorder keeps
+ * the engine node it recorded last; when that object is no longer the live
+ * node at its index, the recording belongs to a road that is gone, so the live
+ * recording starts over on the new road (a seeded committed graph is kept) and
+ * `onRegenerate` listeners run. `generation` counts the roads recorded.
  */
 
 const ROAD_FINAL_LAG = 520; // > engine retract window (vt = 500 nodes)
@@ -1977,10 +1986,14 @@ class RoadGraph {
     this.seeded = null; // { map_id, map_version } when seeded from an export
     this.mismatches = []; // live nodes that disagree with the seeded graph
     this.live = new Map(); // i -> [x, y] as recorded from the live road
+    this.generation = 0; // bumps every time the engine replaces the live road
+    this._seedRange = null; // [minI, maxI] of the seeded (committed) nodes
+    this._anchor = null; // engine node recorded last (identifies the live road)
     this._arc = null; // Float64Array cumulative arc from minI (lazy)
     this._arcMax = null;
     this._lastPoll = 0;
     this._listeners = [];
+    this._regenListeners = [];
   }
 
   attach(h) {
@@ -1995,12 +2008,18 @@ class RoadGraph {
     this._listeners.push(fn);
   }
 
+  /** fn(roadGraph) after the engine replaced the live road and the recording restarted. */
+  onRegenerate(fn) {
+    this._regenListeners.push(fn);
+  }
+
   /** Called every frame by the engine seam; throttled internally. */
   poll(nowMs) {
     const rs = this.h && this.h.roadState;
     if (!rs || !rs.head || !rs.tail) return;
     if (nowMs - this._lastPoll < ROAD_POLL_MS) return;
     this._lastPoll = nowMs;
+    if (this._anchor && this._roadReplaced(rs)) this._resetLive();
     const finalUpTo = rs.tail.i - ROAD_FINAL_LAG;
     if (this.liveMaxI != null && finalUpTo <= this.liveMaxI) return;
     let n = rs.head;
@@ -2038,6 +2057,7 @@ class RoadGraph {
           }
         }
         this.liveMaxI = n.i;
+        this._anchor = n;
       }
       n = n.next;
     }
@@ -2049,15 +2069,62 @@ class RoadGraph {
     }
   }
 
+  /**
+   * Is the anchor (the engine node recorded last) gone from the live road?
+   * Nodes are contiguous by index, so walk the live chain to the anchor's index
+   * and compare identity: a regeneration leaves a different object there, or a
+   * chain that ends before it (the new road is still loading). Retiring nodes
+   * behind the vehicle keeps the retired nodes' `next` links, so an anchor the
+   * head has passed must still lead to the live head.
+   */
+  _roadReplaced(rs) {
+    const a = this._anchor;
+    const head = rs.head;
+    if (typeof head.i !== 'number') return false;
+    if (head.i <= a.i) {
+      let n = head;
+      while (n && n.i < a.i) n = n.next;
+      return n !== a;
+    }
+    let k = a;
+    while (k && k.i < head.i) k = k.next;
+    return k !== head;
+  }
+
+  /** The recorded road is gone: drop the live recording, keep a seeded committed graph. */
+  _resetLive() {
+    this.live = new Map();
+    this.liveMaxI = null;
+    this.mismatches = [];
+    this._anchor = null;
+    if (this.seeded && this._seedRange) {
+      const [lo, hi] = this._seedRange;
+      for (const i of Array.from(this.nodes.keys())) {
+        if (i < lo || i > hi) this.nodes.delete(i); // recorded beyond the export
+      }
+      this.minI = lo;
+      this.maxI = hi;
+    } else {
+      this.nodes = new Map();
+      this.minI = null;
+      this.maxI = null;
+    }
+    this._arc = null;
+    this.generation++;
+    for (const fn of this._regenListeners) {
+      try { fn(this); } catch (_e) {}
+    }
+  }
+
   /** Seed the authoritative geometry from a committed road-graph export. */
   seed(graph) {
     if (!graph || !Array.isArray(graph.nodes) || !graph.nodes.length) return false;
-    const live = this.nodes;
+    const prev = this.nodes;
     this.nodes = new Map();
     for (const nd of graph.nodes) {
       const i = typeof nd.i === 'number' ? nd.i : RoadGraph.indexOf(nd.id);
       if (i == null) continue;
-      const l = live.get(i);
+      const l = prev.get(i);
       this.nodes.set(i, {
         i,
         x: nd.x,
@@ -2073,19 +2140,21 @@ class RoadGraph {
     const idx = Array.from(this.nodes.keys()).sort((a, b) => a - b);
     this.minI = idx[0];
     this.maxI = idx[idx.length - 1];
+    this._seedRange = [this.minI, this.maxI];
     // Nodes already recorded past the committed extent carry on the chain (a
-    // map world's graph ends at its route end; the car may drive on).
-    for (let i = this.maxI + 1; live.has(i); i++) {
-      this.nodes.set(i, live.get(i));
+    // map world's graph ends at its route end; the car may drive on). They
+    // lie outside _seedRange, so a replaced road drops them (_resetLive).
+    for (let i = this.maxI + 1; prev.has(i); i++) {
+      this.nodes.set(i, prev.get(i));
       this.maxI = i;
     }
     this.seeded = { map_id: graph.map_id, map_version: graph.map_version };
     this.mismatches = [];
-    // Re-check everything recorded so far against the seed.
-    for (const [i, rec] of live) {
+    // Re-check everything recorded from the live road so far against the seed.
+    for (const [i, xy] of this.live) {
       const known = this.nodes.get(i);
-      if (known && (Math.abs(known.x - rec.x) > ROAD_TOLERANCE_M || Math.abs(known.y - rec.y) > ROAD_TOLERANCE_M)) {
-        if (this.mismatches.length < 50) this.mismatches.push({ i, expected: [known.x, known.y], live: [rec.x, rec.y] });
+      if (known && (Math.abs(known.x - xy[0]) > ROAD_TOLERANCE_M || Math.abs(known.y - xy[1]) > ROAD_TOLERANCE_M)) {
+        if (this.mismatches.length < 50) this.mismatches.push({ i, expected: [known.x, known.y], live: [xy[0], xy[1]] });
       }
     }
     this._arc = null;
@@ -2680,6 +2749,13 @@ __def("src/content/ContentService.js", function (__exports, __req) {
  *
  * Fail closed: any pack/map/tools mismatch leaves the service in phase
  * "failed" — no tools, no tasks, no HMI content — with a session_error logged.
+ *
+ * Live road regeneration (scene-menu road complexity, scene or seed change, or
+ * a view/detail LOD change, without a reload): the road recorder starts over on the new road and the session
+ * verifies its map again. Until the new road passes, tool calls are refused
+ * and no POI signs are shown; a different map (or none within MAP_WAIT_MS)
+ * fails the session closed. Logged as effects `road_regenerated` and
+ * `map_reverified`, or a `session_error`.
  */
 
 const { createResolver, computeContentHash, validateToolArgs, toolSchema, labelTask, TOOLS_VERSION, SUPPORTED_TOOLS_VERSIONS, RESOLVER_VERSION, PACKAGE_VERSION, SOURCES, SYSTEM_PROMPT_VERSION, parseLocalTime, addSeconds, isOpenAt } = __req("packages/vehicle-content/index.js");
@@ -2706,6 +2782,7 @@ class ContentService {
       try { if (bridgeEmit) bridgeEmit(ev, payload); } catch (_e) {}
     };
     this.road = new RoadGraph();
+    this.road.onRegenerate(() => this._roadRegenerated());
     this.log = new EventLog(this.emit);
     this.h = null;
     this.phase = 'idle'; // idle | loading | ready | failed | ended
@@ -2715,6 +2792,7 @@ class ContentService {
     this.resolver = null;
     this.header = null;
     this.mapEntry = null;
+    this._recheck = null; // { since_ms } while the session's map is verified on a regenerated road
     this.localTime0 = parseLocalTime(DEFAULT_LOCAL_TIME);
     this.vstate = this._emptyState();
     this.task = null;
@@ -2750,6 +2828,11 @@ class ContentService {
     return this.phase === 'ready';
   }
 
+  /** The road regenerated under the session and its map is not verified again yet. */
+  get mapVerifying() {
+    return this.phase === 'ready' && !!this._recheck;
+  }
+
   get locale() {
     return (this.pack && this.pack.locale) || 'en-US';
   }
@@ -2764,6 +2847,8 @@ class ContentService {
     this.phase = 'loading';
     this.error = null;
     this.session = Object.assign({}, s);
+    this.mapEntry = null;
+    this._recheck = null;
     this._changed('phase');
     try {
       for (const k of ['session_id', 'pack_id', 'pack_version', 'content_hash', 'tools_version']) {
@@ -2950,6 +3035,42 @@ class ContentService {
     return last || { ok: false, code: 'map_not_loaded', message: 'Map did not load in time' };
   }
 
+  /** RoadGraph listener: the engine replaced the road under the session. */
+  _roadRegenerated() {
+    if (this.phase !== 'ready' || !this.mapEntry) return;
+    if (!this._recheck) {
+      this._effect('road_regenerated', null, { map_id: this.mapEntry.map_id, map_version: this.mapEntry.map_version, road_generation: this.road.generation });
+    }
+    this._recheck = { since_ms: svcNowMs() };
+    this._changed('map');
+  }
+
+  /** Per tick while re-verifying: pass, keep waiting for the new road, or fail closed. */
+  _recheckMap() {
+    const entry = this.mapEntry;
+    const r = checkLiveMap(entry, this.h, this.road);
+    if (r.ok) {
+      this._recheck = null;
+      this._effect('map_reverified', null, { map_id: entry.map_id, map_version: entry.map_version, road_generation: this.road.generation });
+      this._changed('map');
+      return;
+    }
+    const pending = r.code === 'map_pending' || r.code === 'map_not_loaded';
+    if (pending && svcNowMs() - this._recheck.since_ms < MAP_WAIT_MS) return;
+    this._recheck = null;
+    const code = pending ? 'map_not_loaded' : r.code === 'map_start_offset' ? 'map_start_offset' : 'map_mismatch';
+    this._failSession(code, 'The road regenerated: ' + r.message, r.detail);
+  }
+
+  /** Fail a running session: close what it has open, then fail closed as a load would. */
+  _failSession(code, message, detail) {
+    if (this.task) this._closeTask({ outcome: 'timeout', reason: 'session error: ' + code, ended_by: 'timeout' });
+    if (this.vstate.active_call) this.hangUp('session_error');
+    if (this.vstate.playback) this.stopPlayback('session_error');
+    if (this.vstate.route) this.cancelRoute('session_error');
+    return this._fail(code, message, detail);
+  }
+
   _collectParticipantNames(pack) {
     const out = [];
     for (const c of pack.contacts || []) {
@@ -3072,6 +3193,9 @@ class ContentService {
     const a = args == null ? {} : args;
     if (this.phase !== 'ready') {
       return { status: 'error', error_code: 'unsupported', message: this.phase === 'failed' ? 'Session stopped: ' + this.error.message : 'No content pack loaded' };
+    }
+    if (this._recheck) {
+      return { status: 'error', error_code: 'unsupported', message: 'The road regenerated; the map is being verified again' };
     }
     if (m.turn != null && this.task) this._checkTurnLimit(m.turn);
 
@@ -3541,15 +3665,20 @@ class ContentService {
       this.log.finish();
     }
     this.phase = this.phase === 'failed' ? 'failed' : 'ended';
+    this._recheck = null;
     this._changed('phase');
     this.emit('contentSession', { phase: this.phase });
     return { ok: true, value: this.log.status() };
   }
 
-  /** Per-frame upkeep (engine seam): road recorder, timers, arrivals. */
+  /** Per-frame upkeep (engine seam): road recorder, map re-check, timers, arrivals. */
   tick(nowMs) {
     this.road.poll(nowMs);
     if (this.phase !== 'ready') return;
+    if (this._recheck) {
+      this._recheckMap();
+      if (this.phase !== 'ready') return;
+    }
     const call = this.vstate.active_call;
     if (call && this.t() - call.started_t >= CALL_MAX_S) this.hangUp('timeout_20s');
     const task = this.task;
@@ -3557,7 +3686,7 @@ class ContentService {
       this._closeTask({ outcome: 'timeout', reason: `time limit ${task.limits.max_seconds}s reached`, ended_by: 'timeout' });
     }
     const route = this.vstate.route;
-    if (route) {
+    if (route && !this._recheck) {
       const vArc = this._vehicleArc();
       if (vArc != null) {
         const stops = this._routeStops();
@@ -3586,7 +3715,7 @@ class ContentService {
       phase: this.phase,
       error: this.error,
       pack: this.pack ? { pack_id: this.pack.pack_id, pack_version: this.pack.pack_version, content_hash: this.pack.content_hash, locale: this.pack.locale } : null,
-      map: this.mapEntry ? { map_id: this.mapEntry.map_id, map_version: this.mapEntry.map_version } : null,
+      map: this.mapEntry ? { map_id: this.mapEntry.map_id, map_version: this.mapEntry.map_version, verifying: this.mapVerifying } : null,
       t: this.t(),
       local_time: this.phase === 'ready' ? this.localTime() : null,
       active_call: this.vstate.active_call ? Object.assign({}, this.vstate.active_call) : null,
@@ -4210,7 +4339,8 @@ class PoiSigns {
     if (this.disabled || !this.h || nowMs - this._last < SIGN_UPDATE_MS) return;
     this._last = nowMs;
     const svc = this.svc;
-    if (!svc.active || !this.enabled) {
+    // No signs while the road under the session regenerates (rebuilt once it is verified again).
+    if (!svc.active || !this.enabled || svc.mapVerifying) {
       if (this.signs.size) this.clear();
       return;
     }

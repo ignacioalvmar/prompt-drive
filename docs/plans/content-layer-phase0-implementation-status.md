@@ -56,6 +56,12 @@ and the shared contract
   independent loads produced identical geometry for all 1,486 nodes, so
   `road_node_id = n_<index>`. A fingerprint + continuous comparison against the
   committed graph guards against engine changes.
+- **Live road regeneration.** The scene menu (road complexity, scene, seed) and
+  the view/detail LOD settings rebuild the road without a reload. The recorder notices because the engine node it recorded last is no
+  longer the live node at its index, and starts over on the new road. A running
+  session re-verifies its map (tools refused, signs hidden meanwhile), continues
+  if the new road is the same map, and fails closed otherwise (see API.md,
+  "Live road regeneration").
 - **Network distance.** The synthetic map is one road (a chain), so the network
   distance is the arc-length difference, undirected (U-turns allowed). Reachability
   for slots is forward from the start node. Roadside signs exist within the
