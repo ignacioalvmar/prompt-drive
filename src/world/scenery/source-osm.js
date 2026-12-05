@@ -8,8 +8,11 @@
 // half-widths and the street kit's pavement of every node's decoration zone.
 // The plan (mkPlanMap) keeps, shrinks or drops each building by the clearance
 // rule, cuts the side streets where they meet the road, finds their junction
-// mouths and the kerb gaps they need, and sorts everything into chunks of
-// SC_MAP_CHUNK nodes, which the map layer (build-buildings.js) streams.
+// mouths and the kerb gaps they need, rounds the mouths' corners with kerb
+// returns (SC_MAP_RETURN, down to SC_MAP_RETURN_MIN where the larger arcs do
+// not fit; a corner none fits stays square, its pavement paved up to the
+// street's edge where it can be) and sorts everything into chunks
+// of SC_MAP_CHUNK nodes, which the map layer (build-buildings.js) streams.
 //
 // The corridor runs on past the end of the route, straight, until it has
 // left the pack's data by SC_MAP_REACH metres, so the run-out is cleared like
@@ -28,6 +31,13 @@ const SC_MAP_CHUNK = 16;
 const SC_MAP_REACH = Math.max(MK_LIMITS.buildingRange, MK_LIMITS.streetRange) + 50;
 /** Run-out nodes the plan follows at most (100 km would be absurd; 20 km is plenty). */
 const SC_MAP_RUNOUT_MAX = 2000;
+/**
+ * Kerb return radius (m) at the side streets' mouths, and the smallest the
+ * plan steps down to (by MK_LIMITS.returnLadder) where a larger arc would
+ * reach another street, its sidewalk or another corner (worlds-plan V.10).
+ */
+const SC_MAP_RETURN = 6;
+const SC_MAP_RETURN_MIN = 2.5;
 
 function scNow() {
   return typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
@@ -104,7 +114,7 @@ function createMapSource(rt) {
     stop: (k, x, z) => k > routeEnd && outside(x, z),
   });
   const skip = new Set((rt.edges || []).map((e) => e.id));
-  const plan = mkPlanMap(rt.pack, cor, { skipEdges: skip, chunkNodes: SC_MAP_CHUNK });
+  const plan = mkPlanMap(rt.pack, cor, { skipEdges: skip, chunkNodes: SC_MAP_CHUNK, kerbReturn: SC_MAP_RETURN, kerbReturnMin: SC_MAP_RETURN_MIN });
   const ms = Math.round((scNow() - t0) * 10) / 10;
   let cMin = Infinity;
   let cMax = -Infinity;
@@ -161,6 +171,14 @@ function createMapSource(rt) {
         buildings: { near: s.near, kept: s.kept, shrunk: s.shrunk, dropped: s.dropped, droppedCourtyard: s.droppedCourtyard },
         streets: { streets: s.streets, pieces: s.pieces, walks: s.walks, mouths: s.mouths },
         gaps: { left: plan.gaps.left.length, right: plan.gaps.right.length },
+        returns: {
+          corners: s.returns || 0,
+          square: Object.assign({}, s.square || {}),
+          paved: s.paved || 0,
+          unpaved: Object.assign({}, s.unpaved || {}),
+          radius: SC_MAP_RETURN,
+          radiusMin: SC_MAP_RETURN_MIN,
+        },
         violations: s.violations,
       };
     },

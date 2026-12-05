@@ -130,6 +130,155 @@ function assertClear(plan, cor) {
   return checked;
 }
 
+/** Point `off` metres beyond the carriageway edge at fractional node k, on `side`. */
+function edgePoint(cor, k, side, off) {
+  const m = k * MK_LIMITS.samples;
+  const i = Math.max(0, Math.min(cor.samples - 2, Math.floor(m)));
+  const t = Math.max(0, Math.min(1, m - i));
+  let nx = cor.snx[i] + t * (cor.snx[i + 1] - cor.snx[i]);
+  let nz = cor.snz[i] + t * (cor.snz[i + 1] - cor.snz[i]);
+  const l = Math.hypot(nx, nz) || 1;
+  nx /= l;
+  nz /= l;
+  const a = Math.max(0, Math.min(cor.nodes - 1, Math.floor(k)));
+  const b = Math.min(cor.nodes - 1, a + 1);
+  const w = cor.w[a] + (k - a) * (cor.w[b] - cor.w[a]);
+  const x = cor.sx[i] + t * (cor.sx[i + 1] - cor.sx[i]);
+  const z = cor.sz[i] + t * (cor.sz[i + 1] - cor.sz[i]);
+  return [x + side * nx * (w + off), z + side * nz * (w + off)];
+}
+
+/**
+ * Ground cover at the plan's kerb returns and paved square corners,
+ * independent of the plan's own registries: every point of each corner's
+ * stretch of the road's pavement band (from where the kit stops to where
+ * the street's edge leaves it), on a 0.02-node by 0.2 m grid, against every
+ * quad the meshes would draw (each ribbon's edges paired as mesh.js pairs
+ * them) and the kit the scenery draws (a sample segment whose middle is in
+ * no gap, the band as wide as its floor node's pavement). Counts the
+ * corners (`corners` returns, `squares` paved square corners), the points,
+ * the holes (nothing covers them) and the clashes (two raised surfaces, or
+ * a raised one on asphalt); `at` lists the first few of either, node and
+ * offset.
+ */
+function returnCover(plan, cor) {
+  const CELL = 4;
+  const grid = new Map();
+  const quad = (item, q) => {
+    const xs = [q[0], q[2], q[4], q[6]];
+    const zs = [q[1], q[3], q[5], q[7]];
+    const box = [Math.min(...xs), Math.min(...zs), Math.max(...xs), Math.max(...zs)];
+    for (let i = Math.floor(box[0] / CELL); i <= Math.floor(box[2] / CELL); i++) {
+      for (let j = Math.floor(box[1] / CELL); j <= Math.floor(box[3] / CELL); j++) {
+        const key = i + ',' + j;
+        if (!grid.has(key)) grid.set(key, []);
+        grid.get(key).push({ item, q, box });
+      }
+    }
+  };
+  const ribbon = (item, a, b) => {
+    const na = a.length / 3;
+    const nb = b.length / 3;
+    for (let i = 0; i + 1 < Math.max(na, nb); i++) {
+      const i0 = 3 * Math.min(i, na - 1);
+      const i1 = 3 * Math.min(i + 1, na - 1);
+      const j0 = 3 * Math.min(i, nb - 1);
+      const j1 = 3 * Math.min(i + 1, nb - 1);
+      quad(item, [a[i0], a[i0 + 1], b[j0], b[j0 + 1], b[j1], b[j1 + 1], a[i1], a[i1 + 1]]);
+    }
+  };
+  const inside = (q, x, z) => {
+    let c = false;
+    for (let i = 0, j = 3; i < 4; j = i++) {
+      const xi = q[2 * i];
+      const zi = q[2 * i + 1];
+      const xj = q[2 * j];
+      const zj = q[2 * j + 1];
+      if (zi > z !== zj > z && x < ((xj - xi) * (z - zi)) / (zj - zi) + xi) c = !c;
+    }
+    return c;
+  };
+  const fills = [];
+  const squares = [];
+  for (const st of plan.streets) {
+    for (const p of st.pieces) {
+      const item = { raised: false };
+      ribbon(item, p.left, p.right);
+      if (p.corner) fills.push(p);
+    }
+    for (const w of st.walks) {
+      ribbon({ raised: true }, w.left, w.right);
+      if (w.square) squares.push(w);
+    }
+  }
+  const outerAt = (k) => cor.outer[Math.max(0, Math.min(cor.nodes - 1, Math.floor(k)))];
+  const S = MK_LIMITS.samples;
+  // The kit segment at (x, z): between two samples, its middle in no gap. A
+  // point whose nearest road point is a sample (outside a bend) takes the
+  // segment on its side of that sample's normal, as the kit's mesh does.
+  const kitAt = (near, x, z) => {
+    let s = Math.floor(near.k * S);
+    const q = Math.round(near.k * S);
+    if (Math.abs(near.k * S - q) < 1e-9 && q > 0 && q + 1 < cor.samples) {
+      const tx = cor.sx[q + 1] - cor.sx[q - 1];
+      const tz = cor.sz[q + 1] - cor.sz[q - 1];
+      s = (x - cor.sx[q]) * tx + (z - cor.sz[q]) * tz < 0 ? q - 1 : q;
+    }
+    return !mkInGap(near.side < 0 ? plan.gaps.left : plan.gaps.right, (s + 0.5) / S);
+  };
+  const out = { corners: fills.length, squares: squares.length, points: 0, holes: 0, clashes: 0, at: [] };
+  // A return's stretch: from its kit end to its fill's end; a square
+  // corner's: across every point of its kerb path (the street's edge to
+  // where the kit takes over).
+  const spans = fills.map((f) => {
+    const a = mkNearest(cor, f.left[0], f.left[1]);
+    const b = mkNearest(cor, f.right[f.right.length - 3], f.right[f.right.length - 2]);
+    return [a.side, Math.min(a.k, b.k), Math.max(a.k, b.k)];
+  });
+  for (const w of squares) {
+    const ks = [];
+    let side = 0;
+    for (let j = 0; j < w.right.length; j += 3) {
+      const n = mkNearest(cor, w.right[j], w.right[j + 1]);
+      ks.push(n.k);
+      side = n.side;
+    }
+    spans.push([side, Math.min(...ks), Math.max(...ks)]);
+  }
+  for (const [side, k0, k1] of spans) {
+    const a = { side };
+    for (let k = k0 + 0.01; k < k1; k += 0.02) {
+      const outer = outerAt(k);
+      for (let off = 0.1; off < outer; off += 0.2) {
+        const [x, z] = edgePoint(cor, k, a.side, off);
+        const near = mkNearest(cor, x, z);
+        const mg = near.d - near.w;
+        if (near.side !== a.side || mg < 0 || mg >= outerAt(near.k)) continue;
+        let raised = kitAt(near, x, z) ? 1 : 0;
+        let asphalt = false;
+        let any = raised > 0;
+        for (const e of grid.get(Math.floor(x / CELL) + ',' + Math.floor(z / CELL)) || []) {
+          if (x < e.box[0] || x > e.box[2] || z < e.box[1] || z > e.box[3] || !inside(e.q, x, z)) continue;
+          any = true;
+          if (e.item.raised) raised += 1;
+          else asphalt = true;
+        }
+        out.points += 1;
+        const hole = !any;
+        const clash = raised >= 2 || (raised > 0 && asphalt);
+        if (hole) out.holes += 1;
+        if (clash) out.clashes += 1;
+        if ((hole || clash) && out.at.length < 12) out.at.push((hole ? 'hole ' : 'clash ') + near.k.toFixed(3) + ' ' + mg.toFixed(2));
+      }
+    }
+  }
+  return out;
+}
+
+// The kerb returns of a map world (source-osm.js SC_MAP_RETURN, SC_MAP_RETURN_MIN).
+const MAP_RETURN = 6;
+const MAP_RETURN_MIN = 2.5;
+
 /** Load a committed chain and plan it as source-osm.js does. */
 function planChain(mapDir, worldDir) {
   const files = {};
@@ -175,7 +324,7 @@ function planChain(mapDir, worldDir) {
     nodes: C.routeEndNode + 2000,
     stop: (k, x, z) => k > C.routeEndNode && (x < x0 - reach || x > x1 + reach || z < z0 - reach || z > z1 + reach),
   });
-  const plan = mkPlanMap(res.world, cor, { skipEdges: C.edges.list.map((e) => e[0]), chunkNodes: 16 });
+  const plan = mkPlanMap(res.world, cor, { skipEdges: C.edges.list.map((e) => e[0]), chunkNodes: 16, kerbReturn: MAP_RETURN, kerbReturnMin: MAP_RETURN_MIN });
   return { C, cor, plan, world: res.world };
 }
 
@@ -526,6 +675,119 @@ test('mkKerbReturn on a curve, the street leaving at a slant', () => {
   assert.equal(mkKerbReturn(cor, Object.assign({ dx: cor.snz[s], dz: -cor.snx[s], nx: cor.snx[s], nz: cor.snz[s], radius: 5 }, base)), null);
 });
 
+/** Radius of a kerb return's fill, from three points of its arc. */
+function arcRadius(f) {
+  const L = f.left;
+  const n = L.length / 3;
+  const p = [1, Math.floor(n / 2), n - 1].map((i) => [L[3 * i], L[3 * i + 1]]);
+  const [a, b, c] = p;
+  const ab = Math.hypot(a[0] - b[0], a[1] - b[1]);
+  const bc = Math.hypot(b[0] - c[0], b[1] - c[1]);
+  const ca = Math.hypot(c[0] - a[0], c[1] - a[1]);
+  const area = Math.abs((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])) / 2;
+  return (ab * bc * ca) / (4 * area);
+}
+
+test('map kerb returns: a slanted street, a fork, two streets close together; the radius steps down', () => {
+  const cor = corridorOf([[60, 0]], 60);
+  const a = (40 * Math.PI) / 180;
+  const world = {
+    network: {
+      edges: [
+        street('road', 'primary', [0, 0, 590, 0], { lanesF: 2, lanesB: 2 }),
+        // Meets the road at 40 degrees on its right: the acute corner stays square.
+        street('slant', 'residential', [150, 0, 150 + 60 * Math.cos(a), 60 * Math.sin(a)]),
+        // Two streets from one junction node: the corner between them stays square.
+        street('forkA', 'residential', [300, 0, 270, 60]),
+        street('forkB', 'residential', [300, 0, 330, 60]),
+        // 6 m of kerb between two streets on the left: room for one smaller corner.
+        street('nearA', 'residential', [450, 0, 450, -60]),
+        street('nearB', 'residential', [462, 0, 462, -60]),
+      ],
+    },
+    areas: { buildings: [] },
+  };
+  const base = { skipEdges: ['road'], chunkNodes: 16, kerbReturn: 6 };
+  const fixed = mkPlanMap(world, cor, base);
+  const plan = mkPlanMap(world, cor, Object.assign({ kerbReturnMin: 2.5 }, base));
+  const total = (p) => p.stats.returns + Object.values(p.stats.square).reduce((s, n) => s + n, 0);
+  assert.equal(fixed.stats.returns, 5);
+  assert.deepEqual(fixed.stats.square, { acute: 1, blocked: 4 });
+  assert.equal(plan.stats.returns, 6, 'the smaller radii fit one corner more');
+  assert.deepEqual(plan.stats.square, { acute: 1, blocked: 3 });
+  // Square corners are paved up to the street's edge, except the fork's
+  // inner pair, whose pieces would lie on the other street.
+  assert.equal(fixed.stats.paved, 3);
+  assert.deepEqual(fixed.stats.unpaved, { blocked: 2 });
+  assert.equal(plan.stats.paved, 2);
+  assert.deepEqual(plan.stats.unpaved, { blocked: 2 });
+  const sum = (o) => Object.values(o).reduce((s, n) => s + n, 0);
+  for (const p of [fixed, plan]) {
+    assert.equal(total(p), 2 * p.stats.mouths, 'every corner is counted once');
+    assert.equal(p.stats.paved + sum(p.stats.unpaved), sum(p.stats.square), 'every square corner is paved or has a reason');
+    assert.equal(p.stats.violations, 0);
+    const cover = returnCover(p, cor);
+    assert.deepEqual([cover.corners, cover.squares, cover.holes, cover.clashes], [p.stats.returns, p.stats.paved, 0, 0], cover.at.join('; '));
+  }
+  const byId = Object.fromEntries(plan.streets.map((st) => [st.id, st]));
+  const corners = (id) =>
+    byId[id].pieces
+      .filter((p) => p.corner)
+      .map((f) => [Math.round(f.left[0] * 1000) / 1000, Math.round(arcRadius(f) * 1000) / 1000])
+      .sort((x, y) => x[0] - y[0]);
+  // [kit end x, radius]: the slant's obtuse corner, the fork's outer corners,
+  // the near streets' outer corners and, between them, nearA's at 5 m, which
+  // stops 1 m short of nearB's edge (x 459).
+  assert.deepEqual(corners('slant'), [[146, 6]]);
+  assert.deepEqual(corners('forkA'), [[284, 6]]);
+  assert.deepEqual(corners('forkB'), [[316, 6]]);
+  assert.deepEqual(corners('nearA'), [[440, 6], [458, 5]]);
+  assert.deepEqual(corners('nearB'), [[472, 6]]);
+  // The slant's corner ends on the street's real edge, 3 m left of its axis.
+  const f = byId.slant.pieces.find((p) => p.corner);
+  const n = f.left.length;
+  close((f.left[n - 3] - 150) * Math.sin(a) - f.left[n - 2] * Math.cos(a), -3, 0.01, 'T2 on the slant\'s edge');
+  // Each gap ends on a sample: where a return's kit stops or, at a square
+  // corner, the first sample past the street's edge.
+  const r9 = (g) => g.map((k) => Math.round(k * 1e9) / 1e9);
+  assert.deepEqual(plan.gaps.right.map(r9), [[14.6, 16.2], [28.4, 31.6]]);
+  assert.deepEqual(fixed.gaps.left.map(r9), [[44, 45.4], [45.8, 47.2]]);
+  assert.deepEqual(plan.gaps.left.map(r9), [[44, 47.2]]);
+  // A square corner's piece: from the street's edge across the pavement to
+  // the gap's end, [x0, x1, |z| from the carriageway's edge to the pavement's].
+  const squares = (p, id) =>
+    p.streets.find((st) => st.id === id).walks.filter((w) => w.square).map((w) => {
+      const xs = [];
+      const zs = [];
+      for (const L of [w.left, w.right]) {
+        for (let j = 0; j < L.length; j += 3) {
+          xs.push(L[j]);
+          zs.push(Math.abs(L[j + 1]));
+        }
+      }
+      return [Math.min(...xs), Math.max(...xs), Math.min(...zs), Math.max(...zs)].map((v) => Math.round(v * 100) / 100);
+    });
+  assert.deepEqual(squares(plan, 'slant'), [[158.34, 162, 3.5, 5.5]]);
+  assert.deepEqual([squares(fixed, 'nearA'), squares(fixed, 'nearB')], [[[453, 454, 3.5, 5.5]], [[458, 459, 3.5, 5.5]]]);
+  assert.deepEqual([squares(plan, 'nearA'), squares(plan, 'nearB')], [[], [[458, 459, 3.5, 5.5]]]);
+  // The slant's edge is straightened through the piece's two points on it.
+  const sq = byId.slant.walks.find((w) => w.square);
+  const edges = byId.slant.pieces.filter((p) => !p.corner).flatMap((p) => [p.left, p.right]);
+  const onEdge = (x, z) => edges.some((L) => L.some((v, j) => j % 3 === 0 && Math.hypot(L[j] - x, L[j + 1] - z) < 1e-9));
+  assert.ok(onEdge(sq.right[0], sq.right[1]) && onEdge(sq.right[3], sq.right[4]), 'the street\'s edge meets the piece');
+  assert.deepEqual(sq.caps, ['skirt', null], 'a skirt where the piece meets the street, the kit\'s kerb at the other end');
+  const walk = mkArrays();
+  assert.ok(mkWalkArrays(walk, byId.slant, () => 0) > 0);
+  assertMesh(walk);
+  // A corner's fill carries no lane lines, even beside a marked street.
+  const marked = Object.assign({}, byId.slant, { marked: true, lanes: 2, oneway: false });
+  const road = mkRoadArrays();
+  mkStreetArrays(road, marked, () => 0, {});
+  let plain = 0;
+  for (let i = 0; i < road.lanes.length / 3; i++) if (road.lanes[3 * i] === MK_PLAIN[0]) plain += 1;
+  assert.equal(plain, 2 * (n / 3), 'the fill\'s vertices, and only those, are plain');
+});
+
 test('the plan is the same every time', () => {
   const a = syntheticPlan().plan;
   const b = syntheticPlan().plan;
@@ -751,6 +1013,13 @@ test('street ribbons face up in the road material; sidewalks kerb toward the str
 test('fixture-town: every kept footprint clears the road, chunks hold everything once', () => {
   const { cor, plan } = planChain('maps/fixture-town-01/2026.12', 'worlds/fixture-town/2026.12');
   assert.equal(plan.stats.violations, 0);
+  // All 14 corners rounded at 6 m (the one beside another street's centre
+  // line stays off that street as drawn).
+  assert.equal(plan.stats.returns, 14);
+  assert.deepEqual(plan.stats.square, {});
+  assert.deepEqual([plan.stats.paved, plan.stats.unpaved], [0, {}]);
+  const cover = returnCover(plan, cor);
+  assert.deepEqual([cover.holes, cover.clashes], [0, 0], cover.at.join('; '));
   assert.ok(plan.buildings.length > 0, 'the fixture has buildings by the road');
   assert.ok(assertClear(plan, cor) > 0);
   assertChunks(plan);
@@ -758,14 +1027,24 @@ test('fixture-town: every kept footprint clears the road, chunks hold everything
 
 test('Ingolstadt: the pinned route\'s plan (counts change only with MK_PLAN_VERSION)', () => {
   const { C, cor, plan } = planChain('maps/ingolstadt-01/2026.12', 'worlds/ingolstadt-01/2026.12');
-  assert.equal(MK_PLAN_VERSION, 1);
+  assert.equal(MK_PLAN_VERSION, 3);
   assert.ok(cor.nodes > C.routeEndNode, 'the corridor runs on past the route end');
   const s = plan.stats;
   assert.deepEqual(
     { near: s.near, kept: s.kept, shrunk: s.shrunk, dropped: s.dropped, streets: s.streets, pieces: s.pieces, walks: s.walks, mouths: s.mouths, violations: s.violations },
-    { near: 774, kept: 768, shrunk: 0, dropped: 6, streets: 319, pieces: 324, walks: 274, mouths: 66, violations: 0 },
+    { near: 774, kept: 768, shrunk: 0, dropped: 6, streets: 319, pieces: 402, walks: 354, mouths: 66, violations: 0 },
   );
-  assert.deepEqual([plan.gaps.left.length, plan.gaps.right.length], [37, 23]);
+  // 78 of the 132 corners rounded (the fills join the pieces, the paved
+  // corners the walks); the rest stay square, by reason (worlds-plan V.10).
+  assert.equal(s.returns, 78);
+  assert.deepEqual(s.square, { bent: 11, acute: 10, blocked: 26, arc: 3, short: 4 });
+  // Of the 54 square corners, 13 are paved (12 pieces, one of them between
+  // two streets); the others lie where the road has no pavement (open), at
+  // the corridor's first node (end), or on an edge that runs on along the
+  // pavement (reach).
+  assert.equal(s.paved, 13);
+  assert.deepEqual(s.unpaved, { open: 39, reach: 1, end: 1 });
+  assert.deepEqual([plan.gaps.left.length, plan.gaps.right.length], [36, 21]);
   assert.equal(cor.nodes, 432);
   assert.equal(plan.chunks.size, 22);
   assert.ok(assertClear(plan, cor) > 10000, 'outline points within reach of the road');
@@ -773,4 +1052,33 @@ test('Ingolstadt: the pinned route\'s plan (counts change only with MK_PLAN_VERS
   // The route's own edges are never drawn as side streets.
   const own = new Set(C.edges.list.map((e) => e[0]));
   assert.ok(plan.streets.every((st) => !own.has(st.id)));
+});
+
+test('Ingolstadt: kerb returns of 6 m, down to 2.5 m where crowded, cover the pavement with no hole or clash', () => {
+  const { C, cor, plan, world } = planChain('maps/ingolstadt-01/2026.12', 'worlds/ingolstadt-01/2026.12');
+  const radii = {};
+  for (const st of plan.streets) {
+    for (const p of st.pieces) {
+      if (!p.corner) continue;
+      const r = Math.round(arcRadius(p) * 2) / 2;
+      radii[r] = (radii[r] || 0) + 1;
+    }
+  }
+  assert.deepEqual(radii, { 6: 63, 5: 1, 4.5: 4, 4: 1, 3.5: 3, 3: 5, 2.5: 1 });
+  const cover = returnCover(plan, cor);
+  assert.equal(cover.corners, 78);
+  assert.equal(cover.squares, 12);
+  assert.ok(cover.points > 15000, String(cover.points));
+  assert.deepEqual([cover.holes, cover.clashes], [0, 0], cover.at.join('; '));
+  // At 6 m only, 15 corners fewer: a smaller arc ends nearer the road, before
+  // a bending street leaves its line, and fits between close neighbours.
+  const fixed = mkPlanMap(world, cor, { skipEdges: C.edges.list.map((e) => e[0]), chunkNodes: 16, kerbReturn: MAP_RETURN });
+  assert.equal(fixed.stats.returns, 63);
+  assert.deepEqual(fixed.stats.square, { bent: 30, blocked: 28, acute: 2, arc: 4, short: 4, crowded: 1 });
+  assert.equal(fixed.stats.paved, 20);
+  assert.deepEqual(fixed.stats.unpaved, { open: 45, reach: 1, end: 2, bent: 1 });
+  const sum = (o) => Object.values(o).reduce((t, n) => t + n, 0);
+  for (const p of [plan, fixed]) assert.equal(p.stats.paved + sum(p.stats.unpaved), sum(p.stats.square), 'every square corner is paved or has a reason');
+  const fixedCover = returnCover(fixed, cor);
+  assert.deepEqual([fixedCover.holes, fixedCover.clashes], [0, 0], fixedCover.at.join('; '));
 });

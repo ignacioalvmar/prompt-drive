@@ -1706,7 +1706,7 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   meshes each, from 120 m behind the car to 880 m ahead, at most 12 draw
   calls.
 - **Map scenery:** a map world gets the buildings and side streets of its
-  pack, planned once when the pack has loaded (Ingolstadt: about 120 ms)
+  pack, planned once when the pack has loaded (Ingolstadt: about 300 ms)
   along the road the corridor gives.
   - **Buildings** within 150 m are extruded from their OpenStreetMap
     footprints. Height comes from the tagged height, else `building:levels` ×
@@ -1719,8 +1719,12 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
     is cut along the road's normal (at most 2.5 m) or dropped.
   - **Side streets** within 120 m are drawn as ribbons in the engine's road
     material. Where one meets the road it runs 0.6 m onto the carriageway,
-    and the kerb and sidewalk on that side open for it. Side streets are
-    scenery: the car cannot turn into them.
+    and the kerb and sidewalk on that side open for it. Each corner of the
+    mouth gets a rounded kerb (a kerb return) of the largest radius from
+    6 m down to 2.5 m that fits. If none fits, the corner stays square:
+    the street meets the road at a sharp angle, bends right at the road,
+    or leaves it beside another street. Side streets are scenery: the car
+    cannot turn into them.
   - **Trees and field walls** are kept out of every building.
   - **Streaming:** 16-node chunks of two meshes each, from 160 m behind the
     car to 800 m ahead, built in small items against a budget of 2 ms per
@@ -1733,7 +1737,7 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
     - in a highway world, `highway: { version, seed, seedSource, layout }`;
     - `violations`: kept buildings that come closer to the road than the clearance allows (0 when the plan holds, always 0 outside map, suburban and urban worlds);
     - in a suburban world, `map` with `kind: 'suburb'`, and in an urban world with `kind: 'urban'`: the plan (`version`, `seed`, `chunkNodes`, `aligned` `{ node, theta }` (the live node the plan was placed from, and its rotation), `planned` `{ from, to }` chunks, `chunks` held, `buildings { kept }`, `streets { streets }`, `planMs`, `maxPlanMs`, `totals { chunks, buildings, houses, stubs, streets, pruned, violations }`; the city counts `buildings` and cross `streets`, the suburb `houses` and cul-de-sac `stubs`) and the layer, as in a map world;
-    - in a map world, `map`: the plan (`version`, `planMs`, `corridorNodes`, `chunkNodes`, `chunks`, `buildings { near, kept, shrunk, dropped, droppedCourtyard }`, `streets { streets, pieces, walks, mouths }`, `gaps { left, right }`) and the layer (`layout`, `range`, `built` chunks, `meshes`, `triangles`, `vertices`, `inRange`, `windows` `{ panes, lit, share }` (the window panes on the facades built, and how many of them are lit at night), `building` (the chunk being built), `warm`, `atlas`, `night`, `sun`, `stats` with frame and item timings). `meshes`, `triangles` and `vertices` at the top include the map layer's.
+    - in a map world, `map`: the plan (`version`, `planMs`, `corridorNodes`, `chunkNodes`, `chunks`, `buildings { near, kept, shrunk, dropped, droppedCourtyard }`, `streets { streets, pieces, walks, mouths }`, `gaps { left, right }`, `returns { corners, square, paved, unpaved, radius, radiusMin }`: the kerb returns, with `square` counting the corners left square by reason: `short`, `arc`, `acute`, `bent`, `blocked` or `crowded`. `paved` counts the square corners whose pavement is paved up to the street's edge, and `unpaved` the others by reason: `open` (no pavement there), `end` (at the corridor's first node), `reach`, `bent`, `zone`, `blocked` or `crowded`) and the layer (`layout`, `range`, `built` chunks, `meshes`, `triangles`, `vertices`, `inRange`, `windows` `{ panes, lit, share }` (the window panes on the facades built, and how many of them are lit at night), `building` (the chunk being built), `warm`, `atlas`, `night`, `sun`, `stats` with frame and item timings). `meshes`, `triangles` and `vertices` at the top include the map layer's.
   - `features(from, to)` lists the highway kit's pieces between two nodes (at most 100,000 apart): `{ ok, from, to, seed, overpasses: [node], gantries: [{ node, far }], walls: [{ side: 'left' | 'right', from, to }] }`. `far` marks a gantry over the mirrored carriageway. It answers `no_highway` in a world without a motorway zone, and `bad_range` for a bad range.
   - `hashes(from, to)` gives a suburban or urban world's chunk hashes: `{ ok, kind, seed, version, chunkNodes, from, to, hashes }`, with `kind` `'suburb'` or `'urban'`, one SHA-256 per chunk in the plan's own frame (centimetres): of the suburb's houses, cul-de-sac and kerb gaps, or of the city's buildings, cross streets, paving and kerb gaps. At most 256 chunks at a time. It answers `no_suburb` in any other world and `bad_range` for a bad range.
   - `enabled(on?)` hides or shows the layer for this page.

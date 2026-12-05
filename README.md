@@ -432,7 +432,10 @@ street, OpenStreetMap edge and position under the car through
 The city stands along the route. Buildings are extruded from their
 OpenStreetMap footprints, with tagged heights where they exist, and their
 windows light up at night. Side streets branch off at real junctions, with
-gaps in the kerb where they meet the road. Every building keeps clear of the
+gaps in the kerb where they meet the road. Most of their corners have rounded
+kerbs. Corners at sharp angles, at bends, or squeezed between two streets
+stay square, their pavement running up to the side street's edge. Every
+building keeps clear of the
 road and its pavement: one that would stand too close is cut back or left
 out. Side streets are scenery, so the car stays on its route. The ground is
 level, since OpenStreetMap has no elevation. Lamp posts, street furniture and

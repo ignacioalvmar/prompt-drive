@@ -472,6 +472,8 @@ function mkPairs(left, right) {
 
 /**
  * Append one street to `road` (engine road material): every piece's ribbon.
+ * A kerb return's fill (a piece marked corner: true) is plain, whatever the
+ * street: its v runs round the arc, not along the street's lanes.
  * heightAt(x, z) gives the surface height there (m). Returns triangles added.
  */
 export function mkStreetArrays(road, st, heightAt, opts) {
@@ -485,6 +487,8 @@ export function mkStreetArrays(road, st, heightAt, opts) {
     lp = [st.hw, total, st.oneway ? -1 : 0];
   }
   for (const p of st.pieces) {
+    const marked = st.marked && !p.corner;
+    const lq = marked ? lp : MK_PLAIN;
     const pairs = mkPairs(p.left, p.right);
     const base = road.positions.length / 3;
     for (const q of pairs) {
@@ -495,9 +499,9 @@ export function mkStreetArrays(road, st, heightAt, opts) {
       // 16 v per 100 m, as the engine's ribbon (its dashes repeat every 2 v).
       const vl = q[2] * 0.16;
       const vr = q[5] * 0.16;
-      if (st.marked) road.uvs.push(0, vl, 1, vr);
+      if (marked) road.uvs.push(0, vl, 1, vr);
       else road.uvs.push(0.3, vl, 0.4, vr);
-      road.lanes.push(lp[0], lp[1], lp[2], lp[0], lp[1], lp[2]);
+      road.lanes.push(lq[0], lq[1], lq[2], lq[0], lq[1], lq[2]);
     }
     for (let i = 0; i + 1 < pairs.length; i++) {
       const a = base + 2 * i;
@@ -564,11 +568,19 @@ export function mkWalkArrays(out, st, heightAt, opts, kerb) {
         const bx = right ? b.rx : b.lx;
         const bz = right ? b.rz : b.lz;
         const by = right ? b.ry : b.ly;
-        // Normal: away from the walk's other edge.
+        // Normal: away from the walk's other edge (a square corner's piece:
+        // across the face, which turns round its corners).
         const cx = right ? a.lx : a.rx;
         const cz = right ? a.lz : a.rz;
         let nx = ax - cx;
         let nz = az - cz;
+        if (w.square) {
+          const px = bz - az;
+          const pz = ax - bx;
+          const sg = px * nx + pz * nz < 0 ? -1 : 1;
+          nx = px * sg;
+          nz = pz * sg;
+        }
         const l = Math.hypot(nx, nz) || 1;
         const n = [nx / l, 0, nz / l];
         const colour = inner ? MK_COLOURS.kerb : MK_COLOURS.skirt;
@@ -579,6 +591,29 @@ export function mkWalkArrays(out, st, heightAt, opts, kerb) {
         const s3 = mkVert(out, ax, ay + h, az, n, colour, 0.5, vm);
         mkWalkQuad(out, s0, s1, s2, s3, n);
       }
+    }
+    // Caps (a square corner's piece): a face across the first or last
+    // section, away from the next one ('skirt' or 'kerb').
+    const caps = Array.isArray(w.caps) ? w.caps : [];
+    for (const [at, next, kind] of [[0, 1, caps[0]], [P.length - 1, P.length - 2, caps[1]]]) {
+      if (kind !== 'skirt' && kind !== 'kerb') continue;
+      const a = P[at];
+      const b = P[next];
+      let nx = a.rz - a.lz;
+      let nz = a.lx - a.rx;
+      if (nx * ((a.lx + a.rx - b.lx - b.rx) / 2) + nz * ((a.lz + a.rz - b.lz - b.rz) / 2) < 0) {
+        nx = -nx;
+        nz = -nz;
+      }
+      const l = Math.hypot(nx, nz) || 1;
+      const n = [nx / l, 0, nz / l];
+      const colour = kind === 'kerb' ? MK_COLOURS.kerb : MK_COLOURS.skirt;
+      const foot = kind === 'kerb' ? -0.02 : -0.3;
+      const s0 = mkVert(out, a.lx, a.ly + foot, a.lz, n, colour, 0.5, vm);
+      const s1 = mkVert(out, a.rx, a.ry + foot, a.rz, n, colour, 0.5, vm);
+      const s2 = mkVert(out, a.rx, a.ry + h, a.rz, n, colour, 0.5, vm);
+      const s3 = mkVert(out, a.lx, a.ly + h, a.lz, n, colour, 0.5, vm);
+      mkWalkQuad(out, s0, s1, s2, s3, n);
     }
   }
   return (out.indices.length - tri0) / 3;

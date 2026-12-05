@@ -3477,14 +3477,20 @@ function bearingToHeading(bearingDeg) {
 // road's pavement. Where a street reaches the carriageway (a junction) its
 // ribbon runs on over the kerb line and MK_LIMITS.mouthOverlap metres onto
 // the road, so the patch covers the road's edge line, and the kerb and
-// sidewalk on that side get a gap the width of the street.
+// sidewalk on that side get a gap the width of the street. With
+// opts.kerbReturn the mouth's corners are rounded (mkKerbReturn): each takes
+// the largest radius down to opts.kerbReturnMin that fits beside the other
+// streets, their sidewalks and the other corners, or stays square
+// (stats.square says why); the kerb gap then ends where the returns start.
+// A square corner's pavement is paved up to the street's edge
+// (mkSquareCorners), and its gap ends on a road sample too.
 //
 // Frame: the pack's (x east, z south, metres); a node normal is the driver's
 // right, and side +1 is that side.
 //
 // Pure and import-free (bundled into static/js/world.js): top-level names
 // carry the MK_ / mk prefix.
-const MK_PLAN_VERSION = 1;
+const MK_PLAN_VERSION = 3;
 const MK_LIMITS = Object.freeze({
   // Clear ground kept beyond the pavement (§4.8).
   clearMargin: 0.3,
@@ -3510,6 +3516,21 @@ const MK_LIMITS = Object.freeze({
   samples: 5,
   // Longest step along a kerb return's arc (m; mkKerbReturn).
   returnStep: 0.5,
+  // Step down the radii a corner tries, from kerbReturn to kerbReturnMin (m).
+  returnLadder: 0.5,
+  // Sharpest kerb return (degrees its arc turns): a street meeting the road at
+  // under 60 degrees keeps a square corner on that side.
+  returnTurn: 120,
+  // Furthest T2 may lie off the street's real edge (m): the street bends.
+  returnFit: 0.1,
+  // Farthest beyond a corner's end a street's sidewalk may start and still be run back to it (m).
+  returnJoin: 10,
+  // Halvings that place a return's extra rays (mkKerbReturn refine): about 1 µm on a 6 m arc.
+  returnRefine: 20,
+  // Farthest from its end a square corner's edge may first leave the pavement (m; mkSquareChord).
+  squareReach: 15,
+  // Farthest an edge may stray from its chord across the pavement and still be straightened to it (m).
+  squareBend: 0.5,
   // Grid cells (m): fine, for clearance and cuts; coarse, for ranges.
   fineCell: 8,
   fineReach: 14,
@@ -4309,7 +4330,7 @@ function mkStreetCandidate(cor, e) {
   return { e, pts: mkResample(pts0, L.streetStep), hw, k: nk.k, k0: Math.min(k0, nk.k), k1: Math.max(k1, nk.k) };
 }
 
-/** Grid of street centre segments: is (x, z) on a street's carriageway (other than `self`)? */
+/** Grid of street centre segments: is (x, z) on a street's carriageway (other than `self` and `other`)? */
 function mkStreetGrid(cands) {
   const cell = 16;
   const grid = new Map();
@@ -4331,12 +4352,12 @@ function mkStreetGrid(cands) {
       }
     }
   });
-  return (x, z, self) => {
+  return (x, z, self, other) => {
     const list = grid.get(mkKey(Math.floor(x / cell), Math.floor(z / cell)));
     if (!list) return false;
     for (let n = 0; n < list.length; n += 2) {
       const c = cands[list[n]];
-      if (c === self) continue;
+      if (c === self || c === other) continue;
       const p = c.pts;
       const i = list[n + 1];
       const dx = p[i + 2] - p[i];
@@ -4454,6 +4475,7 @@ function mkKerbPoint(cor, k, side, off) {
  *   radius    R (m), more than the road's pavement and the street's sidewalk
  *   walk      the street's sidewalk width (m)
  *   overlap   how far the fill reaches onto the carriageway (m)
+ *   refine    halvings that place a ray where an outer edge turns (40 if absent)
  * }
  * Returns null when no arc fits, else { kT, kS, x1, z1, x2, z2, cx, cz,
  * fill: { left, right }, walk: { side: -1, left, right, corner: true } }: kT the
@@ -4559,7 +4581,7 @@ function mkKerbReturn(cor, o) {
       if (rays[i][key] === rays[i + 1][key]) continue;
       let lo = phis[i];
       let hi = phis[i + 1];
-      for (let it = 0; it < 40; it++) {
+      for (let it = 0, top = o.refine || 40; it < top; it++) {
         const mid = (lo + hi) / 2;
         if (ray(mid)[key] === rays[i][key]) lo = mid;
         else hi = mid;
@@ -4601,6 +4623,7 @@ function mkKerbReturn(cor, o) {
   return {
     kT,
     kS,
+    dir: dirK,
     x1,
     z1,
     x2,
@@ -4641,19 +4664,268 @@ function mkClipEnd(list, x, z, dx, dz, reach) {
   return out;
 }
 
+/** Middle of walk w's end at a mouth: its edges' first points at a head, last at a tail. */
+function mkWalkEnd(w, head) {
+  const a = head ? 0 : w.left.length - 3;
+  const b = head ? 0 : w.right.length - 3;
+  return [(w.left[a] + w.right[b]) / 2, (w.left[a + 1] + w.right[b + 1]) / 2];
+}
+
+/** True when the paved corner w (mkKerbReturn's walk) reaches onto a carriageway `blocked` reports. */
+function mkCornerBlocked(w, blocked) {
+  const n = Math.min(w.left.length, w.right.length);
+  for (let i = 0; i < n; i += 3) {
+    for (const t of [0.05, 0.5, 0.95]) {
+      if (blocked(w.right[i] + t * (w.left[i] - w.right[i]), w.right[i + 1] + t * (w.left[i + 1] - w.right[i + 1]))) return true;
+    }
+  }
+  return false;
+}
+
+/** Quads [x0, z0, x1, z1, x2, z2, x3, z3] of a ribbon, its edges paired as mesh.js pairs them. */
+function mkRibbonQuads(a, b, out) {
+  const na = a.length / 3;
+  const nb = b.length / 3;
+  const n = Math.max(na, nb);
+  for (let i = 0; i + 1 < n; i++) {
+    const i0 = 3 * Math.min(i, na - 1);
+    const i1 = 3 * Math.min(i + 1, na - 1);
+    const j0 = 3 * Math.min(i, nb - 1);
+    const j1 = 3 * Math.min(i + 1, nb - 1);
+    out.push([a[i0], a[i0 + 1], b[j0], b[j0 + 1], b[j1], b[j1 + 1], a[i1], a[i1 + 1]]);
+  }
+  return out;
+}
+
+/** Quads of a corner (mkKerbReturn's): its fill and its paved corner. */
+function mkCornerQuads(r) {
+  return mkRibbonQuads(r.walk.right, r.walk.left, mkRibbonQuads(r.fill.left, r.fill.right, []));
+}
+
+/** Points inside a corner's quads (a quarter, a half and three quarters across each), for overlap tests. */
+function mkCornerPoints(quads) {
+  const out = [];
+  for (const q of quads) {
+    // Middle of the edge on the arc's side (points 0, 3) and of the far edge (1, 2).
+    const ax = (q[0] + q[6]) / 2;
+    const az = (q[1] + q[7]) / 2;
+    const bx = (q[2] + q[4]) / 2;
+    const bz = (q[3] + q[5]) / 2;
+    for (const t of [0.25, 0.5, 0.75]) out.push(ax + t * (bx - ax), az + t * (bz - az));
+  }
+  return out;
+}
+
+function mkInQuad(q, x, z) {
+  let c = false;
+  for (let i = 0, j = 3; i < 4; j = i++) {
+    const xi = q[2 * i];
+    const zi = q[2 * i + 1];
+    const xj = q[2 * j];
+    const zj = q[2 * j + 1];
+    if ((zi > z) !== (zj > z) && x < ((xj - xi) * (z - zi)) / (zj - zi) + xi) c = !c;
+  }
+  return c;
+}
+
 /**
- * Kerb returns at every mouth of street st (mkPlanStreet's), radius R: the
- * mouth's gap runs from one corner's kS to the other's, the fills join the
- * street's pieces (marked corner: true) and the corners its walks, and its
- * sidewalks start at T2. A mouth whose corners do not both fit keeps its
- * square gap. Returns the number of corners added.
+ * Ground taken, on a grid of quads (mkRibbonQuads'): overlaps(qs, owner,
+ * other) is true when quads qs and quads an owner other than those two added
+ * cover the same ground; add(qs, owner) takes them in.
  */
-function mkStreetReturns(cor, st, R) {
+function mkCornerRegistry() {
+  const cell = 8;
+  const quads = new Map();
+  const points = new Map();
+  const put = (map, x, z, v) => {
+    const key = mkKey(Math.floor(x / cell), Math.floor(z / cell));
+    let list = map.get(key);
+    if (!list) map.set(key, (list = []));
+    list.push(v);
+  };
+  const cells = (q, fn) => {
+    let x0 = Infinity;
+    let x1 = -Infinity;
+    let z0 = Infinity;
+    let z1 = -Infinity;
+    for (let i = 0; i < 8; i += 2) {
+      x0 = Math.min(x0, q[i]);
+      x1 = Math.max(x1, q[i]);
+      z0 = Math.min(z0, q[i + 1]);
+      z1 = Math.max(z1, q[i + 1]);
+    }
+    for (let i = Math.floor(x0 / cell); i <= Math.floor(x1 / cell); i++) {
+      for (let j = Math.floor(z0 / cell); j <= Math.floor(z1 / cell); j++) fn(mkKey(i, j));
+    }
+  };
+  return {
+    overlaps(qs, owner, other) {
+      const ps = mkCornerPoints(qs);
+      const foreign = (e) => e.owner !== owner && e.owner !== other;
+      for (let i = 0; i < ps.length; i += 2) {
+        const list = quads.get(mkKey(Math.floor(ps[i] / cell), Math.floor(ps[i + 1] / cell)));
+        if (list && list.some((e) => foreign(e) && mkInQuad(e.q, ps[i], ps[i + 1]))) return true;
+      }
+      for (const q of qs) {
+        let hit = false;
+        cells(q, (key) => {
+          const list = points.get(key);
+          if (!hit && list) hit = list.some((e) => foreign(e) && mkInQuad(q, e.x, e.z));
+        });
+        if (hit) return true;
+      }
+      return false;
+    },
+    /** True when (x, z) lies in a quad of an owner other than `owner` and `other`. */
+    covers(x, z, owner, other) {
+      const list = quads.get(mkKey(Math.floor(x / cell), Math.floor(z / cell)));
+      return !!list && list.some((e) => e.owner !== owner && e.owner !== other && mkInQuad(e.q, x, z));
+    },
+    add(qs, owner) {
+      for (const q of qs) cells(q, (key) => {
+        let list = quads.get(key);
+        if (!list) quads.set(key, (list = []));
+        list.push({ q, owner });
+      });
+      const ps = mkCornerPoints(qs);
+      for (let i = 0; i < ps.length; i += 2) put(points, ps[i], ps[i + 1], { x: ps[i], z: ps[i + 1], owner });
+    },
+  };
+}
+
+/** Distance (m) from (x, z) to the polyline pts ([[x, z], ...]). */
+function mkOffLine(pts, x, z) {
+  let best = Infinity;
+  for (let j = 0; j + 1 < pts.length; j++) {
+    const ax = pts[j][0];
+    const az = pts[j][1];
+    const dx = pts[j + 1][0] - ax;
+    const dz = pts[j + 1][1] - az;
+    const l2 = dx * dx + dz * dz;
+    let u = l2 > 0 ? ((x - ax) * dx + (z - az) * dz) / l2 : 0;
+    u = u < 0 ? 0 : u > 1 ? 1 : u;
+    const d = Math.hypot(ax + u * dx - x, az + u * dz - z);
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+/** Point of the polyline pts at arc length s from its start (its end, past it). */
+function mkAlongLine(pts, s) {
+  let left = s;
+  for (let j = 0; j + 1 < pts.length; j++) {
+    const l = Math.hypot(pts[j + 1][0] - pts[j][0], pts[j + 1][1] - pts[j][1]);
+    if (l >= left && l > 0) {
+      const t = left / l;
+      return [pts[j][0] + t * (pts[j + 1][0] - pts[j][0]), pts[j][1] + t * (pts[j + 1][1] - pts[j][1])];
+    }
+    left -= l;
+  }
+  return pts[pts.length - 1];
+}
+
+/**
+ * Where a kerb return ends inside the road's pavement (a street leaving at a
+ * slant, on its obtuse side), its paved corner runs on along the street's
+ * edge beyond T2, one cross-section every MK_LIMITS.returnStep metres from the
+ * edge into the corner, as long as a sidewalk `walk` wide would not reach out
+ * of the pavement. Sets r.sx, r.sz (where the street's sidewalk is to start,
+ * on its edge) and r.snx, r.snz (the unit normal there, into the corner).
+ * False when the pavement's outer edge is not found.
+ */
+function mkExtendCorner(cor, r, side, walk) {
+  const R = Math.hypot(r.cx - r.x2, r.cz - r.z2) || 1;
+  const nx = (r.cx - r.x2) / R;
+  const nz = (r.cz - r.z2) / R;
+  r.sx = r.x2;
+  r.sz = r.z2;
+  r.snx = nx;
+  r.snz = nz;
+  // How far from (px, pz) into the corner the pavement reaches.
+  const exitAt = (px, pz) => {
+    const g = (t) => {
+      const near = mkNearest(cor, px + nx * t, pz + nz * t);
+      if (!near) return NaN;
+      return (near.side === side ? near.d - near.w : -near.d - near.w) - near.outer;
+    };
+    const g0 = g(0);
+    if (!(g0 === g0)) return NaN;
+    if (g0 >= 0) return 0;
+    const top = 12;
+    const gt = g(top);
+    if (!(gt > 0)) return NaN;
+    return mkSolve(g, 0, top, g0, gt);
+  };
+  let sk = exitAt(r.x2, r.z2);
+  if (!(sk === sk)) return false;
+  const wl = r.walk.left;
+  const wr = r.walk.right;
+  let v = wl[wl.length - 1];
+  for (let s = MK_LIMITS.returnStep; sk > walk + 1e-6; s += MK_LIMITS.returnStep) {
+    if (s > 20) return false;
+    const px = r.x2 + r.ux * s;
+    const pz = r.z2 + r.uz * s;
+    sk = exitAt(px, pz);
+    if (!(sk === sk)) return false;
+    const len = Math.max(sk, walk);
+    v += MK_LIMITS.returnStep;
+    wr.push(px, pz, v);
+    wl.push(px + nx * len, pz + nz * len, v);
+    r.sx = px;
+    r.sz = pz;
+  }
+  return true;
+}
+
+/** Angle (radians) a kerb return's arc turns through, from T1 to T2. */
+function mkReturnTurn(r) {
+  let a = Math.atan2(r.z2 - r.cz, r.x2 - r.cx) - Math.atan2(r.z1 - r.cz, r.x1 - r.cx);
+  if (a > Math.PI) a -= Math.PI * 2;
+  if (a < -Math.PI) a += Math.PI * 2;
+  return Math.abs(a);
+}
+
+/**
+ * Kerb returns at every mouth of street st (mkPlanStreet's). Each corner
+ * takes the first radius of `radii` (largest first) whose arc fits, whose
+ * paved corner stays off every other street's ribbons as drawn (`ribbons`,
+ * a mkCornerRegistry by street id; absent, its carriageway, `blocked(x, z)`),
+ * whose fill and paved corner stay off every other street's sidewalks
+ * (`walks`, a mkCornerRegistry of the plan's streets' sidewalks, by street
+ * id) and which covers no ground another mouth's corner covers (`taken`, a
+ * mkCornerRegistry shared by the plan's streets); a corner none fits stays
+ * square, counted in `square` by reason: `short` (the street's edges run
+ * under 4 m past the mouth), `arc` (no arc fits: the corner's centre is not
+ * found along the edge, as at the road's first node), `acute` (the arc would
+ * turn more than MK_LIMITS.returnTurn: the street meets the road at a sharp
+ * angle on that side, and the return would run far along both), `bent` (the
+ * street bends so near the road that T2 stays more than MK_LIMITS.returnFit
+ * off its edge, even on an edge line aimed at the edge's point as far out as
+ * T2), `blocked`
+ * (every arc that fits would reach onto another street or its sidewalk, as
+ * between two streets that leave the road side by side), `crowded` (every arc that fits
+ * would cover another mouth's corner). The kerb gap runs to a returned corner's kS, and as before (the
+ * edge's crossing and MK_LIMITS.gapPad) at a square one. The fills join the
+ * street's pieces (marked corner: true) and the corners its walks, and its
+ * sidewalks start at T2. A street without sidewalks of its own gets corners
+ * as wide as the road's pavement only (none where the road has none: the
+ * fill alone), and so does a corner that no sidewalk of the street's own
+ * joins (one another street cut back). A sidewalk is run on to a corner
+ * unless that would cross another street's ribbon (`ribbons`; absent,
+ * `blocked`). Every mouth goes into `mouths` with its returned corners
+ * ({ st, p, m, head, left, right }, left and right { kS, dir } or null), for
+ * mkSquareCorners. Returns the number of corners added.
+ */
+function mkStreetReturns(cor, st, radii, blocked, walks, taken, square, mouths, ribbons) {
   const L = MK_LIMITS;
   let added = 0;
-  const reach = R + L.sideWalk + 8;
+  const reach = radii[0] + L.sideWalk + 8;
+  const walkW = MK_STREET_WALKS[st.cls] ? L.sideWalk : 0;
   const fills = [];
   const corners = [];
+  const fail = (why, n) => {
+    square[why] = (square[why] || 0) + n;
+  };
   for (const p of st.pieces) {
     for (const m of p.mouths) {
       const head = m.end === 'head';
@@ -4675,7 +4947,12 @@ function mkStreetReturns(cor, st, R) {
       };
       const dl = dirOf(p.left, el);
       const dr = dirOf(p.right, er);
-      if (!dl || !dr) continue;
+      const rec = { st, p, m, head, left: null, right: null };
+      if (mouths) mouths.push(rec);
+      if (!dl || !dr) {
+        fail('short', 2);
+        continue;
+      }
       let dx = dl[0] + dr[0];
       let dz = dl[1] + dr[1];
       const dlen = Math.hypot(dx, dz) || 1;
@@ -4688,34 +4965,218 @@ function mkStreetReturns(cor, st, R) {
       nx -= along * dx;
       nz -= along * dz;
       const nlen = Math.hypot(nx, nz);
-      if (!(nlen > 1e-6)) continue;
+      if (!(nlen > 1e-6)) {
+        fail('short', 2);
+        continue;
+      }
       nx /= nlen;
       nz /= nlen;
-      const base = { dx, dz, side: m.side, radius: R, walk: L.sideWalk, overlap: L.mouthOverlap };
-      const rl = mkKerbReturn(cor, Object.assign({ ex: el[0], ez: el[1], nx, nz }, base));
-      const rr = mkKerbReturn(cor, Object.assign({ ex: er[0], ez: er[1], nx: -nx, nz: -nz }, base));
-      if (!rl || !rr) continue;
-      // The street's sidewalks start at T2 (walk side -1 is on the street's left).
+      const owner = st.id + ':' + m.end + ':' + m.side;
+      // Does a sidewalk of the street's own take over from the corner on walk
+      // side ws (-1: the street's left) at edge end e? Its end at this mouth
+      // lies within `reach` of e, not behind the mouth, on the mouth's side
+      // of the road. Without one (none, or one another street cut back), the
+      // corner runs on to the pavement's outer edge rather than stopping
+      // where a sidewalk walkW wide would take over, which would leave the
+      // pavement beyond S bare.
+      const joins = (ws, e) =>
+        walkW > 0 &&
+        st.walks.some((w) => {
+          if ((w.side < 0) !== (ws < 0)) return false;
+          const we = mkWalkEnd(w, head);
+          if (Math.hypot(we[0] - e[0], we[1] - e[1]) >= reach || (we[0] - e[0]) * dx + (we[1] - e[1]) * dz < -1) return false;
+          const near = mkNearest(cor, we[0], we[1]);
+          return !!near && near.side === m.side;
+        });
+      // Each edge as a polyline from its end on the carriageway.
+      const lineOf = (list) => {
+        const out = [];
+        for (let j = 0; j < list.length / 3; j++) out.push(pick(list, j));
+        return out;
+      };
+      const corner = (ex, ez, cnx, cnz, line, wW) => {
+        let why = 'arc';
+        for (const R of radii) {
+          const make = (ux, uz, vx, vz) => {
+            const r = mkKerbReturn(cor, { ex, ez, dx: ux, dz: uz, nx: vx, nz: vz, side: m.side, radius: R, walk: wW, overlap: L.mouthOverlap, refine: L.returnRefine });
+            if (r) {
+              r.ux = ux;
+              r.uz = uz;
+              r.vx = vx;
+              r.vz = vz;
+              if (!mkExtendCorner(cor, r, m.side, wW)) return null;
+            }
+            return r;
+          };
+          let r = make(dx, dz, cnx, cnz);
+          // T2 off the street's real edge (by more than 1 cm: the street bends
+          // near the road, or its two edges leave the road at different
+          // angles): aim the edge line at the edge's point as far from its end
+          // as T2 is, and try again.
+          if (r && mkOffLine(line, r.x2, r.z2) > 0.01) {
+            const q = mkAlongLine(line, Math.hypot(r.x2 - ex, r.z2 - ez));
+            const l = Math.hypot(q[0] - ex, q[1] - ez);
+            r = null;
+            if (l > 1e-6) {
+              const ux = (q[0] - ex) / l;
+              const uz = (q[1] - ez) / l;
+              const sg = -uz * cnx + ux * cnz < 0 ? -1 : 1;
+              r = make(ux, uz, -uz * sg, ux * sg);
+              if (r && mkOffLine(line, r.x2, r.z2) > L.returnFit) r = null;
+            }
+            if (!r) {
+              if (why === 'arc') why = 'bent';
+              continue;
+            }
+          }
+          if (!r) continue;
+          // The turn is the angle between road and street, whatever the radius.
+          if (mkReturnTurn(r) > (L.returnTurn * Math.PI) / 180) {
+            why = 'acute';
+            break;
+          }
+          // Another street as drawn (`ribbons`), or else its carriageway: a
+          // centre line's width flags corners beside a parallel carriageway
+          // that mkCutRibbon has cut back to the pavement's edge.
+          if (ribbons ? ribbons.overlaps(mkRibbonQuads(r.walk.right, r.walk.left, []), st.id) || mkCornerBlocked(r.walk, (x, z) => ribbons.covers(x, z, st.id)) : blocked && mkCornerBlocked(r.walk, blocked)) {
+            why = 'blocked';
+            continue;
+          }
+          const qs = mkCornerQuads(r);
+          if (walks && walks.overlaps(qs, st.id)) {
+            why = 'blocked';
+            continue;
+          }
+          if (taken && taken.overlaps(qs, owner)) {
+            if (why !== 'blocked') why = 'crowded';
+            continue;
+          }
+          if (taken) taken.add(qs, owner);
+          return r;
+        }
+        fail(why, 1);
+        return null;
+      };
+      const linel = lineOf(p.left);
+      const liner = lineOf(p.right);
+      const rl = corner(el[0], el[1], nx, nz, linel, joins(-1, el) ? walkW : 0);
+      const rr = corner(er[0], er[1], -nx, -nz, liner, joins(1, er) ? walkW : 0);
+      if (rl) rec.left = { kS: rl.kS, dir: rl.dir };
+      if (rr) rec.right = { kS: rr.kS, dir: rr.dir };
+      if (!rl && !rr) continue;
+      // The street's edge from its end to S becomes the corner's edge line
+      // where it strays from it by more than 1 mm (a street that bends, or an
+      // edge mkCutRibbon narrowed into the pavement), so the ribbon and the
+      // fill meet along one line, with no ground between them.
+      const straighten = (list, r, line) => {
+        const n = list.length / 3;
+        const ex = line[0][0];
+        const ez = line[0][1];
+        const sl = (r.sx - ex) * r.ux + (r.sz - ez) * r.uz;
+        let dev = mkOffLine(line, r.sx, r.sz);
+        let j = 1;
+        for (; j < n; j++) {
+          const q = line[j];
+          if ((q[0] - ex) * r.ux + (q[1] - ez) * r.uz >= sl) break;
+          dev = Math.max(dev, Math.abs((q[0] - ex) * r.vx + (q[1] - ez) * r.vz));
+        }
+        if (!(dev > 1e-3) || j >= n) return list;
+        const pts = [];
+        for (let i = 0; i < n; i++) pts.push([list[3 * i], list[3 * i + 1], list[3 * i + 2]]);
+        if (!head) pts.reverse();
+        const e = pts[0];
+        const ds = Math.hypot(r.sx - e[0], r.sz - e[1]);
+        const out = [e, [r.sx, r.sz, e[2] + (head ? ds : -ds)]].concat(pts.slice(j));
+        if (!head) out.reverse();
+        const flat = [];
+        for (const q of out) flat.push(q[0], q[1], q[2]);
+        return flat;
+      };
+      if (rl) p.left = straighten(p.left, rl, linel);
+      if (rr) p.right = straighten(p.right, rr, liner);
+      // The street's sidewalks start where the corner ends (S: T2, or where
+      // mkExtendCorner stopped; walk side -1 is on the street's left). A walk
+      // whose end at this mouth lies near the corner, on this side of the road
+      // (a street that crosses the road has walks on both) and at most
+      // MK_LIMITS.returnJoin beyond S's line has each edge cut at that line
+      // (a walk wholly short of it lies under the corner and is dropped), and
+      // an edge that stops short of the line run on to the corner's end
+      // section (as at a slant, where it stops at the pavement's outer edge),
+      // unless that would cross another street. Its edges may keep different
+      // numbers of points, as a cut ribbon's do (mesh.js pairs them).
       const clipped = [];
-      let ok = true;
       for (const w of st.walks) {
         const r = w.side < 0 ? rl : rr;
-        const clip = head ? mkClipStart : mkClipEnd;
-        const left = clip(w.left, r.x2, r.z2, dx, dz, reach);
-        const right = clip(w.right, r.x2, r.z2, dx, dz, reach);
-        if (!left || !right || left.length !== right.length) {
-          ok = false;
-          break;
+        const e = r ? mkWalkEnd(w, head) : null;
+        const ahead = r ? (e[0] - r.sx) * r.ux + (e[1] - r.sz) * r.uz : 0;
+        const near = r && ahead <= L.returnJoin && Math.hypot(e[0] - r.sx, e[1] - r.sz) < reach ? mkNearest(cor, e[0], e[1]) : null;
+        if (!near || near.side !== m.side) {
+          clipped.push(w);
+          continue;
         }
-        clipped.push({ side: w.side, left, right });
+        const clip = head ? mkClipStart : mkClipEnd;
+        const left = clip(w.left, r.sx, r.sz, r.ux, r.uz, Infinity);
+        const right = clip(w.right, r.sx, r.sz, r.ux, r.uz, Infinity);
+        if (!left || !right) continue;
+        // The street lies on the walk's right when the walk is on its left.
+        const inner = w.side < 0 ? right : left;
+        const outer = w.side < 0 ? left : right;
+        // Where mkCutRibbon narrowed the inner edge to the pavement's outer
+        // edge, its last points lie off the street's edge: it runs on to S
+        // from its last point on that edge instead.
+        while (inner.length > 6) {
+          const i = head ? 0 : inner.length - 3;
+          const e = mkEdgeMargin(cor, inner[i], inner[i + 1]);
+          if (!e.near || Math.abs(e.m - e.near.outer) >= 1e-3) break;
+          if (head) inner.splice(0, 3);
+          else inner.splice(inner.length - 3, 3);
+        }
+        const endOf = (list) => (head ? [list[0], list[1]] : [list[list.length - 3], list[list.length - 2]]);
+        const fi = endOf(inner);
+        const fo = endOf(outer);
+        const si = [r.sx, r.sz];
+        const so = [r.sx + r.snx * walkW, r.sz + r.snz * walkW];
+        const lead = (list, p, from) => {
+          if (Math.hypot(p[0] - from[0], p[1] - from[1]) < 0.05) return;
+          if (head) list.unshift(p[0], p[1], list[2] - Math.hypot(p[0] - list[0], p[1] - list[1]));
+          else list.push(p[0], p[1], list[list.length - 1] + Math.hypot(p[0] - list[list.length - 3], p[1] - list[list.length - 2]));
+        };
+        // Another street as drawn (`ribbons`), or else its carriageway.
+        const lq = [si[0], si[1], fi[0], fi[1], fo[0], fo[1], so[0], so[1]];
+        let cross = false;
+        if (ribbons) cross = ribbons.overlaps([lq], st.id);
+        else {
+          const pts = mkCornerPoints([lq]);
+          for (let i = 0; i < pts.length && blocked && !cross; i += 2) cross = blocked(pts[i], pts[i + 1]);
+        }
+        if (!cross) {
+          lead(inner, si, fi);
+          lead(outer, so, fo);
+        }
+        if (left.length >= 6 && right.length >= 6) clipped.push({ side: w.side, left, right });
       }
-      if (!ok) continue;
       st.walks = clipped;
-      m.k0 = Math.min(rl.kS, rr.kS);
-      m.k1 = Math.max(rl.kS, rr.kS);
+      // The gap ends at each returned corner's kS, on the side its corner lies.
+      if (rl && rr) {
+        m.k0 = Math.min(rl.kS, rr.kS);
+        m.k1 = Math.max(rl.kS, rr.kS);
+      } else {
+        const r = rl || rr;
+        if (r.dir > 0) m.k1 = r.kS;
+        else m.k0 = r.kS;
+        if (m.k1 < m.k0) {
+          const t = m.k0;
+          m.k0 = m.k1;
+          m.k1 = t;
+        }
+      }
       for (const r of [rl, rr]) {
+        if (!r) continue;
         fills.push({ left: r.fill.left, right: r.fill.right, mouths: [], corner: true });
-        corners.push(r.walk);
+        // A corner with no paving (no pavement, no sidewalk) is the fill alone.
+        let wide = false;
+        for (let i = 0; i < r.walk.left.length && !wide; i += 3) wide = Math.hypot(r.walk.left[i] - r.walk.right[i], r.walk.left[i + 1] - r.walk.right[i + 1]) > 0.05;
+        if (wide) corners.push(r.walk);
         added += 1;
       }
     }
@@ -4723,6 +5184,287 @@ function mkStreetReturns(cor, st, R) {
   for (const f of fills) st.pieces.push(f);
   for (const w of corners) st.walks.push(w);
   return added;
+}
+
+// --- square corners -------------------------------------------------------------
+//
+// A corner that gets no kerb return keeps the street's square edge, but the
+// road's pavement is paved up to it all the same. The kerb kit stops at the
+// first road sample beyond the street's edge (as it stops at a return's kS),
+// and a paved piece fills the pavement between that sample and the edge,
+// with its kerb face along the edge and the kerb line. Where another mouth's
+// corner lies before that sample, the piece runs to it instead: to a return's
+// kS, or, between two square corners, from one street's edge to the other's.
+
+/**
+ * The chord of a street's edge across the road's pavement at a mouth. list:
+ * an edge of the street's ribbon (its end E on the carriageway, first at a
+ * head, last at a tail); side: the road side. The edge counts as straight
+ * from E to its first point Q beyond the pavement (mkCutRibbon may have
+ * narrowed the points between to the pavement's outer edge). Returns null
+ * when no such point lies within MK_LIMITS.squareReach of E, { open: true }
+ * where the road has no pavement there, else { A, B, kA, kB, outer, dev, q }:
+ * A on the kerb line, B on the pavement's outer edge, outer the pavement's
+ * width (NaN when it changes between A and B), q the index of Q counted from
+ * E, dev the farthest a point between E and Q lies off the chord (of those
+ * not narrowed).
+ */
+function mkSquareChord(cor, list, head, side) {
+  const L = MK_LIMITS;
+  const n = list.length / 3;
+  const pt = (j) => {
+    const i = head ? j : n - 1 - j;
+    return [list[3 * i], list[3 * i + 1]];
+  };
+  const E = pt(0);
+  let q = -1;
+  for (let j = 1; j < n; j++) {
+    const P = pt(j);
+    if (Math.hypot(P[0] - E[0], P[1] - E[1]) > L.squareReach) break;
+    const e = mkEdgeMargin(cor, P[0], P[1]);
+    if (!e.near || e.near.side !== side) break;
+    if (e.m >= e.near.outer + 1e-3) {
+      q = j;
+      break;
+    }
+  }
+  if (q < 0) return null;
+  const Q = pt(q);
+  const dx = Q[0] - E[0];
+  const dz = Q[1] - E[1];
+  const at = (t) => mkEdgeMargin(cor, E[0] + t * dx, E[1] + t * dz);
+  const solve = (fn, a, b) => {
+    const fa = fn(a);
+    const fb = fn(b);
+    if (!(fa < 0) || !(fb >= 0)) return NaN;
+    return fb === 0 ? b : mkSolve(fn, a, b, fa, fb);
+  };
+  const tA = solve((t) => {
+    const e = at(t);
+    return e.near ? e.m : NaN;
+  }, 0, 1);
+  if (!(tA === tA)) return null;
+  const nA = at(tA).near;
+  if (!(nA.outer > 0)) return { open: true };
+  const tB = solve((t) => {
+    const e = at(t);
+    return e.near ? e.m - e.near.outer : NaN;
+  }, tA, 1);
+  if (!(tB === tB)) return null;
+  const nB = at(tB).near;
+  let dev = 0;
+  for (let j = 1; j < q; j++) {
+    const P = pt(j);
+    const e = mkEdgeMargin(cor, P[0], P[1]);
+    if (e.near && Math.abs(e.m - e.near.outer) < 1e-3) continue;
+    const l = Math.hypot(dx, dz) || 1;
+    dev = Math.max(dev, Math.abs(((P[0] - E[0]) * dz - (P[1] - E[1]) * dx) / l));
+  }
+  return {
+    A: [E[0] + tA * dx, E[1] + tA * dz],
+    B: [E[0] + tB * dx, E[1] + tB * dz],
+    kA: nA.k,
+    kB: nB.k,
+    outer: nA.outer === nB.outer ? nA.outer : NaN,
+    dev,
+    q,
+  };
+}
+
+/** Edge list with its points between E and Q (mkSquareChord's) replaced by A and B, on the chord. */
+function mkSetChord(list, head, ch) {
+  const n = list.length / 3;
+  const pts = [];
+  for (let i = 0; i < n; i++) pts.push([list[3 * i], list[3 * i + 1], list[3 * i + 2]]);
+  if (!head) pts.reverse();
+  const e = pts[0];
+  const out = [e];
+  for (const P of [ch.A, ch.B]) {
+    const last = out[out.length - 1];
+    if (Math.hypot(P[0] - last[0], P[1] - last[1]) < 1e-6) continue;
+    const ds = Math.hypot(P[0] - e[0], P[1] - e[1]);
+    out.push([P[0], P[1], e[2] + (head ? ds : -ds)]);
+  }
+  const rest = pts.slice(ch.q);
+  if (rest.length && Math.hypot(rest[0][0] - out[out.length - 1][0], rest[0][1] - out[out.length - 1][1]) < 1e-6) out.pop();
+  const all = out.concat(rest);
+  if (!head) all.reverse();
+  const flat = [];
+  for (const P of all) flat.push(P[0], P[1], P[2]);
+  return flat;
+}
+
+/**
+ * Pave the square corners of the plan's mouths (mkStreetReturns' records):
+ * on a road with a pavement, each corner without a return gets a paved piece
+ * from its street's edge to the kit's end (the first road sample beyond the
+ * edge), to a facing return's kS, or to a facing square corner's edge (one
+ * piece for both); the street's edge is straightened to its chord across the
+ * pavement, and the mouth's gap ends at that sample. A piece is a walk
+ * (side -1, corner: true, square: true): its right edge, the kerb face, runs
+ * up the street's edge, along the kerb line and (between two streets) up the
+ * other street's edge; its left edge is one point on the pavement's outer
+ * edge, repeated, so it is a fan of triangles from there; caps: a skirt across
+ * each end that does not meet the kit. A corner that stays unpaved is counted
+ * in `unpaved` by reason: `open` (the road has no pavement there, so
+ * nothing to pave), `end` (the street meets the road beside the
+ * corridor's first or last node), `reach` (its edge does not leave the pavement
+ * within MK_LIMITS.squareReach), `bent` (the edge strays more than
+ * MK_LIMITS.squareBend from its chord), `zone` (the pavement changes width
+ * under the piece), `blocked` (the piece would reach onto another street's
+ * ribbon or sidewalk: `ribbons` and `walks`, mkCornerRegistry's of the
+ * streets as drawn, by street id) or `crowded` (onto another corner).
+ * Returns the number of corners paved.
+ */
+function mkSquareCorners(cor, mouths, ribbons, walks, taken, unpaved) {
+  const L = MK_LIMITS;
+  const S = L.samples;
+  const fail = (why, n) => {
+    unpaved[why] = (unpaved[why] || 0) + (n || 1);
+  };
+  const bySide = new Map([[-1, []], [1, []]]);
+  for (const rec of mouths) {
+    const { p, m, head } = rec;
+    const endK = {};
+    for (const key of ['left', 'right']) {
+      const list = p[key];
+      const i = head ? 0 : list.length / 3 - 1;
+      const near = mkNearest(cor, list[3 * i], list[3 * i + 1]);
+      endK[key] = near ? near.k : NaN;
+    }
+    if (!(endK.left === endK.left) || !(endK.right === endK.right) || endK.left === endK.right) {
+      // Both edges end beside the corridor's first or last node (or out of its reach).
+      for (const key of ['left', 'right']) if (!rec[key]) fail('end');
+      continue;
+    }
+    for (const key of ['left', 'right']) {
+      const other = key === 'left' ? 'right' : 'left';
+      const e = { rec, key, side: m.side, dir: endK[key] > endK[other] ? 1 : -1, kind: 'ret', done: false };
+      if (rec[key]) {
+        e.kS = rec[key].kS;
+      } else {
+        const ch = mkSquareChord(cor, p[key], head, m.side);
+        if (!ch) {
+          e.kind = 'none';
+          fail('reach');
+        } else if (ch.open) {
+          e.kind = 'open';
+          fail('open');
+        } else {
+          e.kind = 'sq';
+          e.ch = ch;
+          // The chord's end farthest from the street, and the first sample beyond it:
+          // the kit's segment ends on that sample's normal line, and outside a bend
+          // every point of a wedge there has the sample as its nearest road point,
+          // so step on while A or B lies past that line.
+          e.c = e.dir > 0 ? Math.max(ch.kA, ch.kB) : Math.min(ch.kA, ch.kB);
+          let j = e.dir > 0 ? Math.ceil(e.c * S - 1e-6) : Math.floor(e.c * S + 1e-6);
+          const past = (P) => e.dir * ((P[0] - cor.sx[j]) * cor.snz[j] - (P[1] - cor.sz[j]) * cor.snx[j]) > 1e-9;
+          while (j > 0 && j < cor.samples - 1 && (past(ch.A) || past(ch.B))) j += e.dir;
+          e.s = j / S;
+        }
+      }
+      bySide.get(m.side).push(e);
+    }
+  }
+  let paved = 0;
+  const kerbAt = (k, side, off) => {
+    const q = mkKerbPoint(cor, k, side, off);
+    return [q.x, q.z];
+  };
+  for (const [side, list] of bySide) {
+    for (const e of list) {
+      if (e.kind !== 'sq' || e.done) continue;
+      const d = e.dir;
+      const ch = e.ch;
+      // The nearest corner of another mouth that faces this one, up to e.s.
+      let f = null;
+      let fb = 0;
+      let best = Infinity;
+      for (const g of list) {
+        if (g.rec === e.rec || g.dir !== -d || (g.kind !== 'ret' && g.kind !== 'sq')) continue;
+        const b = g.kind === 'ret' ? g.kS : g.c;
+        const ahead = d * (b - e.c);
+        if (ahead < -0.05 || d * (b - e.s) > 1e-6) continue;
+        if (ahead < best) {
+          best = ahead;
+          f = g;
+          fb = b;
+        }
+      }
+      const two = f && f.kind === 'sq' && !f.done ? f : null;
+      if (f && f.kind === 'sq' && f.done) {
+        fail('crowded');
+        continue;
+      }
+      if (!(ch.outer > 0) || (two && !(two.ch.outer === ch.outer))) {
+        fail('zone', two ? 2 : 1);
+        continue;
+      }
+      if (ch.dev > L.squareBend || (two && two.ch.dev > L.squareBend)) {
+        fail('bent', two ? 2 : 1);
+        continue;
+      }
+      const kEnd = f && !two ? fb : e.s;
+      const kA2 = two ? two.ch.kA : kEnd;
+      const kB2 = two ? two.ch.kB : kEnd;
+      // The two chords must not cross.
+      if (two && (d * (kA2 - ch.kA) < 0.01 || d * (kB2 - ch.kB) < 0.01)) {
+        fail('crowded', 2);
+        continue;
+      }
+      if (Math.floor(Math.min(ch.kA, ch.kB, kA2, kB2)) !== Math.floor(Math.max(ch.kA, ch.kB, kA2, kB2) - 1e-9) && cor.outer[Math.floor(Math.min(ch.kA, ch.kB, kA2, kB2))] !== cor.outer[Math.floor(Math.max(ch.kA, ch.kB, kA2, kB2) - 1e-9)]) {
+        fail('zone', two ? 2 : 1);
+        continue;
+      }
+      // The kerb face: up the edge (from B to A), along the kerb line, and up the other edge.
+      const inner = [ch.B, ch.A];
+      for (let j = d > 0 ? Math.floor(ch.kA * S + 1e-6) + 1 : Math.ceil(ch.kA * S - 1e-6) - 1; d * (j / S - kA2) < -1e-6; j += d) inner.push(kerbAt(j / S, side, 0));
+      if (two) inner.push(two.ch.A, two.ch.B);
+      else inner.push(kerbAt(kEnd, side, 0));
+      const apex = two ? kerbAt((ch.kB + kB2) / 2, side, ch.outer) : kerbAt(kEnd, side, ch.outer);
+      const right = [];
+      const left = [];
+      let v = 0;
+      for (let i = 0; i < inner.length; i++) {
+        if (i > 0) v += Math.hypot(inner[i][0] - inner[i - 1][0], inner[i][1] - inner[i - 1][1]);
+        right.push(inner[i][0], inner[i][1], v);
+        left.push(apex[0], apex[1], 0);
+      }
+      const walk = { side: -1, left, right, corner: true, square: true, caps: two ? ['skirt', 'skirt'] : ['skirt', null] };
+      // Nothing to pave where the edge lies on the sample itself.
+      let area = 0;
+      for (let i = 0; i + 1 < inner.length; i++) area += (inner[i][0] - apex[0]) * (inner[i + 1][1] - apex[1]) - (inner[i + 1][0] - apex[0]) * (inner[i][1] - apex[1]);
+      const st = e.rec.st;
+      const st2 = two ? two.rec.st : null;
+      const qs = mkRibbonQuads(right, left, []);
+      const owner = st.id + ':' + e.rec.m.end + ':' + e.rec.m.side;
+      const owner2 = two ? two.rec.st.id + ':' + two.rec.m.end + ':' + two.rec.m.side : null;
+      if (Math.abs(area) / 2 > 0.01) {
+        const other = st2 ? st2.id : null;
+        if (ribbons.overlaps(qs, st.id, other) || (walks && walks.overlaps(qs, st.id, other))) {
+          fail('blocked', two ? 2 : 1);
+          continue;
+        }
+        if (taken && taken.overlaps(qs, owner, owner2)) {
+          fail('crowded', two ? 2 : 1);
+          continue;
+        }
+        if (taken) taken.add(qs, owner);
+        st.walks.push(walk);
+      }
+      // Straighten the edges to their chords, and end the gaps on the samples.
+      for (const g of two ? [e, two] : [e]) {
+        g.done = true;
+        g.rec.p[g.key] = mkSetChord(g.rec.p[g.key], g.rec.head, g.ch);
+        const m = g.rec.m;
+        if (g.dir > 0) m.k1 = g === e ? kEnd : g.s;
+        else m.k0 = g === e ? kEnd : g.s;
+        paved += 1;
+      }
+    }
+  }
+  return paved;
 }
 
 // --- the plan ---------------------------------------------------------------------
@@ -4733,7 +5475,12 @@ function mkStreetReturns(cor, st, R) {
  *
  * opts: { skipEdges: Set or array of edge ids the road follows, chunkNodes,
  * kerbReturn: radius (m) of kerb returns at the mouths (mkKerbReturn; absent
- * or 0, square gaps, as map worlds have; stats.returns counts the corners) }
+ * or 0, square gaps), kerbReturnMin: the smallest radius a corner steps down
+ * to, by MK_LIMITS.returnLadder (absent, kerbReturn only) }; with kerbReturn,
+ * stats.returns counts the corners and stats.square the square ones by reason
+ * (mkStreetReturns), stats.paved the square corners paved and stats.unpaved
+ * those left unpaved by reason (mkSquareCorners); each square corner is
+ * either paved or counted in stats.unpaved.
  * Returns { version, buildings, streets, gaps: { left: [[k0, k1]], right },
  * chunks: Map(c -> { buildings: [index], streets: [index], k1 }), chunkNodes,
  * dropped, stats }. Buildings and streets carry k (nearest node), k0 and k1
@@ -4757,12 +5504,42 @@ function mkPlanMap(world, cor, opts) {
   }
   const onStreet = mkStreetGrid(cands);
   const R = typeof o.kerbReturn === 'number' && o.kerbReturn > 0 ? o.kerbReturn : 0;
-  if (R) stats.returns = 0;
+  const radii = [];
+  const taken = R ? mkCornerRegistry() : null;
+  if (R) {
+    stats.returns = 0;
+    stats.square = {};
+    // Radii tried at each corner: R, then down by MK_LIMITS.returnLadder to kerbReturnMin.
+    const rMin = typeof o.kerbReturnMin === 'number' && o.kerbReturnMin > 0 && o.kerbReturnMin < R ? o.kerbReturnMin : R;
+    for (let r = R; r >= rMin - 1e-9; r -= MK_LIMITS.returnLadder) radii.push(Math.round(r * 1000) / 1000);
+  }
+  const planned = [];
   for (const cand of cands) {
     const st = mkPlanStreet(cor, cand, onStreet, stats);
-    if (!st) continue;
-    if (R) stats.returns += mkStreetReturns(cor, st, R);
+    if (st) planned.push([cand, st]);
+  }
+  // Every street's sidewalks, before any return cuts them, for the returns to
+  // keep off, and its ribbons, for the square corners.
+  let walks = null;
+  let ribbons = null;
+  if (R) {
+    walks = mkCornerRegistry();
+    ribbons = mkCornerRegistry();
+    for (const [, st] of planned) {
+      for (const w of st.walks) walks.add(mkRibbonQuads(w.left, w.right, []), st.id);
+      for (const p of st.pieces) ribbons.add(mkRibbonQuads(p.left, p.right, []), st.id);
+    }
+  }
+  const mouths = [];
+  for (const [cand, st] of planned) {
+    if (R) stats.returns += mkStreetReturns(cor, st, radii, (x, z) => onStreet(x, z, cand), walks, taken, stats.square, mouths, ribbons);
     streets.push(st);
+  }
+  if (R) {
+    stats.unpaved = {};
+    stats.paved = mkSquareCorners(cor, mouths, ribbons, walks, taken, stats.unpaved);
+  }
+  for (const st of streets) {
     stats.pieces += st.pieces.length;
     stats.walks += st.walks.length;
   }
@@ -5296,6 +6073,8 @@ function mkPairs(left, right) {
 
 /**
  * Append one street to `road` (engine road material): every piece's ribbon.
+ * A kerb return's fill (a piece marked corner: true) is plain, whatever the
+ * street: its v runs round the arc, not along the street's lanes.
  * heightAt(x, z) gives the surface height there (m). Returns triangles added.
  */
 function mkStreetArrays(road, st, heightAt, opts) {
@@ -5309,6 +6088,8 @@ function mkStreetArrays(road, st, heightAt, opts) {
     lp = [st.hw, total, st.oneway ? -1 : 0];
   }
   for (const p of st.pieces) {
+    const marked = st.marked && !p.corner;
+    const lq = marked ? lp : MK_PLAIN;
     const pairs = mkPairs(p.left, p.right);
     const base = road.positions.length / 3;
     for (const q of pairs) {
@@ -5319,9 +6100,9 @@ function mkStreetArrays(road, st, heightAt, opts) {
       // 16 v per 100 m, as the engine's ribbon (its dashes repeat every 2 v).
       const vl = q[2] * 0.16;
       const vr = q[5] * 0.16;
-      if (st.marked) road.uvs.push(0, vl, 1, vr);
+      if (marked) road.uvs.push(0, vl, 1, vr);
       else road.uvs.push(0.3, vl, 0.4, vr);
-      road.lanes.push(lp[0], lp[1], lp[2], lp[0], lp[1], lp[2]);
+      road.lanes.push(lq[0], lq[1], lq[2], lq[0], lq[1], lq[2]);
     }
     for (let i = 0; i + 1 < pairs.length; i++) {
       const a = base + 2 * i;
@@ -5388,11 +6169,19 @@ function mkWalkArrays(out, st, heightAt, opts, kerb) {
         const bx = right ? b.rx : b.lx;
         const bz = right ? b.rz : b.lz;
         const by = right ? b.ry : b.ly;
-        // Normal: away from the walk's other edge.
+        // Normal: away from the walk's other edge (a square corner's piece:
+        // across the face, which turns round its corners).
         const cx = right ? a.lx : a.rx;
         const cz = right ? a.lz : a.rz;
         let nx = ax - cx;
         let nz = az - cz;
+        if (w.square) {
+          const px = bz - az;
+          const pz = ax - bx;
+          const sg = px * nx + pz * nz < 0 ? -1 : 1;
+          nx = px * sg;
+          nz = pz * sg;
+        }
         const l = Math.hypot(nx, nz) || 1;
         const n = [nx / l, 0, nz / l];
         const colour = inner ? MK_COLOURS.kerb : MK_COLOURS.skirt;
@@ -5403,6 +6192,29 @@ function mkWalkArrays(out, st, heightAt, opts, kerb) {
         const s3 = mkVert(out, ax, ay + h, az, n, colour, 0.5, vm);
         mkWalkQuad(out, s0, s1, s2, s3, n);
       }
+    }
+    // Caps (a square corner's piece): a face across the first or last
+    // section, away from the next one ('skirt' or 'kerb').
+    const caps = Array.isArray(w.caps) ? w.caps : [];
+    for (const [at, next, kind] of [[0, 1, caps[0]], [P.length - 1, P.length - 2, caps[1]]]) {
+      if (kind !== 'skirt' && kind !== 'kerb') continue;
+      const a = P[at];
+      const b = P[next];
+      let nx = a.rz - a.lz;
+      let nz = a.lx - a.rx;
+      if (nx * ((a.lx + a.rx - b.lx - b.rx) / 2) + nz * ((a.lz + a.rz - b.lz - b.rz) / 2) < 0) {
+        nx = -nx;
+        nz = -nz;
+      }
+      const l = Math.hypot(nx, nz) || 1;
+      const n = [nx / l, 0, nz / l];
+      const colour = kind === 'kerb' ? MK_COLOURS.kerb : MK_COLOURS.skirt;
+      const foot = kind === 'kerb' ? -0.02 : -0.3;
+      const s0 = mkVert(out, a.lx, a.ly + foot, a.lz, n, colour, 0.5, vm);
+      const s1 = mkVert(out, a.rx, a.ry + foot, a.rz, n, colour, 0.5, vm);
+      const s2 = mkVert(out, a.rx, a.ry + h, a.rz, n, colour, 0.5, vm);
+      const s3 = mkVert(out, a.lx, a.ly + h, a.lz, n, colour, 0.5, vm);
+      mkWalkQuad(out, s0, s1, s2, s3, n);
     }
   }
   return (out.indices.length - tri0) / 3;
@@ -9658,8 +10470,11 @@ function scAtlasTextures(THREE, sceneRoot, like) {
 // half-widths and the street kit's pavement of every node's decoration zone.
 // The plan (mkPlanMap) keeps, shrinks or drops each building by the clearance
 // rule, cuts the side streets where they meet the road, finds their junction
-// mouths and the kerb gaps they need, and sorts everything into chunks of
-// SC_MAP_CHUNK nodes, which the map layer (build-buildings.js) streams.
+// mouths and the kerb gaps they need, rounds the mouths' corners with kerb
+// returns (SC_MAP_RETURN, down to SC_MAP_RETURN_MIN where the larger arcs do
+// not fit; a corner none fits stays square, its pavement paved up to the
+// street's edge where it can be) and sorts everything into chunks
+// of SC_MAP_CHUNK nodes, which the map layer (build-buildings.js) streams.
 //
 // The corridor runs on past the end of the route, straight, until it has
 // left the pack's data by SC_MAP_REACH metres, so the run-out is cleared like
@@ -9678,6 +10493,13 @@ const SC_MAP_CHUNK = 16;
 const SC_MAP_REACH = Math.max(MK_LIMITS.buildingRange, MK_LIMITS.streetRange) + 50;
 /** Run-out nodes the plan follows at most (100 km would be absurd; 20 km is plenty). */
 const SC_MAP_RUNOUT_MAX = 2000;
+/**
+ * Kerb return radius (m) at the side streets' mouths, and the smallest the
+ * plan steps down to (by MK_LIMITS.returnLadder) where a larger arc would
+ * reach another street, its sidewalk or another corner (worlds-plan V.10).
+ */
+const SC_MAP_RETURN = 6;
+const SC_MAP_RETURN_MIN = 2.5;
 
 function scNow() {
   return typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
@@ -9754,7 +10576,7 @@ function createMapSource(rt) {
     stop: (k, x, z) => k > routeEnd && outside(x, z),
   });
   const skip = new Set((rt.edges || []).map((e) => e.id));
-  const plan = mkPlanMap(rt.pack, cor, { skipEdges: skip, chunkNodes: SC_MAP_CHUNK });
+  const plan = mkPlanMap(rt.pack, cor, { skipEdges: skip, chunkNodes: SC_MAP_CHUNK, kerbReturn: SC_MAP_RETURN, kerbReturnMin: SC_MAP_RETURN_MIN });
   const ms = Math.round((scNow() - t0) * 10) / 10;
   let cMin = Infinity;
   let cMax = -Infinity;
@@ -9811,6 +10633,14 @@ function createMapSource(rt) {
         buildings: { near: s.near, kept: s.kept, shrunk: s.shrunk, dropped: s.dropped, droppedCourtyard: s.droppedCourtyard },
         streets: { streets: s.streets, pieces: s.pieces, walks: s.walks, mouths: s.mouths },
         gaps: { left: plan.gaps.left.length, right: plan.gaps.right.length },
+        returns: {
+          corners: s.returns || 0,
+          square: Object.assign({}, s.square || {}),
+          paved: s.paved || 0,
+          unpaved: Object.assign({}, s.unpaved || {}),
+          radius: SC_MAP_RETURN,
+          radiusMin: SC_MAP_RETURN_MIN,
+        },
         violations: s.violations,
       };
     },

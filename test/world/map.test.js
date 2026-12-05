@@ -352,11 +352,21 @@ test('the map scenery is planned once the chain checks out: buildings clear the 
   const s = host(WR.scenery.state());
   assert.equal(s.violations, 0);
   const m = s.map;
-  assert.equal(m.version, 1);
+  assert.equal(m.version, 3);
   assert.equal(m.violations, 0);
   assert.deepEqual(m.buildings, { near: 774, kept: 768, shrunk: 0, dropped: 6, droppedCourtyard: 0 });
-  assert.deepEqual(m.streets, { streets: 319, pieces: 324, walks: 274, mouths: 66 });
-  assert.deepEqual(m.gaps, { left: 37, right: 23 });
+  assert.deepEqual(m.streets, { streets: 319, pieces: 402, walks: 354, mouths: 66 });
+  assert.deepEqual(m.gaps, { left: 36, right: 21 });
+  // Kerb returns at the mouths and paved square corners (worlds-plan V.10,
+  // V.11), as mapkit.test.js plans them.
+  assert.deepEqual(m.returns, {
+    corners: 78,
+    square: { bent: 11, acute: 10, blocked: 26, arc: 3, short: 4 },
+    paved: 13,
+    unpaved: { open: 39, reach: 1, end: 1 },
+    radius: 6,
+    radiusMin: 2.5,
+  });
   assert.equal(m.chunkNodes, 16);
   assert.equal(m.chunks, 22);
   assert.ok(m.corridorNodes > CORRIDOR.routeEndNode, 'the plan follows the run-out off the map');

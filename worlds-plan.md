@@ -461,7 +461,7 @@ WP12-WP13 are pure Node work and can run in parallel with WP3-WP10.
 | Synthetic chunk | 1,024 nodes, 16 chunks kept (LRU) | `CORRIDOR_CHUNK_NODES`, WP9 |
 | Highway features | First overpass at node 60-110, then every 120-250 nodes; a gantry per carriageway between two overpasses with chance 0.7 / 0.5, at least 15 nodes from both; a noise wall per side with chance 0.35, 30-110 nodes long | `HIGHWAY_FEATURE_RULES`, WP10 (M.1) |
 | Highway scenery range | 20-node chunks, 12 nodes behind to 88 ahead, 1 build per pass | `SC_HIGHWAY_LAYOUT`, WP10 |
-| Map scenery plan | Clearance `w + kitOuter + 0.3 m`, cut ≤ 2.5 m, else drop (also below 12 m² or 30 % of the footprint); buildings within 150 m, streets within 120 m; junction mouths 0.6 m onto the carriageway; side-street sidewalks 2 m | `MK_LIMITS`, `MK_PLAN_VERSION` 1, WP16 (S.2) |
+| Map scenery plan | Clearance `w + kitOuter + 0.3 m`, cut ≤ 2.5 m, else drop (also below 12 m² or 30 % of the footprint); buildings within 150 m, streets within 120 m; junction mouths 0.6 m onto the carriageway; side-street sidewalks 2 m; kerb returns from 6 m down to 2.5 m in 0.5 m steps, none turning more than 120°, T2 at most 0.1 m off the street's edge; a square corner paved where the street's edge leaves the pavement within 15 m and strays at most 0.5 m from its chord | `MK_LIMITS`, `SC_MAP_RETURN`, `SC_MAP_RETURN_MIN`, `MK_PLAN_VERSION` 3, WP16 (S.2), V.10, V.11 |
 | Map scenery range | 16-node chunks, 80 nodes ahead to 16 behind; 2 ms of work per frame while driving, 40 ms while the game loads | `SC_MAP_CHUNK`, `SC_MAP_LAYOUT`, `SC_MAP_BUDGET_MS`, `SC_MAP_WARM_MS`, WP16 (S.3) |
 | Map lighting | Wall colours × 2 by day, faded to × 1 at night; windows lit below sun 0.35, fully at 0.05 (emissive 0.9) | `MK_WALL_GAIN`, `SC_SUN_DAY`, `SC_SUN_NIGHT`, `SC_GLOW_MAX`, WP16 (S.4) |
 | Autopilot at a limit | Straight-road target raised to `min(1.1·vmax, 0.95·topSpeed)`; throttle fades over the last 2 % below a binding limit (native: 20 % of its target) | `WR_cruiseTop`, `WR_VMAX_HOLD`, WP10 (M.1) |
@@ -1861,7 +1861,7 @@ WP16 adds the city to the map world. The pack's buildings and side streets now s
 
 - **Why a replay.** WP15 showed the live road equals the corridor replayed from its pose (R.3). The plan therefore works on the replay, before the engine has built a node. It knows the whole road up front and does not depend on how far the engine has generated.
 - **Clearance.** A footprint must keep `w + kitOuter + 0.3 m` from the road. `w` is the stamped half-width and `kitOuter` the kerb kit's pavement (0 where the engine keeps its own verge). A footprint that comes closer is cut along the road's normal at its worst point, up to four times as the road curves. If the cut is deeper than 2.5 m, the rest is under 12 m² or under 30 % of the footprint, or the cut reaches a courtyard, the building is dropped. A cut building gets a flat roof. `violations` counts kept footprints that still come closer (by an independent `mkClearance`).
-- **Side streets.** Every network edge the route does not follow, within 120 m, is drawn as a ribbon along its OSM geometry. Where a street reaches the carriageway its ribbon runs 0.6 m onto the road, over the edge line: that is the junction patch. The kerb and sidewalk on that side get a gap the street's width plus 1 m each way. A street that reaches the pavement but not the carriageway is cut at the pavement's outer edge. A street that crosses the road gets a mouth on each side. Bridges and tunnels are not told apart yet (§4.7: the world is flat). Streets of the classes primary to living street that meet a kerbed road get 2 m sidewalks of their own, cut where they cross another street; service roads get none. Tertiary and larger streets keep lane markings if they are one-way or have as many lanes each way; other ribbons are plain asphalt.
+- **Side streets.** Every network edge the route does not follow, within 120 m, is drawn as a ribbon along its OSM geometry. Where a street reaches the carriageway its ribbon runs 0.6 m onto the road, over the edge line: that is the junction patch. The kerb and sidewalk on that side get a gap the street's width plus 1 m each way. A street that reaches the pavement but not the carriageway is cut at the pavement's outer edge. A street that crosses the road gets a mouth on each side. Since plan version 2 the mouth's corners have kerb returns where they fit, and the gap ends where the returns start (V.10). Since version 3 a square corner is paved up to the street's edge, and its gap ends on the first road sample past it (V.11). Bridges and tunnels are not told apart yet (§4.7: the world is flat). Streets of the classes primary to living street that meet a kerbed road get 2 m sidewalks of their own, cut where they cross another street; service roads get none. Tertiary and larger streets keep lane markings if they are one-way or have as many lanes each way; other ribbons are plain asphalt.
 - **Buildings.** Buildings within 150 m are kept. Height comes from the tagged height, else `building:levels × 3 m`, else a default for the building kind and the road's zone, varied by a hash of the id. Roofs are the tagged shape where the builder has it, gables on houses and churches, and a share of untagged blocks; the rest are flat.
 - **Ingolstadt** (Node, from the committed files):
 
@@ -1873,6 +1873,8 @@ WP16 adds the city to the map world. The pack's buildings and side streets now s
   | Kept buildings | 541 on the driver's left, 227 on the right; 504 in urban zones, 264 in rural ones. Heights: 744 default, 22 from levels, 2 tagged. Roofs: 512 flat, 255 gabled, 1 hipped. 1 has a courtyard |
   | Side streets | 319 streets in 324 pieces, with 274 sidewalks and 66 junction mouths. Kerb gaps: 37 on the left, 23 on the right. Classes: 89 service, 73 residential, 57 tertiary, 53 secondary, 21 primary, 14 unclassified, 12 links |
   | Chunks | 22 of 16 nodes |
+
+  These are plan version 1. Version 2's kerb returns (V.10) bring the pieces to 398, the sidewalks to 343 and the kerb gaps to 36 and 22. Version 3's paved square corners and drawn-street checks (V.11) bring the pieces to 402, the sidewalks to 354 and the gaps to 36 and 21. Buildings and chunks stay the same.
 
 - **Time.** Planning took 117 ms in the Browser pane. The first version took 209-745 ms; a Node profile put most of it in node lookups, which fell from 283 to 48 ms once a point far from every road cell skips its scan (`cor.near`). The plan's output did not change: a 62,000-point comparison against the old lookup found 0 differences.
 - **Pack data.** `network.json` and `areas.json` (2.5 MB, 0.36 MB gzipped in transit) come in the same parallel fetch as the chain. Most of a decode was spent rebuilding canonical JSON to hash it. The importer writes canonical JSON plus a newline, so the stored text is hashed first, and canonical JSON is built only if that hash misses. A reformatted file therefore still loads, and a changed one still fails. In Node this roughly halves the decode.
@@ -2333,7 +2335,7 @@ The plan lays everything out on the lattice, then moves each item by the live ro
 - **Pruning** was checked in Node only; the browser drive covered 730 m.
 - **A right-hand city** passes the facade tests but was not driven in the browser.
 - **Traffic** was not checked in the urban world.
-- **Map worlds keep square mouths.** Their side streets meet the road at any angle and often at junctions close together; kerb returns there are left for later (`mkPlanMap`'s `kerbReturn` is ready for it, but the Ingolstadt plan and its pinned counts would change).
+- **Map worlds kept square mouths** at first. Their side streets meet the road at any angle and often at junctions close together. They now have kerb returns where those fit (V.10), and their square corners are paved up to the street's edge (V.11).
 
 ### V.9 Kerb returns
 
@@ -2354,7 +2356,7 @@ Added after a first look at the city. The kit's kerb ended square at a cross str
   - The leg's street wall still stops 5 m either side of the axis; its buildings stand behind the paved corners.
   - A through street gets two returns at each end. `chunk(c).streets[i].returnKs` lists where the kit stops; `stats()` adds `returns` and `returnsFailed`.
 - **Suburb** (R 6 m, `SUBURB_RULES.stubs.returnRadius`; `SUBURB_PLAN_VERSION` 2). The stub is planned by `mkPlanMap` with `kerbReturn: 6`, and kept only with both corners. The same stubs are kept as in version 1 (117, 128 and 135 in 250 chunks for the three seeds).
-- **Map worlds** pass no `kerbReturn`, so their plans, counts and `MK_PLAN_VERSION` are unchanged (V.8).
+- **Map worlds** passed no `kerbReturn` at first. Since V.10 they pass 6 m, stepping down to 2.5 m (`MK_PLAN_VERSION` 2; 3 since V.11 paves the square corners).
 - **Measured** over 250 chunks for the three seeds:
 
   | | |
@@ -2372,6 +2374,114 @@ Added after a first look at the city. The kit's kerb ended square at a cross str
   - `c9bc7dfc34babd599dd3c3b4bf0ea046f3f7d48c452e10c089a134b7a9c8d6bf`
 
   Chunks 0-40 joined by commas hash to `4958873e12719d985fd57758ee813d1fd65f79eac51daa97e3f693131674ff77`.
+
+### V.10 Kerb returns on map worlds
+
+Map worlds now round their mouths too. `source-osm.js` passes `kerbReturn: 6` and `kerbReturnMin: 2.5` (`SC_MAP_RETURN`, `SC_MAP_RETURN_MIN`) to `mkPlanMap`; `MK_PLAN_VERSION` is 2. OSM side streets are harder than the suburb's stubs. They meet the road at any angle, often bend right at it, and often leave it a few metres from another street. So a corner that cannot take 6 m tries smaller radii, and a corner that takes none stays square, with its reason recorded.
+
+- **Radii.** 6 m, as the suburb's residential stubs: most Ingolstadt side streets are service, residential and tertiary streets. Each corner then steps down by 0.5 m (`MK_LIMITS.returnLadder`) to 2.5 m, the first step above the 2 m sidewalk that a paved corner has to fit inside the arc. It takes the first radius that passes every check.
+- **Checks, per radius, in order** (`mkStreetReturns`). The reason kept is the last radius's, except that `bent` only replaces `arc`, and `acute` ends the ladder at once, since the turn depends on the angle and not on the radius.
+  - `short`: the street's edges run less than 4 m past the mouth (both corners).
+  - `arc`: no arc fits, as at the road's first node.
+  - `bent`: T2 stays more than 0.1 m (`returnFit`) off the street's real edge after a refit (below).
+  - `acute`: the arc would turn more than 120° (`returnTurn`). The street meets the road at under 60° on that side, and the return would run far along both.
+  - `blocked`: the paved corner reaches onto another street's carriageway, or the corner (its fill or its paved corner) onto another street's sidewalk. Every street is planned before any return, and their sidewalks go into a registry (`mkCornerRegistry`, by street id) for this check. In version 2 the carriageway was a street's centre line widened by its half-width plus 0.25 m; version 3 checks the ribbons as drawn (V.11).
+  - `crowded`: the corner covers ground another mouth's corner already covers (a second registry shared by all mouths). Ingolstadt has none: the sidewalk check catches close streets first.
+- **Bending streets.** The street's direction is the mean of its two edges' directions, each taken from the edge's end to its first point at least 4 m away. Where a street bends near the road, or its two edges leave at different angles, T2 lands off the real edge. If it is more than 1 cm off, the edge line is aimed at the edge's point as far from the edge's end as T2 is, and the return is solved again.
+- **Slanted streets.** On the obtuse side the arc can end inside the road's pavement. There the paved corner runs on along the street's edge in 0.5 m sections until a 2 m sidewalk would reach out of the pavement (`mkExtendCorner`). The street's sidewalk starts at that point, S, which is T2 itself where no run-on is needed.
+- **Sidewalk join.** A sidewalk on that side whose end lies within 10 m beyond S (`returnJoin`) is cut along S's cross line. Its edges are led to S and to S + 2 m, unless that would cross another street. Its two edges may keep different numbers of points; `mesh.js` pairs them as for a cut ribbon.
+- **Straightened edges.** At a returned corner, the street ribbon's edge from its end to S becomes the corner's straight edge line wherever it strays from it by more than 1 mm. This closes two kinds of gap with no ground between ribbon and fill. One is the sliver where a street curves away from that line. The other is the notch where `mkCutRibbon` narrows a section to the pavement's edge. Before this, a grass wedge showed at one corner (street `e22716069_0`) in the Browser pane.
+- **Streets without sidewalks** (service roads) get paved corners only as wide as the road's pavement, and just the fill where the road has no pavement.
+- **Fills are plain.** A corner's fill has no lane markings even on a marked street (`mesh.js`), so the markings do not run round the arc.
+- **The gap** ends at `kS` on a returned side, and keeps the square end (the edge's crossing plus `gapPad`) on the other. Two pairs of close mouths now share a gap: left, nodes 18.8 to 21.4, and right, nodes 128.8 to 131.7. So there are 36 gaps on the left and 22 on the right (37 and 23 in version 1).
+- **Cost.** Map returns place their extra rays with 20 halvings (`returnRefine`, about 1 µm on a 6 m arc), not 40; urban keeps 40.
+- **Unchanged.** The suburb plans with `kerbReturn: 6` and no minimum. Its perpendicular stubs never trigger a refit, a run-on or a straightened edge, so its hashes are unchanged. The urban plan is unchanged too. Chains, `road-graph.json` and `slots.json` are untouched, and `world:check` finds them identical.
+
+**Measured** (Ingolstadt, Node, the committed files):
+
+| | |
+| --- | --- |
+| Corners | 66 mouths, 132 corners: 74 rounded, 58 square |
+| Mouths | 24 with both corners rounded, 26 with one, 16 with none |
+| Radii | 60 at 6 m; 14 smaller: 5.5 m 1, 5 m 1, 4.5 m 3, 4 m 2, 3.5 m 2, 3 m 3, 2.5 m 2 |
+| Square, by reason | `blocked` 30, `bent` 11, `acute` 10, `short` 4, `arc` 3, `crowded` 0 |
+| 6 m only, no steps down | 60 rounded; `blocked` 32, `bent` 30, `acute` 2, `arc` 4, `short` 4. Smaller radii round 14 more. They also show that many 6 m `bent` corners are really sharp angles (`acute`) |
+| Fixture town | 7 mouths: 13 of 14 corners rounded, all at 6 m; 1 `blocked` |
+| Plan | 398 street pieces, 343 sidewalks (version 1: 324 and 274); buildings unchanged (768 kept, 6 dropped); `violations` 0 |
+| Corner cover | For every corner, points every 0.2 m along the road from T1 to the corner's far end, and every 0.2 m across the pavement band: 16,728 points, 0 holes, 0 overlaps (`mapkit.test.js`). An overlap is two raised surfaces, or a raised surface on asphalt |
+| Mouth cover | The probe of V.9, every 0.2 m for 12 m either way from each mouth's centre, from 0.5 m inside the carriageway's edge to 9 m out. Holes fell from 5,564 to 1,465, overlapping raised surfaces from 860 to 700, and raised surfaces on asphalt from 512 to 232. Mouths with a hole fell from 33 to 16. At mouths with both corners rounded only 123 holes are left. They are a neighbour's `gapPad` strip near node 20 and the run-out junction past the route end. The rest lie at square corners, see below |
+| Time | Planning took 300 ms in the Browser pane (S.2: 117 ms), and 0.2-0.6 s in Node against about 0.1 s without returns. Most of it is `mkKerbReturn`'s rays, tried at up to 8 radii per corner. It runs once, when the map loads |
+| Browser | `?map=ingolstadt-01@2026.12&autostart=1`, seen from above. Rounded returns showed at the mouths of nodes 5-7 and 14-22, the kit's kerb running into each. `state().map.returns` matched Node. A 20 s autopilot drive kept `violations` at 0. The console showed only the old `GET /null` 404 |
+| Tests | `test:world` 282 pass, `test:build` 6, `test:content` 42; `world:check` all identical |
+
+`mapkit.test.js` adds two tests and extends two:
+- new, a synthetic case: a street at 40°, a fork, and two streets 12 m apart. It checks the expected radii and reasons, T2 on the slanted edge, the gaps, and plain fill vertices on a marked street;
+- new, Ingolstadt's radius histogram, its corner cover, and the 6 m-only counts;
+- the fixture-town test adds the returns and their corner cover;
+- the pinned Ingolstadt counts now include `returns` and `square`.
+
+`test/world/map.test.js` checks `state().map.returns` in the bundle.
+
+**Not done, known limits.**
+- **Square corners kept their old faults** in version 2. At a square corner the kit still ended `gapPad` past the street's edge, which left a strip of ground. Where `mkCutRibbon` narrowed a section to the pavement's edge, it left a notch, and the street's sidewalk could overlap the kit. These faults made up most of the 1,465 holes and 700 overlaps above. Version 3 closes them (V.11).
+- **A folded OSM way.** At the first side street, the way folds back on itself near the road, and its lower corner shows a small step in the Browser pane.
+- **Only Ingolstadt and the fixture town were planned.** A denser network would leave more corners `blocked`.
+
+### V.11 Paved square corners
+
+A corner without a return used to keep version 1's square end. The kit stopped `gapPad` (1 m) past the street's edge and left a strip of ground. Where `mkCutRibbon` narrowed the street's last section to the pavement's edge it left a notch, and the street's sidewalk could overlap the kit. Plan version 3 paves those corners (`mkSquareCorners`, run after every return is placed; `MK_PLAN_VERSION` 3).
+
+- **Chord** (`mkSquareChord`). The street's edge is taken as straight from its end (0.6 m onto the carriageway) to its first point beyond the pavement. That point must lie within 15 m of the end (`MK_LIMITS.squareReach`), or the corner counts as `reach`. A (on the kerb line) and B (on the pavement's outer line) are solved on that chord. The edge's points in between may stray at most 0.5 m from it (`squareBend`), or the corner counts as `bent`. Points that `mkCutRibbon` moved onto the pavement's edge are left out of that test. The edge is then straightened to the chord (`mkSetChord`), so the ribbon and the piece share it.
+- **Where the kit takes over.** As on a returned side, the gap ends on a road sample: the first one past the chord. The kit's segment ends on that sample's normal line. Outside a bend, though, a whole wedge of points has the sample itself as nearest road point. So the sample steps on while A or B lies past that line. Without this, one corner in the 6 m-only plan overlapped the kit by 1.3 cm (street `e858876474_0`, node 24.8).
+- **Neighbours.** If a facing corner of another mouth on the same side comes before that sample, the piece ends there. Against a return it ends at that return's `kS`. Against another square corner, one piece covers both, from chord to chord, with a skirt across each street's edge. Ingolstadt has one such piece (`e449057061_0` and `e449059691_0`, node 292).
+- **The piece** is a sidewalk in the street's `walks`, marked `corner: true` and `square: true`.
+  - Its kerb face runs up the street's edge from B to A, then along the kerb line to the gap's end, or up the other street's edge.
+  - Its outer edge is one point on the pavement's outer line, repeated, so the piece is a fan of triangles.
+  - `caps` puts a skirt across the street's end (and across the other street's) and nothing where the kit's own kerb takes over.
+  - In `mesh.js` a square piece's side faces take a normal across each face, not away from the other edge, because its kerb face turns corners.
+- **Checks.** A piece is refused if it would:
+  - reach onto another street's ribbon or sidewalk as drawn (`blocked`). Raw centre lines are not used: they flagged pieces beside a parallel carriageway;
+  - reach onto a corner already placed (`crowded`);
+  - span a change in pavement width (`zone`).
+  A piece under 0.01 m² draws nothing, but its gap still ends on the sample.
+- **Counts.** Every square corner is either paved or counted in `stats.unpaved` by reason. Besides the refusals above, two reasons mean there is nothing to pave: `open` (the road has no pavement there) and `end` (the street meets the road beside the corridor's first node). `state().map.returns` adds `paved` and `unpaved`.
+- **Sidewalk joins.** The probe found two faults on the returned side, both fixed. A sidewalk's lead to S is now checked against the drawn ribbons as well. Before the edge is led to S, the trailing points that `mkCutRibbon` moved onto the pavement's edge are trimmed. That closed triangle holes at slanted returned corners.
+- **Returns check other streets as drawn.** A return's paved corner was `blocked` within a street's half-width plus 0.25 m of another street's centre line, drawn there or not. Beside a parallel carriageway that `mkCutRibbon` has cut back at the pavement's edge, that refused returns that fit, as it refused square pieces. The return now checks the ribbons registry, as the square pieces do. Its overlap test samples only the middle of each quad, so points 5 %, 50 % and 95 % across each of the paved corner's sections are tested too (`covers`): without them two new corners grazed a neighbour's ribbon by about 10 cm.
+- **A corner no sidewalk joins.** A paved corner stops where a 2 m sidewalk would take over (S), and the street's sidewalk paves the pavement beyond. Where the street has no sidewalk of its own at that mouth and side (none, or one another street cut back), the corner now runs on to the pavement's outer edge, as on a street without sidewalks, and is just the fill where the road has no pavement. Without this, one corner the drawn-street check let through (`e85564606_0`, node 316, a slip road that joins a parallel carriageway just beyond the pavement) left bare ground: 28 probe points, 53 with the denser check. Run on, it reaches that carriageway, so it stays square and is paved. Two isolated paved corners on roads without pavement (`e836209363_0`, `e1302300626_0`) become plain fills, and one corner (`e449057061_0`, node 291) runs on to the pavement's edge.
+- **Unchanged.** The suburb keeps a stub only with two returns, so a square piece never reaches a kept stub. Its stubs have no other street to check and keep their sidewalks at both corners. The urban plan does not call `mkPlanMap`. Both sets of golden hashes are unchanged. `world:check` finds the chains, `road-graph.json` and `slots.json` identical.
+
+**Measured** (Ingolstadt, Node, the committed files):
+
+| | |
+| --- | --- |
+| Returns | 78 of 132 corners rounded (74 in version 2): `blocked` 26 (30), `bent` 11, `acute` 10, `short` 4, `arc` 3. Radii: 63 at 6 m; 15 smaller: 5 m 1, 4.5 m 4, 4 m 1, 3.5 m 3, 3 m 5, 2.5 m 1. Four corners that were `blocked` are rounded (two of `e816813502_0`, `e323248171_0`, `e836209360_0`), and two take a larger radius (`e24587482_0`, `e449057061_0`) |
+| Square corners | 54: 13 paved in 12 pieces (one between two streets), 39 `open`, 1 `reach` (`e64464399_0`, whose edge runs on along the pavement), 1 `end` |
+| 6 m only | 63 rounded (60 in version 2); 69 square: `blocked` 28, `bent` 30, `acute` 2, `arc` 4, `short` 4, `crowded` 1; 20 paved, 45 `open`, 2 `end`, 1 `reach`, 1 `bent` |
+| Fixture town | All 14 corners rounded. Its one `blocked` corner of version 2 was the centre-line false alarm |
+| Plan | 402 street pieces and 354 sidewalks (398 and 343 in version 2). Gaps: 36 on the left and 21 on the right, since one more pair of mouths shares a gap (node 292) |
+| Corner cover | `returnCover` now also walks every square piece. 0 holes and 0 overlaps, with the smaller radii and at 6 m only |
+| Mouth cover | The probe of V.9 (319,666 points). Holes fell from 1,465 to 5, overlapping raised surfaces from 700 to 586, and raised surfaces on asphalt from 232 to 212. Mouths with a hole fell from 16 to 1. The drawn-street check leaves all four totals as they were with centre lines. All but 8 of the overlapping points lie beyond the pavement band, where two streets' sidewalks or a sidewalk and a ribbon meet; those overlaps predate the returns |
+| Time | Node, best of 5: 346 ms against 328 ms for version 2; the ribbon registry and the square corners take about 16 ms. Browser pane, loads alternated with a version-2 bundle: 678-1,886 ms against 440-641 ms. The machine was busy: Node's own runs ranged from 328 to 1,065 ms. The drawn-street check costs nothing measurable: best of 6, on a quieter machine, 164 ms against 163 ms |
+| Browser | `?map=ingolstadt-01@2026.12&autostart=1`, the pieces outlined from the plan, seen from above and from the road. Two pieces form one raised surface with the kit and the neighbouring return: node 20 (`e885795056_0`, beside its neighbour's return) and nodes 34.5-35.2 (the acute wedge of the slip street `e1164249660_1`). Each has a kerb face along the street's edge and no strip of ground. With the drawn-street check (`?node=214` and `?node=265`, seen from above), the new returns of `e836209360_0` (node 221.6) and `e323248171_0` (node 271.8) round into their streets with no strip of ground, the second beside the parallel carriageway whose centre line had blocked it. `state().map` matched Node. The console showed only the old `GET /null` 404 |
+| Tests | `test:world` 282 pass, `test:content` 42, `test:build` 6; `world:check` all identical |
+
+Test changes:
+- `mapkit.test.js`, synthetic case:
+  - `paved` and `unpaved`;
+  - gaps that end on samples;
+  - each piece's extent;
+  - the slant's straightened edge;
+  - the caps and the mesh.
+- `returnCover` walks the square pieces. It takes the band's width from the floor node, as the kit does.
+- Ingolstadt pins version 3 and the new counts (the returns the drawn-street check lets through included), and checks the 6 m-only plan's cover.
+- The fixture-town test pins all 14 corners rounded.
+- `test/world/map.test.js` checks `paved` and `unpaved` in the bundle.
+
+**Not done, known limits.**
+- **Sidewalks still overlap beyond the pavement band**, where two streets meet near the road (586 points in the probe), as in version 1.
+- **The 5 remaining holes** lie on one return's `kS` sample line: a seam under 10 cm between the return and the kit.
+- **A refused return is not trimmed.** A corner that would graze another street's ribbon by a few centimetres stays square rather than being cut back to it.
+- **The 6 m-only plan keeps 229 probe holes** (2,058 in version 2): at its one `bent` square corner, beside the corridor's first node (`end`) and on the seam above. Map worlds ship with the steps down.
 
 ## Appendix W — World viewer and draft routes
 

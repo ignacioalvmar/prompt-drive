@@ -163,8 +163,26 @@ material) and a paved corner (a sidewalk), both marked `corner: true`; the
 kerb kit's gap ends on a road sample (`kS`). `mkPlanMap`'s `kerbReturn`
 option (a radius) adds them to every mouth: the suburb's stubs use 6 m, the
 urban plan calls `mkKerbReturn` itself for its cross streets (4 m, gap 7 m
-either side of the axis), and map worlds pass none, so their square gaps
-and `MK_PLAN_VERSION` are unchanged.
+either side of the axis), and map worlds pass 6 m with `kerbReturnMin`
+2.5 m (`SC_MAP_RETURN` / `SC_MAP_RETURN_MIN` in `source-osm.js`, V.10).
+With a `kerbReturnMin` each corner steps down the radii
+(`MK_LIMITS.returnLadder`). It takes the first radius whose return stays
+off other streets as drawn and their sidewalks (registries of every
+street's ribbons and walks, not centre lines), and off the other corners.
+Otherwise it stays square, and `stats.square`
+counts the reason: `short`, `arc`, `acute`, `bent`, `blocked` or
+`crowded`. A paved corner that no sidewalk of its own street joins runs on
+to the pavement's outer edge. The kit gap ends at `kS` on a returned side. A square corner is
+paved up to the street's edge (`mkSquareCorners`, worlds-plan V.11): a
+fan-shaped walk marked `square: true` with `caps`, the street's edge
+straightened to its chord across the pavement, and the gap ending on the
+first sample past that chord, one more in a bend's outer wedge.
+`stats.paved` and `stats.unpaved` (by reason, `open` and `end`
+included) account for every square corner. Map-only steps change nothing
+for straight stubs: an edge refit when T2 misses a bending street's edge,
+a corner run on along a slanted street, the street edge straightened to
+the corner's line, and square paving (the suburb keeps only stubs with two
+returns). Keep it that way, or the suburb's hashes change.
 **Urban worlds** (WP19, worlds-plan Appendix V): `synth/urban.js` walks a
 lattice of blocks (columns and rows on a 10 m phase) that never heads south,
 so it avoids itself by construction; every turn is the same four-node corner
@@ -263,10 +281,16 @@ chunks of two meshes against `SC_MAP_BUDGET_MS` per frame, and `atlas.js`
 paints the facade atlas at runtime. Every kept footprint goes into the
 `worldBuilt` raster: `_builtAt` (the `WR_builtAt` seam in `WR_nearTreeOk`) and
 `_clearAt` keep trees out of buildings. Side-street mouths cut the kerb kit
-through the frames' `gapL` / `gapR`. `state().violations` must stay 0, and
-`mapkit.test.js` pins Ingolstadt's plan counts: bump `MK_PLAN_VERSION` and
-update those counts when the plan's output changes. Map worlds use the `flat`
-terrain profile.
+through the frames' `gapL` / `gapR`, and their corners get kerb returns
+(6 m down to 2.5 m, worlds-plan V.10) or, left square, paved pieces (V.11;
+both in `state().map.returns`).
+`state().violations` must stay 0, and `mapkit.test.js` pins Ingolstadt's
+plan counts (pieces, walks, gaps, returns, square corners by reason,
+paved and unpaved corners, the radius histogram, and a ground-cover check
+of every return and square piece with no hole and no overlap): bump
+`MK_PLAN_VERSION` (now 3) and update those counts,
+and the bundle check in `test/world/map.test.js`, when the plan's output
+changes. Map worlds use the `flat` terrain profile.
 
 **OSM import and world packs** (WP12, worlds-plan Appendix O) are Node-only so
 far, in `packages/world-plan/src/`: `osm/` (Overpass query, parse, tag rules
