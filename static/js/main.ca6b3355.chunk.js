@@ -3937,10 +3937,13 @@
   // What a wheel at (x, z) stands on in an open world, off the engine's near
   // cells: a street or a junction pad (road grip, on the road), its verge
   // band, a sidewalk (paved, a kerb higher, off the road), or the ground (the
-  // engine's own answer, grass, stands).
+  // engine's own answer, grass, stands). A building or the town edge near it
+  // is a wall (WP22), met through the engine's own wall contact as on its road
+  // (the guardrail's): the facade fills the wall fields for the car's body.
   const WR_openGround = (x, z, out) => {
     try {
       const wr = WR_get();
+      if (wr._openWall) wr._openWall(x, z, out, Ae.position.x, Ae.position.z, Ae.heading, Ae.wheels);
       const c = wr._openGround(x, z);
       if (c === 0) {
         out.f = Wt;
@@ -20878,7 +20881,7 @@
         Ae.onRoad = Ae.onRoad || t.onRoad;
         $d.airborne = $d.airborne || t.groundHeight < t.worldPos.y - 1;
         $d.grounded = $d.grounded || t.onRoad && t.worldPos.y < t.groundHeight + 0.1;
-        if ($d.ground.w && ie.Barriers) {
+        if ($d.ground.w && (ie.Barriers || $d.ground.wSolid === true)) {
           t.wd = $d.ground.wd;
           t.wn = $d.ground.wn;
           t.ws = $d.ground.ws;
@@ -20990,7 +20993,7 @@
       this.collisionStrength = 0;
     }
     collideWallEnd(e) {
-      if (!this.collisionsDisabled) {
+      if (!this.collisionsDisabled && !(e.groundState && e.groundState.wSolid === true)) {
         this.tVec.copy(e.tPos);
         e.tPos.copy(e.pPos);
         e.pPos.copy(this.tVec);

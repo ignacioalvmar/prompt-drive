@@ -464,13 +464,22 @@ resumes where the car was, odometer included; **Forget position** in the
 sidebar starts the next load on a main street near the pack's origin
 instead. `&openStart=x,z,heading` starts it elsewhere for one load, and the
 world viewer (below) opens the game on a street picked on its map.
-**Reset** puts the car back on the nearest street. The API's
+**Reset** puts the car back on the nearest street. Buildings are solid.
+The car meets their walls the way it meets the highway guardrail, and a
+low barrier all round the town keeps it inside. Roofs, carports and the
+few buildings a street runs through stay open. A start inside a building
+or outside the town moves to the nearest street. The API's
 `world.position()`, `world.road()`, `toLocal` / `toWgs84` and telemetry
-follow the street under the car ([`API.md`](API.md)). Still missing
-([`worlds-plan.md`](worlds-plan.md) WP22-WP26): the autopilot, traffic,
-solid buildings and a town edge, content sessions, and real water and
-bridges (water is flat painted ground, and bridges are flat). See
-Appendices X and Y.
+follow the street under the car ([`API.md`](API.md)).
+
+Still missing ([`worlds-plan.md`](worlds-plan.md) WP23-WP26):
+- the autopilot;
+- traffic;
+- content sessions;
+- real water and bridges: water is flat painted ground, and bridges are
+  flat.
+
+See Appendices X, Y and Z.
 
 The tools run in Node, with no dependencies:
 

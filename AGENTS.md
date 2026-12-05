@@ -274,7 +274,7 @@ it also opens the open world (`./?world=open:<pack>`), on a start picked
 on the map and snapped to a street with `owSnapPose` (`&openStart=x,z,h`).
 
 **Open worlds** (WP20 spike, worlds-plan Appendix X; WP21 open core,
-Appendix Y; WP22-WP26 planned):
+Appendix Y; WP22 walls, Appendix Z; WP23-WP26 planned):
 `open:<pack>` (`?world=open:ingolstadt-01@2026.12`) drives every street of a
 world pack instead of one route. Only packs pinned in `WORLD_OPEN_PACKS`
 (`src/world/registry.js`, by the pack id) load; `test/world/open.test.js`
@@ -300,7 +300,29 @@ dashes run on) and its end sections are the pad's. **Sidewalks** (2 m,
 stands within 40 m, end at the kerb returns and go round them; `owGround`
 answers 3 there. A street's lane divider follows its OSM lanes
 (`owDividerRatio`, read as `st.dratio` by `mkStreetArrays`; map worlds
-pass none and are unchanged). Bump `OPEN_VERSION` (now 2) and the counts
+pass none and are unchanged). **Walls** (WP22): `owWall(index, x, z)`
+gives the nearest wall within `OW_LIMITS.wallReach` (4 m): a solid
+building (id = its index + 1) or the town edge (`OW_EDGE_WALL`, −1), with
+a signed distance `d` (+ on the side a car may be) and the unit normal
+toward that side. A building is open (not solid) if it is a roof or a
+carport, or if a carriageway runs more than `openDepth` (1 m) into it
+(`owOpenBuildings`; `stats.solid`, `stats.open`). Each tile that the
+town box crosses carries the edge barrier as a record `cls: 'edge'`
+(0.5 m wide, 0.9 m high, just outside the box). The ground seam calls
+`_openWall` for every wheel first: it fills the engine's wall fields
+(`w`, `wi`, `wd`, `ws`, `wn`) and `wSolid`, which patch `WorldRoads
+open walls solid` makes a wall whatever the Barriers option, so the
+engine's own contact (`collideWallEdge`, the guardrail's) does the
+rest. Two things the engine assumes matter here. `Ae.position` is the
+middle of the **rear axle**, and each wheel answers only for its own
+quarter of the body (front or rear half, on its side). If a wheel answers
+for the whole body, a push on it levers another part of the body further
+in and spins the car up. Second, the engine keeps a wheel's side of a
+wall from the first `wd` it sees. So a wall new to a wheel is always
+handed over on the allowed side, and a wheel held beyond it gets the wall
+under a second id (`+10000000`). A start pose in a building or outside
+the town moves to the nearest clear street (`open().start.moved`).
+Bump `OPEN_VERSION` (now 3) and the counts
 pinned in `packages/world-plan/test/open.test.js` when they give other
 content for the same pack. `ScMapLayer` streams a tile source (`src.tiles`) in its own
 order with `keep(c)`, a per-tile origin, a ground item (a third mesh with a
@@ -328,8 +350,7 @@ telemetry `road`, `info().open` and `health()` on a failed pack. The
 engine's heightmap cache threw once it overflowed without ever visiting
 cell (0, 0), which only a road far from the origin does. It adds the missing
 access record and is a no-op wherever the engine did not throw before.
-Known gaps (WP22+): buildings are not solid, the car can leave the town,
-water is painted flat ground, there is no autopilot or traffic, and content
+Known gaps (WP23+): water is painted flat ground, there is no autopilot or traffic, and content
 and the nav and map apps still follow the dummy road.
 
 **Map scenery** (WP16, worlds-plan Appendix S): a map world's buildings, side

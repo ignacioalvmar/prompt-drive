@@ -8220,6 +8220,14 @@ function createUrbanPlan(opts) {
 // owLocate finds the street under or near the car and its lane; owStartPose
 // and owSnapPose place the car on a street.
 //
+// Walls (WP22, Appendix Z): every building is solid but those a street runs
+// through (a carriageway reaching more than OW_LIMITS.openDepth into it) and
+// open structures (OW_OPEN_KINDS); the town box is closed all round.
+// owWall(index, x, z) gives the nearest wall within OW_LIMITS.wallReach: its
+// id, the signed distance (+ on the side the car belongs, outside a building
+// or inside the town) and the unit normal toward that side. owTile draws the
+// town edge as a barrier (a record of cls 'edge') just outside the box.
+//
 // Plain ES module, no I/O. Top-level names carry the OW_ / ow prefix:
 // static/js/world.js bundles this file in one scope with src/world/.
 
@@ -8227,7 +8235,7 @@ function createUrbanPlan(opts) {
 
 
 /** Bump when owIndex / owTile give other content for the same pack. */
-const OPEN_VERSION = 2;
+const OPEN_VERSION = 3;
 const OW_LIMITS = Object.freeze({
   // Tile side (m).
   tile: 250,
@@ -8282,7 +8290,26 @@ const OW_LIMITS = Object.freeze({
   // A sidewalk keeps this far from other carriageways (m) and is at least this long.
   walkGap: 0.3,
   walkMinLen: 2,
+  // Walls (WP22): a building a carriageway reaches more than this far into
+  // (m) is open (a passage or a roof over a street); carriageways are sampled
+  // every wallStep (m) at their centre and wallSide of their half-width.
+  openDepth: 1,
+  wallStep: 1,
+  wallSide: 0.9,
+  // Walls are reported up to this far from the car's side (m), from a grid
+  // of this cell (m).
+  wallReach: 4,
+  wallCell: 8,
+  // The town edge's barrier: width and height (m), outside the town box.
+  edgeWidth: 0.5,
+  edgeHeight: 0.9,
 });
+
+/** Building kinds that are open structures, never walls. */
+const OW_OPEN_KINDS = Object.freeze({ roof: true, carport: true });
+
+/** Wall id of the town edge (buildings: their index + 1). */
+const OW_EDGE_WALL = -1;
 
 // Street classes and their rank (draw order at junctions; which street the
 // car is localised on when two overlap). Unknown classes rank 0.
@@ -8708,6 +8735,114 @@ function owCellsOf(box, r, cell, fn) {
   for (let a = a0; a <= a1; a++) for (let b = b0; b <= b1; b++) fn(owKey(a, b));
 }
 
+/**
+ * Nearest point of closed ring `loop` to (x, z): { d (unsigned), qx, qz, ex,
+ * ez } with (ex, ez) the unit direction of the edge it lies on.
+ */
+function owRingNearest(loop, x, z) {
+  const n = loop.length >> 1;
+  let best = Infinity;
+  let qx = loop[0];
+  let qz = loop[1];
+  let ex = 1;
+  let ez = 0;
+  for (let i = 0, j = n - 1; i < n; j = i++) {
+    const ax = loop[2 * j];
+    const az = loop[2 * j + 1];
+    const dx = loop[2 * i] - ax;
+    const dz = loop[2 * i + 1] - az;
+    const l2 = dx * dx + dz * dz;
+    if (!(l2 > 0)) continue;
+    let u = ((x - ax) * dx + (z - az) * dz) / l2;
+    u = u < 0 ? 0 : u > 1 ? 1 : u;
+    const px = ax + u * dx;
+    const pz = az + u * dz;
+    const d2 = (x - px) * (x - px) + (z - pz) * (z - pz);
+    if (d2 < best) {
+      best = d2;
+      qx = px;
+      qz = pz;
+      const l = Math.sqrt(l2);
+      ex = dx / l;
+      ez = dz / l;
+    }
+  }
+  return { d: Math.sqrt(best), qx, qz, ex, ez };
+}
+
+/**
+ * Mark the buildings a street runs through as open (b.solid false, b.open
+ * 'street'): a carriageway sampled every OW_LIMITS.wallStep along its centre
+ * and OW_LIMITS.wallSide of its half-width either side reaches more than
+ * OW_LIMITS.openDepth inside the footprint.
+ */
+function owOpenBuildings(streets, buildings) {
+  const L = OW_LIMITS;
+  const G = 16;
+  const grid = new Map();
+  for (const b of buildings) {
+    if (!b.solid) continue;
+    owCellsOf(b.box, 0, G, (key) => {
+      let list = grid.get(key);
+      if (!list) grid.set(key, (list = []));
+      list.push(b);
+    });
+  }
+  // Per segment: the buildings whose box meets the segment's (widened by the
+  // side offset), then its samples against those only.
+  let stamp = 0;
+  const seen = new Int32Array(buildings.length);
+  for (const st of streets) {
+    const p = st.pts;
+    const off = st.hw * L.wallSide;
+    for (let j = 0; j + 3 < p.length; j += 2) {
+      const dx = p[j + 2] - p[j];
+      const dz = p[j + 3] - p[j + 1];
+      const len = Math.hypot(dx, dz);
+      if (!(len > 0)) continue;
+      const sb = {
+        x0: Math.min(p[j], p[j + 2]) - off,
+        z0: Math.min(p[j + 1], p[j + 3]) - off,
+        x1: Math.max(p[j], p[j + 2]) + off,
+        z1: Math.max(p[j + 1], p[j + 3]) + off,
+      };
+      stamp += 1;
+      const cand = [];
+      owCellsOf(sb, 0, G, (key) => {
+        const list = grid.get(key);
+        if (!list) return;
+        for (const b of list) {
+          if (!b.solid || seen[b.i] === stamp) continue;
+          seen[b.i] = stamp;
+          if (b.box.x1 < sb.x0 || b.box.x0 > sb.x1 || b.box.z1 < sb.z0 || b.box.z0 > sb.z1) continue;
+          cand.push(b);
+        }
+      });
+      if (!cand.length) continue;
+      const tx = dx / len;
+      const tz = dz / len;
+      const n = Math.max(1, Math.ceil(len / L.wallStep));
+      for (let k = 0; k <= n; k++) {
+        const x = p[j] + (dx * k) / n;
+        const z = p[j + 1] + (dz * k) / n;
+        for (let side = -1; side <= 1; side++) {
+          const qx = x - tz * off * side;
+          const qz = z + tx * off * side;
+          for (let c = 0; c < cand.length; c++) {
+            const b = cand[c];
+            if (!b.solid || qx < b.box.x0 || qx > b.box.x1 || qz < b.box.z0 || qz > b.box.z1) continue;
+            if (!owInPoly(b.outer, qx, qz)) continue;
+            if (owRingNearest(b.outer, qx, qz).d > L.openDepth) {
+              b.solid = false;
+              b.open = 'street';
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 /** Which sides (+1 right, -1 left) of street s have a building centroid within OW_LIMITS.walkNear. */
 function owWalkSides(s, bgrid) {
   const R = OW_LIMITS.walkNear;
@@ -8853,8 +8988,9 @@ function owIndex(world) {
     }
     cx /= nv;
     cz /= nv;
-    buildings.push({ i: buildings.length, src: b, outer, cx, cz });
+    buildings.push({ i: buildings.length, src: b, outer, cx, cz, box: owBox(outer), solid: !OW_OPEN_KINDS[b.kind], open: OW_OPEN_KINDS[b.kind] ? 'kind' : null });
   }
+  owOpenBuildings(streets, buildings);
 
   // Sidewalks (worlds-plan Appendix Y): beside streets of the walk classes on
   // each side where a building stands near, from corner to corner, round the
@@ -9064,6 +9200,22 @@ function owIndex(world) {
 
   const data = owDataBox(world, streets);
   const town = { x0: data.x0 + L.inset, z0: data.z0 + L.inset, x1: data.x1 - L.inset, z1: data.z1 - L.inset };
+  // Solid buildings by the cells their footprint and wall reach cover.
+  const bwall = new Map();
+  for (const b of buildings) {
+    if (!b.solid) continue;
+    owCellsOf(b.box, L.wallReach, L.wallCell, (key) => {
+      let list = bwall.get(key);
+      if (!list) bwall.set(key, (list = []));
+      list.push(b.i);
+    });
+  }
+  let openKind = 0;
+  let openStreet = 0;
+  for (const b of buildings) {
+    if (b.open === 'kind') openKind += 1;
+    else if (b.open === 'street') openStreet += 1;
+  }
   let length = 0;
   for (const s of streets) length += s.length;
   const js = junctions.stats;
@@ -9077,6 +9229,7 @@ function owIndex(world) {
     grid,
     pgrid,
     wgrid,
+    bwall,
     tiles,
     box,
     data,
@@ -9097,6 +9250,8 @@ function owIndex(world) {
       walks: walks.length,
       walkKinds: walkStats,
       walkKm: Math.round(walkLength) / 1000,
+      solid: buildings.length - openKind - openStreet,
+      open: { kind: openKind, street: openStreet },
     },
   };
 }
@@ -9347,6 +9502,66 @@ function owInside(index, x, z) {
 }
 
 /**
+ * The wall nearest (x, z) within OW_LIMITS.wallReach, or null: { id, d, nx,
+ * nz, building }. id is the building's index + 1, or OW_EDGE_WALL for the town
+ * edge; d the signed distance to it (+ outside the building, inside the
+ * town); (nx, nz) the unit normal toward that side; building the building's
+ * index (-1 for the edge). Of two walls, the one with the smaller d.
+ */
+function owWall(index, x, z) {
+  const L = OW_LIMITS;
+  let best = null;
+  // The town edge: the box's signed distance (+ inside).
+  const t = index.town;
+  if (t) {
+    const ix = x < t.x0 ? t.x0 : x > t.x1 ? t.x1 : x;
+    const iz = z < t.z0 ? t.z0 : z > t.z1 ? t.z1 : z;
+    let d;
+    let nx;
+    let nz;
+    if (ix !== x || iz !== z) {
+      const l = Math.hypot(ix - x, iz - z);
+      d = -l;
+      nx = (ix - x) / l;
+      nz = (iz - z) / l;
+    } else {
+      const dl = x - t.x0;
+      const dr = t.x1 - x;
+      const db = z - t.z0;
+      const df = t.z1 - z;
+      d = Math.min(dl, dr, db, df);
+      nx = d === dl ? 1 : d === dr ? -1 : 0;
+      nz = nx !== 0 ? 0 : d === db ? 1 : -1;
+    }
+    if (d < L.wallReach) best = { id: OW_EDGE_WALL, d, nx, nz, building: -1 };
+  }
+  const list = index.bwall && index.bwall.get(owKey(Math.floor(x / L.wallCell), Math.floor(z / L.wallCell)));
+  for (let k = 0; list && k < list.length; k++) {
+    const b = index.buildings[list[k]];
+    const bx = b.box;
+    if (x < bx.x0 - L.wallReach || x > bx.x1 + L.wallReach || z < bx.z0 - L.wallReach || z > bx.z1 + L.wallReach) continue;
+    const q = owRingNearest(b.outer, x, z);
+    const inside = owInPoly(b.outer, x, z);
+    const d = inside ? -q.d : q.d;
+    if (d >= L.wallReach || (best && d >= best.d)) continue;
+    let nx;
+    let nz;
+    if (q.d > 1e-6) {
+      // From the wall toward the outside.
+      nx = ((x - q.qx) / q.d) * (inside ? -1 : 1);
+      nz = ((z - q.qz) / q.d) * (inside ? -1 : 1);
+    } else {
+      // On the wall: the edge's normal on the side away from the footprint.
+      const out = !owInPoly(b.outer, x + q.ez * 0.01, z - q.ex * 0.01);
+      nx = out ? q.ez : -q.ez;
+      nz = out ? -q.ex : q.ex;
+    }
+    best = { id: b.i + 1, d, nx, nz, building: b.i };
+  }
+  return best;
+}
+
+/**
  * Content of tile (ix, iz): { id, ix, iz, x0, z0, x1, z1, streets, buildings,
  * zones }, where streets are map-layer streets ({ id, street, marked, lanes,
  * dratio, hw, oneway, lift, pieces: [{ left, right }], walks: [] }, mesh.js
@@ -9437,6 +9652,11 @@ function owTile(index, ix, iz, opts) {
     }
     streets.push({ id: 'walks@' + id, street: -1, cls: 'walk', marked: false, lanes: 1, hw: 0, oneway: false, lift: 0, kerb: OW_LIMITS.kerb, pieces: [], walks });
   }
+  // The town edge's barrier where it crosses the tile.
+  const edge = owEdgeWalks(index.town, ix * T, iz * T, (ix + 1) * T, (iz + 1) * T);
+  if (edge.length) {
+    streets.push({ id: 'edge@' + id, street: -1, cls: 'edge', marked: false, lanes: 1, hw: 0, oneway: false, lift: 0, kerb: OW_LIMITS.edgeHeight, pieces: [], walks: edge });
+  }
   const buildings = [];
   for (const bi of rec.buildings) {
     const r = index.buildings[bi];
@@ -9467,6 +9687,63 @@ function owTile(index, ix, iz, opts) {
     buildings,
     zones: rec.zones.map((i) => index.zones[i]),
   };
+}
+
+/**
+ * The town edge's barrier inside the square [x0, x1) x [z0, z1): the box's
+ * sides clipped to it, each a walk ({ side, left, right }, mesh.js
+ * mkWalkArrays) OW_LIMITS.edgeWidth wide just outside the box. Each side runs
+ * on by the barrier's width, so the corners are closed.
+ */
+function owEdgeWalks(town, x0, z0, x1, z1) {
+  const out = [];
+  if (!town) return out;
+  const w = OW_LIMITS.edgeWidth;
+  const t = town;
+  // Each side: from (ax, az) to (bx, bz), outward normal (ox, oz).
+  const sides = [
+    [t.x0 - w, t.z0, t.x1 + w, t.z0, 0, -1],
+    [t.x1, t.z0 - w, t.x1, t.z1 + w, 1, 0],
+    [t.x1 + w, t.z1, t.x0 - w, t.z1, 0, 1],
+    [t.x0, t.z1 + w, t.x0, t.z0 - w, -1, 0],
+  ];
+  for (const [ax, az, bx, bz, ox, oz] of sides) {
+    // The part of the side in the square (a side on its far edge belongs to the next).
+    const dx = bx - ax;
+    const dz = bz - az;
+    let u0 = 0;
+    let u1 = 1;
+    if (dx === 0) {
+      if (ax < x0 || ax >= x1) continue;
+    } else {
+      const ua = (x0 - ax) / dx;
+      const ub = (x1 - ax) / dx;
+      u0 = Math.max(u0, Math.min(ua, ub));
+      u1 = Math.min(u1, Math.max(ua, ub));
+    }
+    if (dz === 0) {
+      if (az < z0 || az >= z1) continue;
+    } else {
+      const ua = (z0 - az) / dz;
+      const ub = (z1 - az) / dz;
+      u0 = Math.max(u0, Math.min(ua, ub));
+      u1 = Math.min(u1, Math.max(ua, ub));
+    }
+    if (!(u1 - u0 > 1e-9)) continue;
+    const full = Math.hypot(dx, dz);
+    const n = Math.max(1, Math.ceil((full * (u1 - u0)) / 25));
+    const left = [];
+    const right = [];
+    for (let k = 0; k <= n; k++) {
+      const u = u0 + ((u1 - u0) * k) / n;
+      const x = ax + dx * u;
+      const z = az + dz * u;
+      left.push(x, z, full * u);
+      right.push(x + ox * w, z + oz * w, full * u);
+    }
+    out.push({ side: 1, left, right });
+  }
+  return out;
 }
 
 /**
@@ -14231,6 +14508,13 @@ function scBoxArrays(size) {
  *                     twice while it starts), then the nearest street to
  *                     (x, z) in its legal direction nearest heading h;
  *                     { x, z, h }
+ *   _openWall(x, z, out, cx, cz, h, wheels)  the wall a wheel at (x, z)
+ *                     meets in an open world (WP22): fills the engine's wall
+ *                     fields of `out` (w, wi, wd, wn, ws, and wSolid) for the
+ *                     car centred at (cx, cz), heading h, with wheel geometry
+ *                     `wheels` ({ length, widthHalf }); wd measures the car's
+ *                     body, not the wheel, against the wall; false when no
+ *                     wall is near
  *   _openLane()       { off, half }: the car's offset from its lane's centre
  *                     (+ to the driver's left, as the metrics measure it) and
  *                     the lane's half-width, or null off the streets
@@ -14988,10 +15272,17 @@ function adoptOpen(res) {
   // else the pack's own start.
   const saved = worldOpen.saved;
   worldOpen.metres0 = saved ? saved.metres : 0;
+  worldOpen.walls = { reports: 0, contacts: 0, edge: 0 };
+  if (worldOpen.start && !openClear(index, worldOpen.start.x, worldOpen.start.z)) {
+    // Outside the town or in a building: the nearest lane where a car may stand.
+    console.warn('WorldRoads: openStart is outside the town or in a building; moved to the nearest street');
+    worldOpen.start = openSnapClear(worldOpen.start.x, worldOpen.start.z, worldOpen.start.h);
+    worldOpen.startMoved = true;
+  }
   if (worldOpen.start) {
     worldOpen.startPose = worldOpen.start;
     worldOpen.startSource = 'query';
-  } else if (saved && owNearest(index, saved.x, saved.z, OW_LIMITS.reach)) {
+  } else if (saved && owNearest(index, saved.x, saved.z, OW_LIMITS.reach) && openClear(index, saved.x, saved.z)) {
     worldOpen.startPose = { x: saved.x, z: saved.z, h: saved.h };
     worldOpen.startSource = 'saved';
   } else {
@@ -15145,7 +15436,8 @@ function describeOpen() {
     index: ix ? Object.assign({}, ix.stats) : null,
     tile: OW_LIMITS.tile,
     town: ix ? { x0: openRound(ix.town.x0), z0: openRound(ix.town.z0), x1: openRound(ix.town.x1), z1: openRound(ix.town.z1) } : null,
-    start: worldOpen.startPose ? { x: openRound(worldOpen.startPose.x), z: openRound(worldOpen.startPose.z), h: openRound(worldOpen.startPose.h, 1000), street: worldOpen.startPose.street || null, source: worldOpen.startSource } : null,
+    start: worldOpen.startPose ? { x: openRound(worldOpen.startPose.x), z: openRound(worldOpen.startPose.z), h: openRound(worldOpen.startPose.h, 1000), street: worldOpen.startPose.street || null, source: worldOpen.startSource, moved: !!worldOpen.startMoved } : null,
+    walls: worldOpen.index ? { solid: worldOpen.index.stats.solid, open: Object.assign({}, worldOpen.index.stats.open), reports: worldOpen.walls ? worldOpen.walls.reports : 0, contacts: worldOpen.walls ? worldOpen.walls.contacts : 0, edge: worldOpen.walls ? worldOpen.walls.edge : 0 } : null,
     saved: worldOpen.saved ? { x: worldOpen.saved.x, z: worldOpen.saved.z, h: worldOpen.saved.h, metres: worldOpen.saved.metres } : null,
     placed: worldOpen.placed,
     car: describeOpenCar(),
@@ -15194,6 +15486,110 @@ function openFrame() {
   }
 }
 
+/**
+ * The car's body beyond its wheels (m): ahead of the front axle and behind the
+ * rear one (OPEN_BODY_OVERHANG), and beside the wheels' contact points
+ * (OPEN_BODY_SIDE). The engine knows only its wheels; walls are met by the body.
+ */
+const OPEN_BODY_OVERHANG = 0.8;
+const OPEN_BODY_SIDE = 0.2;
+/** The engine's own wall hysteresis (m): its testGround shifts a wall by this. */
+const OPEN_WALL_HYST = 0.2;
+/**
+ * A wall's second id (its id + this): the engine keeps, per wheel, which side
+ * of a wall it is on, from the first time it sees the wall. Our walls have one
+ * allowed side, so a wheel the engine holds on the far side is handed the
+ * wall again under its other id, which starts it on the allowed side.
+ */
+const OPEN_WALL_ALIAS = 10000000;
+/**
+ * The most a wall pushes a wheel in one step (m). The engine's physics turns
+ * a push into speed, so this bounds the kick of a wall a wheel meets deep
+ * (a step of 0.5 m is 30 m/s at 60 frames a second, more than a car drives
+ * into a wall in one frame).
+ */
+const OPEN_WALL_STEP = 0.5;
+
+/** Whether a car may stand at (x, z): inside the town and clear of every solid building. */
+function openClear(index, x, z) {
+  if (!owInside(index, x, z)) return false;
+  const w = owWall(index, x, z);
+  return !w || w.d > 1;
+}
+
+/**
+ * The wall a wheel at (x, z) meets (see the header's _openWall). (cx, cz) is
+ * the engine's car position, the middle of its rear axle. The body's reach
+ * toward the wall from the wheel is the support of the wheel's quarter of the
+ * car's rectangle (its half, front or rear, on its side) along the wall's
+ * inward direction, measured from the wheel: a push on one wheel then moves
+ * the part of the body that met the wall, never levers another part further
+ * in (the whole body for every wheel spun the car up). wd is that reach less
+ * the wheel's distance to the wall, shifted by the engine's hysteresis like
+ * its own walls. The engine takes a wheel's side of a wall from the first wd
+ * it sees (wd < 0: the road side): a wall new to the wheel is always handed
+ * over on the allowed side (wd < 0), and a wheel held on the far side gets
+ * the wall under its other id, so the next step pushes it back out.
+ */
+function openWall(x, z, out, cx, cz, h, wheels) {
+  if (!worldOpen || !worldOpen.index || !out) return false;
+  out.wSolid = false;
+  const w = owWall(worldOpen.index, x, z);
+  if (!w) return false;
+  const len = wheels && typeof wheels.length === 'number' && wheels.length > 0 ? wheels.length : 2.75;
+  const half = wheels && typeof wheels.widthHalf === 'number' ? wheels.widthHalf : 0.68;
+  const side = half + OPEN_BODY_SIDE;
+  // m: toward the wall. Forward (sin h, cos h); across (cos h, -sin h).
+  const mx = -w.nx;
+  const mz = -w.nz;
+  const sh = Math.sin(h);
+  const ch = Math.cos(h);
+  const fm = sh * mx + ch * mz;
+  const rm = ch * mx - sh * mz;
+  let reach = 0;
+  if ([cx, cz, h].every((n) => typeof n === 'number' && isFinite(n))) {
+    // The wheel answers for its own quarter of the body (the engine pushes
+    // only that wheel): the front or rear half, on its side of the car. In
+    // the car's frame from the rear axle: a ahead, b across.
+    const a = (x - cx) * sh + (z - cz) * ch;
+    const b = (x - cx) * ch - (z - cz) * sh;
+    const a0 = a > len / 2 ? len / 2 : -OPEN_BODY_OVERHANG;
+    const a1 = a > len / 2 ? len + OPEN_BODY_OVERHANG : len / 2;
+    const b0 = b < 0 ? -side : 0;
+    const b1 = b < 0 ? 0 : side;
+    reach = Math.max(a0 * fm, a1 * fm) + Math.max(b0 * rm, b1 * rm) - (a * fm + b * rm);
+    if (!(reach > 0)) reach = 0;
+  }
+  const raw = reach - w.d;
+  // Which id the wheel knows the wall by, and on which side the engine holds it.
+  const alias = out.wi === w.id ? w.id : out.wi === w.id + OPEN_WALL_ALIAS ? w.id + OPEN_WALL_ALIAS : null;
+  let wi;
+  let wd;
+  if (alias !== null && out.insideWall === true) {
+    wi = alias;
+    wd = Math.min(raw + OPEN_WALL_HYST, OPEN_WALL_STEP);
+  } else {
+    // New to the wheel, or held beyond it: start on the allowed side.
+    wi = alias === w.id ? w.id + OPEN_WALL_ALIAS : w.id;
+    wd = Math.min(raw, -0.001);
+  }
+  // The engine pushes a wheel by wn * (wd * ws): wn * ws is the way back.
+  const ws = sh * mz - ch * mx < 0 ? 1 : -1;
+  out.w = true;
+  out.wSolid = true;
+  out.wi = wi;
+  out.wd = wd;
+  out.ws = ws;
+  out.wn = { x: w.nx * ws, y: 0, z: w.nz * ws };
+  if (worldOpen.walls) {
+    worldOpen.walls.reports += 1;
+    // A contact: the engine meets the wall this step (wd >= 0 on the allowed side).
+    if (wd >= 0) worldOpen.walls.contacts += 1;
+    if (w.id === OW_EDGE_WALL) worldOpen.walls.edge += 1;
+  }
+  return true;
+}
+
 /** Where setPose puts the car (see the header's _openPose). */
 function openPose(x, z, h) {
   if (!worldOpen || !worldOpen.index) return null;
@@ -15205,8 +15601,26 @@ function openPose(x, z, h) {
   const atStart = s0 && worldOpen.metres < OPEN_START_KEEP && [x, z].every((n) => typeof n === 'number' && isFinite(n)) && Math.hypot(x - s0.x, z - s0.z) < OPEN_START_KEEP;
   if (s0 && (worldOpen.placed === 1 || atStart)) return { x: s0.x, z: s0.z, h: s0.h };
   if (![x, z].every((n) => typeof n === 'number' && isFinite(n))) return worldOpen.startPose ? { x: worldOpen.startPose.x, z: worldOpen.startPose.z, h: worldOpen.startPose.h } : null;
-  const p = owSnapPose(worldOpen.index, x, z, typeof h === 'number' && isFinite(h) ? h : 0, handSign());
-  return p ? { x: p.x, z: p.z, h: p.h } : null;
+  return openSnapClear(x, z, typeof h === 'number' && isFinite(h) ? h : 0);
+}
+
+/**
+ * The nearest street lane to (x, z) where a car may stand (openClear): a
+ * street beyond the town edge or in a building is passed over by snapping
+ * again from a point pulled into the town. { x, z, h } or null.
+ */
+function openSnapClear(x, z, h) {
+  const ix = worldOpen.index;
+  let p = owSnapPose(ix, x, z, h, handSign());
+  if (p && openClear(ix, p.x, p.z)) return { x: p.x, z: p.z, h: p.h };
+  const t = ix.town;
+  const m = 30;
+  const qx = Math.min(t.x1 - m, Math.max(t.x0 + m, x));
+  const qz = Math.min(t.z1 - m, Math.max(t.z0 + m, z));
+  p = owSnapPose(ix, qx, qz, h, handSign());
+  if (p && openClear(ix, p.x, p.z)) return { x: p.x, z: p.z, h: p.h };
+  const s0 = owStartPose(ix, handSign());
+  return s0 ? { x: s0.x, z: s0.z, h: s0.h } : null;
 }
 
 function describeMap() {
@@ -15577,6 +15991,7 @@ const WorldRoads = {
   _openGround: (x, z) => (worldOpen && worldOpen.index ? owGround(worldOpen.index, x, z) : 2),
   _openPose: (x, z, h) => openPose(x, z, h),
   _openKerb: OW_LIMITS.kerb,
+  _openWall: (x, z, out, cx, cz, h, wheels) => openWall(x, z, out, cx, cz, h, wheels),
   _openNode() {
     if (!worldOpen || !worldOpen.car) return null;
     return { dist: openOdometer(), wrongWay: worldOpen.wrongWay };

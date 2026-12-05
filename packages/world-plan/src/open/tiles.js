@@ -28,6 +28,14 @@
 // owLocate finds the street under or near the car and its lane; owStartPose
 // and owSnapPose place the car on a street.
 //
+// Walls (WP22, Appendix Z): every building is solid but those a street runs
+// through (a carriageway reaching more than OW_LIMITS.openDepth into it) and
+// open structures (OW_OPEN_KINDS); the town box is closed all round.
+// owWall(index, x, z) gives the nearest wall within OW_LIMITS.wallReach: its
+// id, the signed distance (+ on the side the car belongs, outside a building
+// or inside the town) and the unit normal toward that side. owTile draws the
+// town edge as a barrier (a record of cls 'edge') just outside the box.
+//
 // Plain ES module, no I/O. Top-level names carry the OW_ / ow prefix:
 // static/js/world.js bundles this file in one scope with src/world/.
 
@@ -35,7 +43,7 @@ import { mkResample, mkSections, mkTriCoords, mkBuildingForm, MK_LIMITS } from '
 import { createProjection } from '../projection.js';
 
 /** Bump when owIndex / owTile give other content for the same pack. */
-export const OPEN_VERSION = 2;
+export const OPEN_VERSION = 3;
 
 export const OW_LIMITS = Object.freeze({
   // Tile side (m).
@@ -91,7 +99,26 @@ export const OW_LIMITS = Object.freeze({
   // A sidewalk keeps this far from other carriageways (m) and is at least this long.
   walkGap: 0.3,
   walkMinLen: 2,
+  // Walls (WP22): a building a carriageway reaches more than this far into
+  // (m) is open (a passage or a roof over a street); carriageways are sampled
+  // every wallStep (m) at their centre and wallSide of their half-width.
+  openDepth: 1,
+  wallStep: 1,
+  wallSide: 0.9,
+  // Walls are reported up to this far from the car's side (m), from a grid
+  // of this cell (m).
+  wallReach: 4,
+  wallCell: 8,
+  // The town edge's barrier: width and height (m), outside the town box.
+  edgeWidth: 0.5,
+  edgeHeight: 0.9,
 });
+
+/** Building kinds that are open structures, never walls. */
+const OW_OPEN_KINDS = Object.freeze({ roof: true, carport: true });
+
+/** Wall id of the town edge (buildings: their index + 1). */
+export const OW_EDGE_WALL = -1;
 
 // Street classes and their rank (draw order at junctions; which street the
 // car is localised on when two overlap). Unknown classes rank 0.
@@ -517,6 +544,114 @@ function owCellsOf(box, r, cell, fn) {
   for (let a = a0; a <= a1; a++) for (let b = b0; b <= b1; b++) fn(owKey(a, b));
 }
 
+/**
+ * Nearest point of closed ring `loop` to (x, z): { d (unsigned), qx, qz, ex,
+ * ez } with (ex, ez) the unit direction of the edge it lies on.
+ */
+function owRingNearest(loop, x, z) {
+  const n = loop.length >> 1;
+  let best = Infinity;
+  let qx = loop[0];
+  let qz = loop[1];
+  let ex = 1;
+  let ez = 0;
+  for (let i = 0, j = n - 1; i < n; j = i++) {
+    const ax = loop[2 * j];
+    const az = loop[2 * j + 1];
+    const dx = loop[2 * i] - ax;
+    const dz = loop[2 * i + 1] - az;
+    const l2 = dx * dx + dz * dz;
+    if (!(l2 > 0)) continue;
+    let u = ((x - ax) * dx + (z - az) * dz) / l2;
+    u = u < 0 ? 0 : u > 1 ? 1 : u;
+    const px = ax + u * dx;
+    const pz = az + u * dz;
+    const d2 = (x - px) * (x - px) + (z - pz) * (z - pz);
+    if (d2 < best) {
+      best = d2;
+      qx = px;
+      qz = pz;
+      const l = Math.sqrt(l2);
+      ex = dx / l;
+      ez = dz / l;
+    }
+  }
+  return { d: Math.sqrt(best), qx, qz, ex, ez };
+}
+
+/**
+ * Mark the buildings a street runs through as open (b.solid false, b.open
+ * 'street'): a carriageway sampled every OW_LIMITS.wallStep along its centre
+ * and OW_LIMITS.wallSide of its half-width either side reaches more than
+ * OW_LIMITS.openDepth inside the footprint.
+ */
+function owOpenBuildings(streets, buildings) {
+  const L = OW_LIMITS;
+  const G = 16;
+  const grid = new Map();
+  for (const b of buildings) {
+    if (!b.solid) continue;
+    owCellsOf(b.box, 0, G, (key) => {
+      let list = grid.get(key);
+      if (!list) grid.set(key, (list = []));
+      list.push(b);
+    });
+  }
+  // Per segment: the buildings whose box meets the segment's (widened by the
+  // side offset), then its samples against those only.
+  let stamp = 0;
+  const seen = new Int32Array(buildings.length);
+  for (const st of streets) {
+    const p = st.pts;
+    const off = st.hw * L.wallSide;
+    for (let j = 0; j + 3 < p.length; j += 2) {
+      const dx = p[j + 2] - p[j];
+      const dz = p[j + 3] - p[j + 1];
+      const len = Math.hypot(dx, dz);
+      if (!(len > 0)) continue;
+      const sb = {
+        x0: Math.min(p[j], p[j + 2]) - off,
+        z0: Math.min(p[j + 1], p[j + 3]) - off,
+        x1: Math.max(p[j], p[j + 2]) + off,
+        z1: Math.max(p[j + 1], p[j + 3]) + off,
+      };
+      stamp += 1;
+      const cand = [];
+      owCellsOf(sb, 0, G, (key) => {
+        const list = grid.get(key);
+        if (!list) return;
+        for (const b of list) {
+          if (!b.solid || seen[b.i] === stamp) continue;
+          seen[b.i] = stamp;
+          if (b.box.x1 < sb.x0 || b.box.x0 > sb.x1 || b.box.z1 < sb.z0 || b.box.z0 > sb.z1) continue;
+          cand.push(b);
+        }
+      });
+      if (!cand.length) continue;
+      const tx = dx / len;
+      const tz = dz / len;
+      const n = Math.max(1, Math.ceil(len / L.wallStep));
+      for (let k = 0; k <= n; k++) {
+        const x = p[j] + (dx * k) / n;
+        const z = p[j + 1] + (dz * k) / n;
+        for (let side = -1; side <= 1; side++) {
+          const qx = x - tz * off * side;
+          const qz = z + tx * off * side;
+          for (let c = 0; c < cand.length; c++) {
+            const b = cand[c];
+            if (!b.solid || qx < b.box.x0 || qx > b.box.x1 || qz < b.box.z0 || qz > b.box.z1) continue;
+            if (!owInPoly(b.outer, qx, qz)) continue;
+            if (owRingNearest(b.outer, qx, qz).d > L.openDepth) {
+              b.solid = false;
+              b.open = 'street';
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 /** Which sides (+1 right, -1 left) of street s have a building centroid within OW_LIMITS.walkNear. */
 function owWalkSides(s, bgrid) {
   const R = OW_LIMITS.walkNear;
@@ -662,8 +797,9 @@ export function owIndex(world) {
     }
     cx /= nv;
     cz /= nv;
-    buildings.push({ i: buildings.length, src: b, outer, cx, cz });
+    buildings.push({ i: buildings.length, src: b, outer, cx, cz, box: owBox(outer), solid: !OW_OPEN_KINDS[b.kind], open: OW_OPEN_KINDS[b.kind] ? 'kind' : null });
   }
+  owOpenBuildings(streets, buildings);
 
   // Sidewalks (worlds-plan Appendix Y): beside streets of the walk classes on
   // each side where a building stands near, from corner to corner, round the
@@ -873,6 +1009,22 @@ export function owIndex(world) {
 
   const data = owDataBox(world, streets);
   const town = { x0: data.x0 + L.inset, z0: data.z0 + L.inset, x1: data.x1 - L.inset, z1: data.z1 - L.inset };
+  // Solid buildings by the cells their footprint and wall reach cover.
+  const bwall = new Map();
+  for (const b of buildings) {
+    if (!b.solid) continue;
+    owCellsOf(b.box, L.wallReach, L.wallCell, (key) => {
+      let list = bwall.get(key);
+      if (!list) bwall.set(key, (list = []));
+      list.push(b.i);
+    });
+  }
+  let openKind = 0;
+  let openStreet = 0;
+  for (const b of buildings) {
+    if (b.open === 'kind') openKind += 1;
+    else if (b.open === 'street') openStreet += 1;
+  }
   let length = 0;
   for (const s of streets) length += s.length;
   const js = junctions.stats;
@@ -886,6 +1038,7 @@ export function owIndex(world) {
     grid,
     pgrid,
     wgrid,
+    bwall,
     tiles,
     box,
     data,
@@ -906,6 +1059,8 @@ export function owIndex(world) {
       walks: walks.length,
       walkKinds: walkStats,
       walkKm: Math.round(walkLength) / 1000,
+      solid: buildings.length - openKind - openStreet,
+      open: { kind: openKind, street: openStreet },
     },
   };
 }
@@ -1156,6 +1311,66 @@ export function owInside(index, x, z) {
 }
 
 /**
+ * The wall nearest (x, z) within OW_LIMITS.wallReach, or null: { id, d, nx,
+ * nz, building }. id is the building's index + 1, or OW_EDGE_WALL for the town
+ * edge; d the signed distance to it (+ outside the building, inside the
+ * town); (nx, nz) the unit normal toward that side; building the building's
+ * index (-1 for the edge). Of two walls, the one with the smaller d.
+ */
+export function owWall(index, x, z) {
+  const L = OW_LIMITS;
+  let best = null;
+  // The town edge: the box's signed distance (+ inside).
+  const t = index.town;
+  if (t) {
+    const ix = x < t.x0 ? t.x0 : x > t.x1 ? t.x1 : x;
+    const iz = z < t.z0 ? t.z0 : z > t.z1 ? t.z1 : z;
+    let d;
+    let nx;
+    let nz;
+    if (ix !== x || iz !== z) {
+      const l = Math.hypot(ix - x, iz - z);
+      d = -l;
+      nx = (ix - x) / l;
+      nz = (iz - z) / l;
+    } else {
+      const dl = x - t.x0;
+      const dr = t.x1 - x;
+      const db = z - t.z0;
+      const df = t.z1 - z;
+      d = Math.min(dl, dr, db, df);
+      nx = d === dl ? 1 : d === dr ? -1 : 0;
+      nz = nx !== 0 ? 0 : d === db ? 1 : -1;
+    }
+    if (d < L.wallReach) best = { id: OW_EDGE_WALL, d, nx, nz, building: -1 };
+  }
+  const list = index.bwall && index.bwall.get(owKey(Math.floor(x / L.wallCell), Math.floor(z / L.wallCell)));
+  for (let k = 0; list && k < list.length; k++) {
+    const b = index.buildings[list[k]];
+    const bx = b.box;
+    if (x < bx.x0 - L.wallReach || x > bx.x1 + L.wallReach || z < bx.z0 - L.wallReach || z > bx.z1 + L.wallReach) continue;
+    const q = owRingNearest(b.outer, x, z);
+    const inside = owInPoly(b.outer, x, z);
+    const d = inside ? -q.d : q.d;
+    if (d >= L.wallReach || (best && d >= best.d)) continue;
+    let nx;
+    let nz;
+    if (q.d > 1e-6) {
+      // From the wall toward the outside.
+      nx = ((x - q.qx) / q.d) * (inside ? -1 : 1);
+      nz = ((z - q.qz) / q.d) * (inside ? -1 : 1);
+    } else {
+      // On the wall: the edge's normal on the side away from the footprint.
+      const out = !owInPoly(b.outer, x + q.ez * 0.01, z - q.ex * 0.01);
+      nx = out ? q.ez : -q.ez;
+      nz = out ? -q.ex : q.ex;
+    }
+    best = { id: b.i + 1, d, nx, nz, building: b.i };
+  }
+  return best;
+}
+
+/**
  * Content of tile (ix, iz): { id, ix, iz, x0, z0, x1, z1, streets, buildings,
  * zones }, where streets are map-layer streets ({ id, street, marked, lanes,
  * dratio, hw, oneway, lift, pieces: [{ left, right }], walks: [] }, mesh.js
@@ -1246,6 +1461,11 @@ export function owTile(index, ix, iz, opts) {
     }
     streets.push({ id: 'walks@' + id, street: -1, cls: 'walk', marked: false, lanes: 1, hw: 0, oneway: false, lift: 0, kerb: OW_LIMITS.kerb, pieces: [], walks });
   }
+  // The town edge's barrier where it crosses the tile.
+  const edge = owEdgeWalks(index.town, ix * T, iz * T, (ix + 1) * T, (iz + 1) * T);
+  if (edge.length) {
+    streets.push({ id: 'edge@' + id, street: -1, cls: 'edge', marked: false, lanes: 1, hw: 0, oneway: false, lift: 0, kerb: OW_LIMITS.edgeHeight, pieces: [], walks: edge });
+  }
   const buildings = [];
   for (const bi of rec.buildings) {
     const r = index.buildings[bi];
@@ -1276,6 +1496,63 @@ export function owTile(index, ix, iz, opts) {
     buildings,
     zones: rec.zones.map((i) => index.zones[i]),
   };
+}
+
+/**
+ * The town edge's barrier inside the square [x0, x1) x [z0, z1): the box's
+ * sides clipped to it, each a walk ({ side, left, right }, mesh.js
+ * mkWalkArrays) OW_LIMITS.edgeWidth wide just outside the box. Each side runs
+ * on by the barrier's width, so the corners are closed.
+ */
+function owEdgeWalks(town, x0, z0, x1, z1) {
+  const out = [];
+  if (!town) return out;
+  const w = OW_LIMITS.edgeWidth;
+  const t = town;
+  // Each side: from (ax, az) to (bx, bz), outward normal (ox, oz).
+  const sides = [
+    [t.x0 - w, t.z0, t.x1 + w, t.z0, 0, -1],
+    [t.x1, t.z0 - w, t.x1, t.z1 + w, 1, 0],
+    [t.x1 + w, t.z1, t.x0 - w, t.z1, 0, 1],
+    [t.x0, t.z1 + w, t.x0, t.z0 - w, -1, 0],
+  ];
+  for (const [ax, az, bx, bz, ox, oz] of sides) {
+    // The part of the side in the square (a side on its far edge belongs to the next).
+    const dx = bx - ax;
+    const dz = bz - az;
+    let u0 = 0;
+    let u1 = 1;
+    if (dx === 0) {
+      if (ax < x0 || ax >= x1) continue;
+    } else {
+      const ua = (x0 - ax) / dx;
+      const ub = (x1 - ax) / dx;
+      u0 = Math.max(u0, Math.min(ua, ub));
+      u1 = Math.min(u1, Math.max(ua, ub));
+    }
+    if (dz === 0) {
+      if (az < z0 || az >= z1) continue;
+    } else {
+      const ua = (z0 - az) / dz;
+      const ub = (z1 - az) / dz;
+      u0 = Math.max(u0, Math.min(ua, ub));
+      u1 = Math.min(u1, Math.max(ua, ub));
+    }
+    if (!(u1 - u0 > 1e-9)) continue;
+    const full = Math.hypot(dx, dz);
+    const n = Math.max(1, Math.ceil((full * (u1 - u0)) / 25));
+    const left = [];
+    const right = [];
+    for (let k = 0; k <= n; k++) {
+      const u = u0 + ((u1 - u0) * k) / n;
+      const x = ax + dx * u;
+      const z = az + dz * u;
+      left.push(x, z, full * u);
+      right.push(x + ox * w, z + oz * w, full * u);
+    }
+    out.push({ side: 1, left, right });
+  }
+  return out;
 }
 
 /**

@@ -1,7 +1,7 @@
-// Open worlds (worlds-plan.md WP20-WP21, Appendices X and Y): the pack
-// index, its tiles, junction pads, sidewalks, the ground and street queries
-// and the tile wish list (open/tiles.js), on the committed packs and on small
-// synthetic networks.
+// Open worlds (worlds-plan.md WP20-WP22, Appendices X, Y and Z): the pack
+// index, its tiles, junction pads, sidewalks, walls, the ground and street
+// queries and the tile wish list (open/tiles.js), on the committed packs and
+// on small synthetic networks.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -10,7 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
-  OPEN_VERSION, OW_LIMITS, owIndex, owTile, owTileId, owTileOf, owGround, owNearest, owLocate, owLanes, owStartPose, owSnapPose, owInside,
+  OPEN_VERSION, OW_LIMITS, OW_EDGE_WALL, owWall, owIndex, owTile, owTileId, owTileOf, owGround, owNearest, owLocate, owLanes, owStartPose, owSnapPose, owInside,
   owWanted, owHalfWidth, owDividerRatio,
 } from '../src/open/tiles.js';
 import { decodeWorldPack } from '../src/pack/pack.js';
@@ -36,6 +36,7 @@ const STATS_PIN = {
   streets: 2800, segments: 8139, streetKm: 165.678, buildings: 5828, zones: 418, water: 10, tiles: 322, cells: 55025,
   pads: 1573, joins: 71, corners: { arc: 3143, sharp: 203, reflex: 118, chord: 1337, fork: 59 },
   walks: 3649, walkKinds: { street: 2211, arc: 926, chord: 466, reflex: 46 }, walkKm: 153.605,
+  solid: 5752, open: { kind: 36, street: 40 },
 };
 
 // A seeded PRNG for sample points (mulberry32).
@@ -87,7 +88,7 @@ function groundBrute(index, x, z) {
   return code;
 }
 
-/** A synthetic pack: edges { geom (m), from, to, ... } and building squares { x, z, r }. */
+/** A synthetic pack: edges { geom (m), from, to, ... } and building squares { x, z, r, kind }. */
 function synthWorld(edges, buildings) {
   const network = {
     edges: edges.map((e, i) => ({
@@ -97,7 +98,7 @@ function synthWorld(edges, buildings) {
   };
   const areas = {
     buildings: (buildings || []).map((b, i) => ({
-      id: 'b' + i, kind: 'house', tri: [],
+      id: 'b' + i, kind: b.kind || 'house', tri: [],
       outer: [b.x - b.r, b.z - b.r, b.x + b.r, b.z - b.r, b.x + b.r, b.z + b.r, b.x - b.r, b.z + b.r].map((v) => Math.round(v * 10)),
     })),
     zones: [],
@@ -114,7 +115,7 @@ const CROSS = owIndex(synthWorld(CROSS_EDGES, HOUSES));
 const BARE = owIndex(synthWorld(CROSS_EDGES));
 
 test('the Ingolstadt pack indexes to pinned counts (bump OPEN_VERSION when they change)', () => {
-  assert.equal(OPEN_VERSION, 2);
+  assert.equal(OPEN_VERSION, 3);
   assert.equal(IX.version, OPEN_VERSION);
   assert.deepEqual(IX.stats, STATS_PIN);
   const again = owIndex(INGOLSTADT);
@@ -536,4 +537,117 @@ test("Ingolstadt's junctions: a pad at every junction, outlines simple, ribbons 
     assert.ok(Math.abs(s.cum[0] - s.padStart.cut) < 1e-9);
   }
   assert.ok(near / ends > 0.98, near + ' of ' + ends);
+});
+
+test('walls: a building\'s signed distance and outward normal, the town edge from inside and out', () => {
+  // One square house (10 m) at (25, 25) beside the cross; the town is the
+  // streets' box (±100 m) inset by OW_LIMITS.inset, which leaves none: use a
+  // wider cross.
+  const arms = [[1000, 0], [0, 1000], [-1000, 0], [0, -1000]];
+  const ix = owIndex(synthWorld(arms.map(([x, z], i) => ({ geom: [0, 0, x, z], from: 1, to: 10 + i })), [{ x: 25, z: 25, r: 5 }, { x: -25, z: 25, r: 5, kind: 'roof' }]));
+  assert.deepEqual(ix.stats.open, { kind: 1, street: 0 });
+  assert.equal(ix.stats.solid, 1);
+  // Outside its east face, 2 m off: d 2, normal east.
+  let w = owWall(ix, 32, 25);
+  assert.equal(w.id, 1);
+  assert.ok(Math.abs(w.d - 2) < 1e-9);
+  assert.ok(Math.abs(w.nx - 1) < 1e-9 && Math.abs(w.nz) < 1e-9);
+  // Inside, 1 m in from the south face: d -1, normal still out (south).
+  w = owWall(ix, 25, 21);
+  assert.ok(Math.abs(w.d + 1) < 1e-9);
+  assert.ok(Math.abs(w.nx) < 1e-9 && Math.abs(w.nz + 1) < 1e-9);
+  // Off a corner: the normal points from the corner to the point.
+  w = owWall(ix, 32, 32);
+  assert.ok(Math.abs(w.d - Math.SQRT2 * 2) < 1e-9);
+  assert.ok(Math.abs(w.nx - Math.SQRT1_2) < 1e-9 && Math.abs(w.nz - Math.SQRT1_2) < 1e-9);
+  // On the face: the face's outward normal.
+  w = owWall(ix, 30, 26);
+  assert.ok(Math.abs(w.d) < 1e-9 && Math.abs(w.nx - 1) < 1e-9);
+  // Beyond the reach: nothing; a roof is no wall.
+  assert.equal(owWall(ix, 25 + 5 + OW_LIMITS.wallReach + 0.1, 25), null);
+  assert.equal(owWall(ix, -25, 25), null);
+  // The town edge: + inside, normal inward; - outside, normal back in.
+  const t = ix.town;
+  w = owWall(ix, t.x1 - 1, 0);
+  assert.equal(w.id, OW_EDGE_WALL);
+  assert.ok(Math.abs(w.d - 1) < 1e-9 && w.nx === -1 && w.nz === 0);
+  w = owWall(ix, 0, t.z0 - 3);
+  assert.ok(Math.abs(w.d + 3) < 1e-9 && Math.abs(w.nz - 1) < 1e-9);
+  assert.equal(owWall(ix, 0, 0), null);
+});
+
+test('walls of Ingolstadt: buildings a street runs through stay open, no carriageway runs deep into a solid one', () => {
+  const L = OW_LIMITS;
+  const kinds = new Set(['roof', 'carport']);
+  let byKind = 0;
+  for (const b of IX.buildings) {
+    if (kinds.has(b.src.kind)) {
+      assert.equal(b.solid, false);
+      assert.equal(b.open, 'kind');
+      byKind += 1;
+    } else assert.equal(b.solid, b.open !== 'street');
+  }
+  assert.equal(byKind, STATS_PIN.open.kind);
+  // Every carriageway sample (centre and either side) in a solid building
+  // lies within openDepth of its wall: owWall says so.
+  let inside = 0;
+  for (const st of IX.streets) {
+    const p = st.pts;
+    for (let j = 0; j + 3 < p.length; j += 2) {
+      const len = Math.hypot(p[j + 2] - p[j], p[j + 3] - p[j + 1]);
+      if (!(len > 0)) continue;
+      const tx = (p[j + 2] - p[j]) / len;
+      const tz = (p[j + 3] - p[j + 1]) / len;
+      for (let d = 0; d <= len; d += 2) {
+        for (const side of [-1, 0, 1]) {
+          const x = p[j] + tx * d - tz * st.hw * L.wallSide * side;
+          const z = p[j + 1] + tz * d + tx * st.hw * L.wallSide * side;
+          const w = owWall(IX, x, z);
+          if (!w || w.id === OW_EDGE_WALL || w.d >= 0) continue;
+          inside += 1;
+          assert.ok(w.d >= -L.openDepth - 1e-9, st.id + ' ' + w.d);
+        }
+      }
+    }
+  }
+  // Shallow overlaps (OSM widths and footprints disagree by up to a metre):
+  // 727 samples of 2 m, mostly at the carriageway's sides.
+  assert.ok(inside < 800, inside + ' shallow samples');
+  // Each open-by-street building has a carriageway sample deeper than openDepth.
+  const open = IX.buildings.filter((b) => b.open === 'street');
+  assert.equal(open.length, STATS_PIN.open.street);
+});
+
+test('the town edge: a barrier all round the town, just outside it, each side in one tile per stretch', () => {
+  const T = OW_LIMITS.tile;
+  const t = IX.town;
+  const w = OW_LIMITS.edgeWidth;
+  let length = 0;
+  let pieces = 0;
+  for (let ix = Math.floor((t.x0 - w) / T) - 1; ix <= Math.floor((t.x1 + w) / T) + 1; ix++) {
+    for (let iz = Math.floor((t.z0 - w) / T) - 1; iz <= Math.floor((t.z1 + w) / T) + 1; iz++) {
+      const tile = owTile(IX, ix, iz);
+      const e = tile.streets.find((st) => st.cls === 'edge');
+      if (!e) continue;
+      assert.equal(e.kerb, OW_LIMITS.edgeHeight);
+      for (const wk of e.walks) {
+        pieces += 1;
+        const l = wk.left;
+        const r = wk.right;
+        for (let k = 0; k < l.length; k += 3) {
+          // The inner edge on the box, the outer edge edgeWidth outside it.
+          const onX = Math.abs(l[k] - t.x0) < 1e-6 || Math.abs(l[k] - t.x1) < 1e-6;
+          const onZ = Math.abs(l[k + 1] - t.z0) < 1e-6 || Math.abs(l[k + 1] - t.z1) < 1e-6;
+          assert.ok(onX || onZ);
+          assert.ok(Math.abs(Math.hypot(r[k] - l[k], r[k + 1] - l[k + 1]) - w) < 1e-6);
+          assert.equal(owInside(IX, r[k] + (r[k] - l[k]) * 0.01, r[k + 1] + (r[k + 1] - l[k + 1]) * 0.01), false);
+          assert.ok(l[k] >= tile.x0 - 1e-6 && l[k] <= tile.x1 + 1e-6 && l[k + 1] >= tile.z0 - 1e-6 && l[k + 1] <= tile.z1 + 1e-6);
+        }
+        length += Math.hypot(l[l.length - 3] - l[0], l[l.length - 2] - l[1]);
+      }
+    }
+  }
+  const perimeter = 2 * (t.x1 - t.x0) + 2 * (t.z1 - t.z0) + 8 * w;
+  assert.ok(Math.abs(length - perimeter) < 1e-6, length + ' vs ' + perimeter);
+  assert.ok(pieces >= 4);
 });

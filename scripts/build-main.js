@@ -1950,10 +1950,13 @@ src = replaceOnce(
   // What a wheel at (x, z) stands on in an open world, off the engine's near
   // cells: a street or a junction pad (road grip, on the road), its verge
   // band, a sidewalk (paved, a kerb higher, off the road), or the ground (the
-  // engine's own answer, grass, stands).
+  // engine's own answer, grass, stands). A building or the town edge near it
+  // is a wall (WP22), met through the engine's own wall contact as on its road
+  // (the guardrail's): the facade fills the wall fields for the car's body.
   const WR_openGround = (x, z, out) => {
     try {
       const wr = WR_get();
+      if (wr._openWall) wr._openWall(x, z, out, Ae.position.x, Ae.position.z, Ae.heading, Ae.wheels);
       const c = wr._openGround(x, z);
       if (c === 0) {
         out.f = Wt;
@@ -2116,6 +2119,30 @@ src = replaceOnce(
     }
     testHeight(e, t) {`,
   'WorldRoads open ground',
+);
+
+// The engine meets its walls only with the Barriers option on. An open
+// world's buildings and town edge (wSolid, set by the ground seam above) are
+// walls whatever the option; nothing else sets wSolid.
+src = replaceOnce(
+  src,
+  `        if ($d.ground.w && ie.Barriers) {`,
+  `        if ($d.ground.w && (ie.Barriers || $d.ground.wSolid === true)) {`,
+  'WorldRoads open walls solid',
+);
+
+// The engine's wall end (two wheels on one wall on different sides of it)
+// throws a wheel back along its velocity, 1.8 times as fast. Its road walls
+// end; an open world's walls are closed outlines with one allowed side, so a
+// wheel on their far side is handed back by the facade instead, and a
+// repeated end would only multiply the car's speed frame after frame.
+src = replaceOnce(
+  src,
+  `    collideWallEnd(e) {
+      if (!this.collisionsDisabled) {`,
+  `    collideWallEnd(e) {
+      if (!this.collisionsDisabled && !(e.groundState && e.groundState.wSolid === true)) {`,
+  'WorldRoads open walls have no ends',
 );
 
 // Every placement of the car (start, reset, vehicle change) goes through

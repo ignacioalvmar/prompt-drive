@@ -1,5 +1,5 @@
 /**
- * Open worlds (worlds-plan.md WP20, Appendix X): the registry's pack pins, the
+ * Open worlds (worlds-plan.md WP20-WP22, Appendices X-Z): the registry's pack pins, the
  * loader and the facade on an open world, tested against the BUILT bundle
  * static/js/world.js in a VM context per page load. fetch() is stubbed with
  * the committed files under worlds/, optionally tampered with.
@@ -183,7 +183,7 @@ test('openStart sets the start pose for one load and is never stored', async () 
   const { WR } = load({ search: '?world=' + SPEC + '&openStart=305,516,1.104', storage });
   const o = await settle(WR);
   assert.equal(o.state, 'ready');
-  assert.deepEqual(o.start, { x: 305, z: 516, h: 1.104, street: null, source: 'query' });
+  assert.deepEqual(o.start, { x: 305, z: 516, h: 1.104, street: null, source: 'query', moved: false });
   assert.equal(storage.keys().some((k) => /openStart|305/.test(String(storage.getItem(k)))), false);
   const bad = load({ search: '?world=' + SPEC + '&openStart=1,2' });
   assert.equal((await settle(bad.WR)).start.source, 'pack');
@@ -528,4 +528,93 @@ test('open world configs', () => {
   const set = host(WR.set({ kind: 'open', pack: PACK }));
   assert.deepEqual(set, { ok: true, value: { kind: 'open', pack: PACK } });
   assert.equal(WR.spec(), SPEC);
+});
+
+test('walls: a wheel near a building or the town edge gets the engine\'s wall fields, measured for the car\'s body', async () => {
+  const { WR } = load();
+  await settle(WR);
+  const ix = await packIndex();
+  const T = await import('../../packages/world-plan/src/open/tiles.js');
+  const wheels = { length: 2.75, widthHalf: 0.68 };
+  // A solid building's face: walk out from its first edge's midpoint.
+  const b = ix.buildings.find((q) => q.solid && Math.hypot(q.outer[2] - q.outer[0], q.outer[3] - q.outer[1]) > 8 && T.owInside(ix, q.cx, q.cz));
+  const mx = (b.outer[0] + b.outer[2]) / 2;
+  const mz = (b.outer[1] + b.outer[3]) / 2;
+  const on = T.owWall(ix, mx, mz);
+  assert.equal(on.id, b.i + 1);
+  // A wheel 1.5 m out, the car beside it heading along the wall (its body
+  // 0.2 m beyond the wheel toward the wall): not yet touching. The engine's
+  // car position is the middle of the rear axle.
+  const wx = mx + on.nx * 1.5;
+  const wz = mz + on.nz * 1.5;
+  const h = Math.atan2(-on.nz, on.nx); // forward along the face: (sin h, cos h) = (-nz, nx)
+  const cx = wx + on.nx * 0.68 + on.nz * 2.75;
+  const cz = wz + on.nz * 0.68 - on.nx * 2.75;
+  const out = {};
+  assert.equal(WR._openWall(wx, wz, out, cx, cz, h, wheels), true);
+  const wAt = T.owWall(ix, wx, wz);
+  assert.equal(out.w, true);
+  assert.equal(out.wSolid, true);
+  assert.equal(out.wi, wAt.id);
+  assert.ok(Math.abs(out.wd - (0.2 - wAt.d)) < 1e-9, String(out.wd));
+  assert.ok(out.wd < 0, 'clear of the wall');
+  // The engine pushes by wn * (wd * ws): back toward the outside.
+  assert.ok(Math.abs(out.wn.x * out.ws - wAt.nx) < 1e-9 && Math.abs(out.wn.z * out.ws - wAt.nz) < 1e-9);
+  // Facing the wall from 1.5 m, the front overhang (0.8 m) and half the
+  // wheelbase reach it first; the engine's hysteresis shifts by 0.2 m.
+  const hf = Math.atan2(-on.nx, -on.nz);
+  const fx = wx + on.nx * 2.75;
+  const fz = wz + on.nz * 2.75;
+  const o2 = { insideWall: true, wi: wAt.id };
+  WR._openWall(wx, wz, o2, fx, fz, hf, wheels);
+  const reach = -1.375 + 1.375 + 0.8 + 0.68 * 0 + 0.88 * Math.abs(Math.sin(0));
+  assert.ok(Math.abs(o2.wd - (reach - wAt.d + 0.2)) < 0.02, o2.wd + ' ' + (reach - wAt.d + 0.2));
+  assert.equal(o2.wi, wAt.id);
+  // New to a wheel, a wall starts on the allowed side even when the body is
+  // already in it; a wheel the engine holds beyond a wall gets its other id.
+  const deep = { };
+  WR._openWall(wx, wz, deep, wx - on.nx * 3 + on.nz * 2.75, wz - on.nz * 3 - on.nx * 2.75, h, wheels);
+  assert.equal(deep.wi, wAt.id);
+  assert.ok(deep.wd < 0 && deep.wd > -0.01, String(deep.wd));
+  const held = { insideWall: false, wi: wAt.id };
+  WR._openWall(wx, wz, held, fx, fz, hf, wheels);
+  assert.equal(held.wi, wAt.id + 10000000);
+  assert.ok(held.wd < 0);
+  const back = { insideWall: true, wi: wAt.id + 10000000 };
+  WR._openWall(wx, wz, back, fx, fz, hf, wheels);
+  assert.equal(back.wi, wAt.id + 10000000);
+  assert.ok(Math.abs(back.wd - o2.wd) < 1e-9);
+  // Far from walls: nothing, and wSolid cleared.
+  const o3 = { wSolid: true };
+  assert.equal(WR._openWall(0, -1000000, o3, 0, -1000000, 0, wheels), true, 'beyond the town: the edge');
+  assert.equal(o3.wi, T.OW_EDGE_WALL);
+  assert.ok(o3.wd < 0, 'new to the wheel: handed over on the allowed side');
+  const o3b = { insideWall: true, wi: T.OW_EDGE_WALL };
+  WR._openWall(0, -1000000, o3b, 0, -1000000, 0, wheels);
+  assert.ok(o3b.wd > 0, 'then pushed back in');
+  const free = T.owStartPose(ix, -1);
+  const o4 = { wSolid: true };
+  const hit = WR._openWall(free.x, free.z, o4, free.x, free.z, free.h, wheels);
+  assert.equal(o4.wSolid, hit);
+  assert.ok(host(WR.open()).walls.reports >= 3);
+  assert.deepEqual(host(WR.open()).walls.open, { kind: 36, street: 40 });
+});
+
+test('a start in a building or outside the town moves to the nearest street where a car may stand', async () => {
+  const ix = await packIndex();
+  const T = await import('../../packages/world-plan/src/open/tiles.js');
+  const b = ix.buildings.find((q) => q.solid && T.owInside(ix, q.cx, q.cz) && T.owWall(ix, q.cx, q.cz) && T.owWall(ix, q.cx, q.cz).d < -3);
+  assert.ok(b, 'a building deep enough');
+  for (const [x, z] of [[b.cx, b.cz], [ix.town.x1 + 50, 0]]) {
+    const { WR, warnings } = load({ search: '?world=' + SPEC + '&openStart=' + x.toFixed(2) + ',' + z.toFixed(2) + ',0' });
+    const o = await settle(WR);
+    assert.equal(o.start.source, 'query');
+    assert.equal(o.start.moved, true);
+    assert.equal(T.owInside(ix, o.start.x, o.start.z), true);
+    const w = T.owWall(ix, o.start.x, o.start.z);
+    assert.ok(!w || w.d > 1);
+    const n = T.owNearest(ix, o.start.x, o.start.z, 10);
+    assert.ok(n && n.d < n.s.hw, 'on a street');
+    assert.ok(warnings.some((m) => /openStart/.test(m)));
+  }
 });

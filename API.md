@@ -1506,7 +1506,7 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   stored draft that cannot be read is logged and `map:draft` answers
   `no_draft`: a `?map=draft` is refused and the stored world kept, and a
   stored `map:draft` world whose draft is gone loads the native road.
-- **Open worlds (worlds-plan WP20 and WP21, Appendices X and Y):** `open:<worldId>@<version>`
+- **Open worlds (worlds-plan WP20-WP22, Appendices X-Z):** `open:<worldId>@<version>`
   drives every street of a world pack the build pins in `WORLD_OPEN_PACKS`
   (`src/world/registry.js`, by its pack id; `ingolstadt-01@2026.12` only),
   instead of one route. Config `{ kind: 'open', pack: 'ingolstadt-01@2026.12' }`.
@@ -1524,7 +1524,14 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   (saved per pack in `localStorage['pd-open-pose:<pack>']` every 2 s and
   when the page hides), else in the right-hand lane of the main street
   nearest the pack's origin; `&openStart=x,z,heading` (heading: forward =
-  (sin h, cos h); never stored) overrides both for one load.
+  (sin h, cos h); never stored) overrides both for one load. A start
+  (queried or saved) inside a building or outside the town is not used as
+  is. A query start moves to the nearest street a car may stand on, with a
+  console warning and `start.moved: true`. A saved one falls back to the
+  pack's start. Buildings are solid and the town is fenced. The car meets
+  both through the engine's own wall contact, the guardrail's, whatever
+  the Barriers option. Roofs, carports and buildings that a carriageway
+  runs more than 1 m into stay open.
   `WorldRoads.openForget()` drops the saved pose (the next load starts at
   the pack's start). Reset puts the car on the nearest street. The HUD
   odometer and the engine's wrong-way warning (and its `wrongWay` event)
@@ -1534,8 +1541,12 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   indexMs, index: { streets, segments, streetKm, buildings, zones, water,
   tiles, cells, pads, joins, corners, walks, walkKinds, walkKm }, tile,
   town: { x0, z0, x1, z1 }, start: { x, z, h, street, source: 'pack' |
-  'query' | 'saved' }, saved: { x, z, h, metres } | null, placed, car,
-  locateMs, error }`. `car` (also `live().open`) is `{ x, z, heading,
+  'query' | 'saved', moved }, saved: { x, z, h, metres } | null, placed, car,
+  walls: { solid, open: { kind, street }, reports, contacts, edge },
+  locateMs, error }`. `walls` counts the solid buildings and the open ones
+  by reason. It also counts, since the load, the wall reports handed to
+  the engine (one per wheel and step near a wall), the reports in contact
+  and those that were the town edge. `car` (also `live().open`) is `{ x, z, heading,
   speed, ground (0 street or junction, 1 verge, 2 ground, 3 sidewalk),
   onStreet, tile: [ix, iz], inside (the town: the pack's box inset by
   100 m), metres (this load), odometer (with the saved metres), wrongWay,
@@ -1550,9 +1561,9 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   when it changes. `world.position()`, `world.road()`, `world.toLocal` /
   `toWgs84`, telemetry `road` and `world.info().open` answer on the
   network, and `health()` reports a failed pack (`engine: 'error'`, title
-  *Open world not loaded*). **Not yet** (WP22-WP26): the autopilot
+  *Open world not loaded*). **Not yet** (WP23-WP26): the autopilot
   (switching it on is refused), traffic, content sessions and the nav and
-  map apps, solid buildings and a town edge.
+  map apps, water and bridges.
 - **Terrain:** a guided world brings its own ground. The highway, suburban
   and test kinds use the `gentle` profile: rolling ground
   about 30-70 m high, with no water, sea walls or bridges, and road grades
