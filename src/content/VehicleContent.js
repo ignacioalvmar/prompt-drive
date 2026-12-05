@@ -117,11 +117,12 @@ const VehicleContent = {
       map_id: m.map_id,
       map_version: m.map_version,
       label: m.label,
+      kind: m.kind || 'road',
       world: m.world || 'rural',
       hand: m.hand || 'left',
       scene: Object.assign({}, m.scene),
       pins: m.pins ? Object.assign({}, m.pins) : null,
-      pinned: m.fingerprint.points.length > 0,
+      pinned: m.fingerprint.points.length > 0 || m.kind === 'open',
     })),
     info: () => {
       const h = contentService.h;
@@ -134,7 +135,17 @@ const VehicleContent = {
       };
     },
     check: (mapId, mapVersion) => checkLiveMap(findContentMap(mapId, mapVersion), contentService.h, contentService.road),
-    position: () => contentService.road.vehiclePosition(),
+    position: () => {
+      // An open world: the place under the car (`<edge id>@<metres>`), not a node of the dummy road.
+      try {
+        const wr = typeof window !== 'undefined' ? window.WorldRoads : null;
+        if (wr && wr._open && wr._open()) {
+          const r = wr.openCarPlace();
+          return r && r.ok ? r.value : null;
+        }
+      } catch (_e) {}
+      return contentService.road.vehiclePosition();
+    },
     /** Road graph JSON as recorded so far (+ fingerprint to pin in maps.js). */
     exportGraph: (meta) => {
       const road = contentService.road;

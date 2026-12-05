@@ -24,6 +24,15 @@
  * start node; the fingerprint is the graph's own nodes (the live road equals
  * the corridor replay, WP15). Rebuilding the chain changes the pins: update
  * both registries in the same commit.
+ *
+ * Open worlds (worlds-plan.md WP25) are a whole street network: `kind: 'open'`,
+ * `world` the open world (`open:<pack>@<version>`) and `pins.world_sha256` its
+ * pack id (= WORLD_OPEN_PACKS). The pack is the geometry, so there is no
+ * fingerprint and no start node; places are `<edge id>@<metres>`. Its
+ * road-graph.json (the drivable edges) and slots.json are derived from the
+ * pack by `npm run world:open-content`, and `npm run world:check` rebuilds
+ * them byte for byte. Re-importing the pack changes the pin: update both
+ * registries and the content files in the same commit.
  */
 
 export const CONTENT_MAPS = [
@@ -68,6 +77,22 @@ export const CONTENT_MAPS = [
       ],
     },
   },
+  {
+    map_id: 'ingolstadt-01-open',
+    map_version: '2026.12',
+    label: 'Ingolstadt 01, every street: 3 x 3 km round the old town (open world, OpenStreetMap, right-hand traffic)',
+    kind: 'open',
+    // The open world the engine must run, and its pack pin (= WORLD_OPEN_PACKS).
+    world: 'open:ingolstadt-01@2026.12',
+    pins: {
+      world_sha256: 'c01be2d55429cd3b525376edc12075ba5ba7293f75ed782f2094617c42ae07f2',
+    },
+    hand: 'right',
+    scene: {},
+    start_node: null,
+    // The pack is the geometry: nothing to fingerprint.
+    fingerprint: { tolerance_m: 0, points: [] },
+  },
 ];
 
 export function mapsPath(entry, file) {
@@ -86,6 +111,16 @@ function activeWorldId() {
     return a && typeof a.id === 'string' ? a.id : 'rural';
   } catch (_e) {
     return 'rural';
+  }
+}
+
+/** The open world WorldRoads runs ({ state, world: { sha256 }, error, ... }), or null. */
+function liveOpenWorld() {
+  try {
+    const wr = typeof window !== 'undefined' ? window.WorldRoads : null;
+    return wr && wr.open ? wr.open() : null;
+  } catch (_e) {
+    return null;
   }
 }
 
@@ -132,6 +167,31 @@ export function checkLiveMap(entry, handles, roadGraph) {
       code: 'map_mismatch',
       message: `Map ${entry.map_id} ${entry.map_version} expected world "${wantWorld}", loaded world "${liveWorld}"`,
     };
+  }
+  // An open world must have loaded, and loaded the pack this entry pins.
+  if (entry.kind === 'open') {
+    const ow = liveOpenWorld();
+    if (!ow || ow.state === 'loading') return { ok: false, code: 'map_pending', message: `Open world ${wantWorld} is still loading` };
+    if (ow.state !== 'ready') {
+      const err = ow.error || {};
+      return {
+        ok: false,
+        code: 'map_load_failed',
+        message: `Open world ${wantWorld} failed to load` + (err.code ? ` (${err.code}${err.file ? ' in ' + err.file : ''})` : ''),
+        detail: ow.error ? Object.assign({}, ow.error) : null,
+      };
+    }
+    const sha = ow.world ? ow.world.sha256 : null;
+    if (sha !== entry.pins.world_sha256) {
+      return {
+        ok: false,
+        code: 'map_mismatch',
+        message: `Map ${entry.map_id} ${entry.map_version} pins pack ${short(entry.pins.world_sha256)}, the open world runs pack ${short(sha)}`,
+        detail: { expected: Object.assign({}, entry.pins), live: { world_sha256: sha } },
+      };
+    }
+    if (!ow.drive) return { ok: false, code: 'map_load_failed', message: `Open world ${wantWorld} has no route graph to place content on` };
+    return { ok: true };
   }
   // A map world must have loaded, and loaded the chain this entry pins.
   if (entry.pins) {

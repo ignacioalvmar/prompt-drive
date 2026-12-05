@@ -13,6 +13,11 @@ r.searchPoi({ category: 'fuel' }, ctx);     // ctx: { distanceTo(poi), routeActi
 validatePack(pack, { roadGraph, tasks });  // { ok, errors, warnings }
 ```
 
+A `roadGraph` with `topology: 'network'` (an open world's, since 1.1.0) names
+places `<edge id>@<metres>` instead of nodes: `validatePack` checks that the
+edge exists and the metres lie on it (`bad_road_node`), and reports a place
+off the graph's drive core as `unreachable`.
+
 | Module | Contents |
 | --- | --- |
 | `src/version.js` | versions, thresholds, scores, enums (frozen within 1.x) |

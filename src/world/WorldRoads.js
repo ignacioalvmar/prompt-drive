@@ -302,8 +302,9 @@ import { SUBURB_CHUNK } from '../../packages/world-plan/src/suburb/plan.js';
 import { URBAN_CHUNK } from '../../packages/world-plan/src/urban/plan.js';
 import { createSteerCorridor } from '../../packages/world-plan/src/corridor/steer.js';
 import { WORLD_DRAFT_KEY, decodeWorldDraft } from '../../packages/world-plan/src/chain/draft.js';
-import { OPEN_VERSION, OW_LIMITS, OW_EDGE_WALL, owIndex, owGround, owNearest, owLocate, owStartPose, owSnapPose, owInside, owWall } from '../../packages/world-plan/src/open/tiles.js';
-import { OPEN_DRIVE_VERSION, OD_LIMITS, odCreate, odDriver, odStep, odPlace, odRoute, odCurrentArc } from '../../packages/world-plan/src/open/drive.js';
+import { OPEN_VERSION, OW_LIMITS, OW_EDGE_WALL, owIndex, owGround, owNearest, owLocate, owStartPose, owSnapPose, owInside, owWall, owDividerRatio } from '../../packages/world-plan/src/open/tiles.js';
+import { OPEN_DRIVE_VERSION, OD_LIMITS, odCreate, odDriver, odStep, odPlace, odRoute, odCurrentArc, odFollow } from '../../packages/world-plan/src/open/drive.js';
+import { OPEN_PLACES_VERSION, opPlace, opId, opCarAt, opSearch, opReach, opPath, opLine } from '../../packages/world-plan/src/open/places.js';
 import { createProjection } from '../../packages/world-plan/src/projection.js';
 import { WC_LIMITS, wcBuild, wcDepth } from '../../packages/world-plan/src/water/carve.js';
 
@@ -1405,6 +1406,158 @@ function openSetRoute(waypoints, options) {
   return { ok: true, value: waypoints == null ? null : { length: Math.round(res.length), arcs: res.arcs, turns: res.turns, waypoints: res.waypoints } };
 }
 
+/**
+ * Places on an open world's network (WP25, open/places.js): content stands at
+ * `<edge id>@<metres>`, and its distance from the car is the legal way there.
+ */
+function openPlacesReady() {
+  if (!worldOpen) return { ok: false, code: 'not_open', message: "places are an open world's" };
+  if (worldOpen.state !== 'ready' || !worldOpen.driveCtx) return { ok: false, code: 'not_ready', message: 'the open world is still loading its pack' };
+  return null;
+}
+
+/** A place for reports: its id, street and point. */
+function openPlaceOut(p) {
+  return { id: p.id, edge: p.edge, along: p.along, length: openRound(p.length), x: openRound(p.x), y: openRound(p.z), heading: openRound(p.heading, 1e4), name: p.name, cls: p.cls, core: p.core };
+}
+
+/**
+ * Where searches start: on the autopilot's own arc while it drives (or when
+ * `drive` asks for it, placing the drive first), else on the nearest legal
+ * arc the car faces. { arc, along } or null. The drive's arc can lag the car
+ * past a joint where its line runs straight on (its samples still belong to
+ * the arc before), so distances measure on whichever of the next few chain
+ * arcs the car is nearest; a route for the drive itself (`drive`) starts on
+ * the drive's own arc, as odFollow needs.
+ */
+function openSearchStart(drive) {
+  const ctx = worldOpen.driveCtx;
+  const c = worldOpen.car;
+  if (!ctx || !c) return null;
+  const D = worldOpen.drive;
+  const active = D && D.drv && D.drv.line && D.lastT && Date.now() - D.lastT < 500;
+  if (drive || active) {
+    const S = openDriveState();
+    if (!S.drv.line && !odPlace(S.drv, c.x, c.z, c.h)) return null;
+    const cur = odCurrentArc(S.drv);
+    if (cur >= 0) {
+      const own = opCarAt(ctx, c.x, c.z, c.h, cur);
+      if (drive) return own;
+      const ent = S.drv.line.e[S.drv.at];
+      let best = own;
+      for (let k = ent + 1; k < Math.min(S.drv.chain.length, ent + 4); k++) {
+        const q = opCarAt(ctx, c.x, c.z, c.h, S.drv.chain[k]);
+        if (q && q.d < best.d - 0.5) best = q;
+      }
+      return best;
+    }
+  }
+  return opCarAt(ctx, c.x, c.z, c.h);
+}
+
+/**
+ * The streets of an open world within r metres of (x, z), for the console's
+ * nav and map apps (worlds-plan WP25): [{ pts (flat [x, z, ...], read only),
+ * hw, cls, rank, name, oneway, lanesF, lanesB, dratio, marked }], lowest rank
+ * first, so major streets draw on top. Each street's box is computed once.
+ */
+function openStreetsNear(x, z, r) {
+  const ix = worldOpen && worldOpen.index;
+  if (!ix || !isFinite(x) || !isFinite(z) || !(r > 0)) return [];
+  if (!worldOpen.boxes) {
+    worldOpen.boxes = ix.streets.map((s) => {
+      let x0 = Infinity;
+      let z0 = Infinity;
+      let x1 = -Infinity;
+      let z1 = -Infinity;
+      for (let k = 0; k + 1 < s.pts.length; k += 2) {
+        x0 = Math.min(x0, s.pts[k]);
+        x1 = Math.max(x1, s.pts[k]);
+        z0 = Math.min(z0, s.pts[k + 1]);
+        z1 = Math.max(z1, s.pts[k + 1]);
+      }
+      return [x0 - s.hw, z0 - s.hw, x1 + s.hw, z1 + s.hw];
+    });
+  }
+  const out = [];
+  ix.streets.forEach((s, i) => {
+    const b = worldOpen.boxes[i];
+    if (b[0] > x + r || b[2] < x - r || b[1] > z + r || b[3] < z - r) return;
+    out.push({ pts: s.pts, hw: s.hw, cls: s.cls, rank: s.rank, name: s.name, oneway: s.oneway, lanesF: s.lanesF, lanesB: s.lanesB, dratio: owDividerRatio(s), marked: s.marked, tunnel: s.tunnel, bridge: s.bridge });
+  });
+  out.sort((a, b) => a.rank - b.rank);
+  return out;
+}
+
+/** Network distances (m) from the car, or from place `fromId`, to every place in `ids`. */
+function openDistances(ids, fromId) {
+  const bad = openPlacesReady();
+  if (bad) return bad;
+  const ctx = worldOpen.driveCtx;
+  let start;
+  if (fromId != null) {
+    const p = opPlace(ctx, fromId);
+    if (!p.ok) return { ok: false, code: p.code, message: p.message };
+    const ai = p.arcs[0] >= 0 ? p.arcs[0] : p.arcs[1];
+    const a = ctx.graph.arcs[ai];
+    start = { arc: ai, along: a.dir > 0 ? p.along : a.len - p.along };
+  } else {
+    start = openSearchStart(false);
+    if (!start) return { ok: false, code: 'not_ready', message: 'the car is not on a street yet' };
+  }
+  const search = opSearch(ctx, start.arc, start.along);
+  const d = {};
+  for (const id of ids || []) {
+    const p = opPlace(ctx, id);
+    const r = p.ok ? opReach(ctx, search, p) : null;
+    d[id] = r ? Math.round(r.d * 10) / 10 : null;
+  }
+  const a0 = ctx.graph.arcs[start.arc];
+  const edgeAlong = a0.dir > 0 ? start.along : a0.len - start.along;
+  return { ok: true, value: { from: { place: opId(a0.id, edgeAlong), edge: a0.id, along: Math.round(edgeAlong * 10) / 10, dir: a0.dir > 0 ? 'forward' : 'backward' }, d } };
+}
+
+/**
+ * The way from the car through the places `ids` (any via places, then the
+ * end): { length, legs, line (flat [x, z, ...]), arcs }. With `drive`, the
+ * autopilot follows it and stops at the last place (odFollow).
+ */
+function openPath(ids, options) {
+  const bad = openPlacesReady();
+  if (bad) return bad;
+  const ctx = worldOpen.driveCtx;
+  if (!Array.isArray(ids) || !ids.length || ids.length > 64) return { ok: false, code: 'bad_request', message: 'a path goes through 1-64 places' };
+  const drive = !!(options && options.drive);
+  const start = openSearchStart(drive);
+  if (!start) return { ok: false, code: 'not_ready', message: 'the car is not on a street yet' };
+  let arcs = [start.arc];
+  let at = start;
+  const legs = [];
+  let length = 0;
+  let endAt = start.along;
+  for (let k = 0; k < ids.length; k++) {
+    const p = opPlace(ctx, ids[k]);
+    if (!p.ok) return { ok: false, code: p.code, message: 'place ' + k + ' (' + ids[k] + '): ' + p.message, place: k };
+    const path = opPath(ctx, opSearch(ctx, at.arc, at.along), p);
+    if (!path) return { ok: false, code: 'no_route', message: 'no legal way to place ' + k + ' (' + ids[k] + ')', place: k };
+    arcs = arcs.concat(path.arcs.slice(1));
+    legs.push(Math.round(path.length * 10) / 10);
+    length += path.length;
+    endAt = path.at;
+    at = { arc: path.arcs[path.arcs.length - 1], along: path.at };
+  }
+  const line = opLine(ctx, arcs, start.along, endAt);
+  let follow = false;
+  if (drive) {
+    const D = openDriveState();
+    const f = odFollow(D.drv, arcs, endAt, length);
+    if (!f.ok) return f;
+    D.routeDone = false;
+    follow = true;
+  }
+  return { ok: true, value: { length: Math.round(length * 10) / 10, legs, line: line.map((v) => Math.round(v * 100) / 100), arcs: arcs.length, drive: follow } };
+}
+
 function describeOpen() {
   if (!worldOpen) return null;
   const ix = worldOpen.index;
@@ -1430,6 +1583,7 @@ function describeOpen() {
     car: describeOpenCar(),
     locateMs: openRound(worldOpen.locateMs, 1000),
     drive: describeOpenDrive(),
+    places: OPEN_PLACES_VERSION,
     error: worldOpen.error ? Object.assign({}, worldOpen.error) : null,
   };
 }
@@ -1837,6 +1991,42 @@ const WorldRoads = {
    */
   openRoute(waypoints, options) {
     return openSetRoute(waypoints, options);
+  },
+  /**
+   * An open world's places (WP25, `<edge id>@<metres>`): openPlace(id) puts
+   * one on the map ({ ok, value: { id, edge, along, length, x, y, heading,
+   * name, cls, core } }); openCarPlace() is the place under the car;
+   * openDistances(ids, fromId?) gives the network distance (m, null where no
+   * legal way leads) from the car or from a place; openPath(ids, { drive })
+   * the way from the car through them ({ length, legs, line, arcs, drive }),
+   * which the autopilot follows to the last place with `drive`. Failures:
+   * not_open, not_ready, bad_request, bad_place, unknown_edge, not_routable,
+   * off_edge, no_route.
+   */
+  /** Streets within r metres of (x, z) on an open world (for drawing; [] otherwise). */
+  openStreetsNear(x, z, r) {
+    return openStreetsNear(x, z, r);
+  },
+  openPlace(id) {
+    const bad = openPlacesReady();
+    if (bad) return bad;
+    const p = opPlace(worldOpen.driveCtx, id);
+    return p.ok ? { ok: true, value: openPlaceOut(p) } : { ok: false, code: p.code, message: p.message };
+  },
+  openCarPlace() {
+    const bad = openPlacesReady();
+    if (bad) return bad;
+    const s = openSearchStart(false);
+    if (!s) return { ok: false, code: 'not_ready', message: 'the car is not on a street yet' };
+    const a = worldOpen.driveCtx.graph.arcs[s.arc];
+    const along = a.dir > 0 ? s.along : a.len - s.along;
+    return { ok: true, value: { id: opId(a.id, along), edge: a.id, along: Math.round(along * 10) / 10, dir: a.dir > 0 ? 'forward' : 'backward', x: openRound(worldOpen.car.x), y: openRound(worldOpen.car.z) } };
+  },
+  openDistances(ids, fromId) {
+    return openDistances(ids, fromId);
+  },
+  openPath(ids, options) {
+    return openPath(ids, options);
   },
   /** Forget an open world's saved pose and odometer (the next load starts at the pack's start); true if one was stored. */
   openForget() {

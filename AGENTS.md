@@ -210,7 +210,7 @@ modules, no dependencies, no I/O. `scripts/build-world.js` also bundles
 `synth/suburban.js`, `synth/urban.js`, `corridor/steer.js`, `pack/hash.js`,
 `pack/pack.js`, `chain/draft.js`, `projection.js`, `constants.js`,
 `route/graph.js`, `route/router.js`, `mapkit/plan.js`,
-`mapkit/mesh.js`, `suburb/plan.js`, `urban/plan.js`, `open/tiles.js`, `open/drive.js` and `water/carve.js` into `world.js`, in one scope with
+`mapkit/mesh.js`, `suburb/plan.js`, `urban/plan.js`, `open/tiles.js`, `open/drive.js`, `open/places.js` and `water/carve.js` into `world.js`, in one scope with
 `src/world/`, so keep those files free of imports (except of each other:
 `pack/pack.js` and `chain/draft.js` import `pack/hash.js`, `suburb/plan.js` imports
 `mapkit/plan.js`, `synth/rng.js` and `pack/hash.js`, `synth/urban.js` imports
@@ -218,14 +218,15 @@ modules, no dependencies, no I/O. `scripts/build-world.js` also bundles
 `synth/urban.js` and `pack/hash.js`, `open/tiles.js` imports `mapkit/plan.js` and
 `projection.js`, `route/router.js` imports `constants.js` and `projection.js`,
 `open/drive.js` imports `route/graph.js`, `route/router.js`, `constants.js`,
-`synth/rng.js` and `open/tiles.js`, and the build strips every import) and
+`synth/rng.js` and `open/tiles.js`, `open/places.js` imports `open/drive.js`
+and `open/tiles.js`, and the build strips every import) and
 their top-level names distinct
 (`src/world/WorldPanel.js`, the settings-sidebar section, prefixes its names
 `WP_` / `wp`; the scenery files use `SC_` / `sc`, `source-suburb.js`
 `SC_SUBURB_` / `scSuburb`, `source-open.js` `SC_OPEN_` / `scOpen`; `hwkit.js` uses `HK_` / `hk`; `synth/suburban.js`
 uses `SU_` / `su`; `suburb/plan.js` uses `SB_` / `sb`; `synth/urban.js` uses
 `UR_` / `ur`; `urban/plan.js` uses `UB_` / `ub`; `pack/` uses `pk` /
-`PK_`; `chain/draft.js` uses `DR_` / `dr`; `mapkit/` uses `MK_` / `mk`; `open/tiles.js` uses `OW_` / `ow`; `open/drive.js` uses `OD_` / `od`; `water/carve.js` uses `WC_` / `wc`; `src/world/loader.js` uses `LD_` / `ld`). The API side
+`PK_`; `chain/draft.js` uses `DR_` / `dr`; `mapkit/` uses `MK_` / `mk`; `open/tiles.js` uses `OW_` / `ow`; `open/drive.js` uses `OD_` / `od`; `open/places.js` uses `OP_` / `op`; `water/carve.js` uses `WC_` / `wc`; `src/world/loader.js` uses `LD_` / `ld`). The API side
 (`world.*` config keys, `PromptDrive.world.*`, world events) delegates to the
 facade: validation lives in `src/world/registry.js` (`WorldRoads.check`), not
 in `src/api/`. `stamps.js` reproduces the engine's `laneSync` /
@@ -389,9 +390,27 @@ the car is on; `WorldRoads.openRoute(waypoints, options)` (API
 (`worldDriveEnd`). The facade resets the car onto the nearest street after
 3 s more than 6 m off its line or 6 s stuck, and counts `open().drive.stats`
 (resets, off-street and wrong-way frames, the peak lateral acceleration).
-Bump `OPEN_DRIVE_VERSION` when the drive changes for the same pack, seed and
-start. Known gaps (WP25+): tunnels have no roof, there is no traffic, and
-content and the nav and map apps still follow the dummy road.
+Bump `OPEN_DRIVE_VERSION` (now 2) when the drive changes for the same pack,
+seed and start. Known gaps (WP25+): tunnels have no roof and there is no
+traffic.
+**Open-world content** (WP25, worlds-plan Appendix AC): a content map of kind
+`open` (`ingolstadt-01-open@2026.12` in `src/content/maps.js`) is pinned to
+the pack id (`pins.world_sha256`, equal to `WORLD_OPEN_PACKS`) and has no
+fingerprint or start node. A place is `<edge id>@<metres from the edge's first
+point>` in `location.road_node_id` (`open/places.js`, pure: `opPlace`,
+`opCarAt`, `opSearch` (Dijkstra over the drive's legal successors), `opPath`,
+`opLine`). Its `road-graph.json` (`topology: 'network'`, the routable edges)
+and `slots.json` (beside core edges) come from the pack:
+`npm run world:open-content -- --pack ingolstadt-01@2026.12`
+(`packages/world-plan/src/open/content.js`, Node only), and `world:check`
+rebuilds them byte for byte; bump `OPEN_CONTENT_VERSION` when they change for
+the same pack. The session asks the facade (`openPlace`, `openCarPlace`,
+`openDistances`, `openPath`; `src/content/NetPlaces.js`): distances are
+network metres, `navigate_to` hands the way to the autopilot (`odFollow`,
+which stops at the place), and the rural and map-world paths do not change.
+The console's nav and map apps draw the pack's streets round the car
+(`WorldRoads.openStreetsNear`, `src/console/apps/OpenRoads.js`, `or` names;
+the map's layer is cached world-space `Path2D`s).
 
 **Map scenery** (WP16, worlds-plan Appendix S): a map world's buildings, side
 streets and junction mouths. The plan is pure, in

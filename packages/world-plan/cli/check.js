@@ -17,7 +17,10 @@
  *                       corridor.json byte for byte (chain/chain.js), and the
  *                       content files derived from them, road-graph.json and
  *                       slots.json, too (chain/content.js).
- * Map directories without a route.json (content-layer maps) are skipped.
+ *   maps/<id>/<ver>/    with an open world's road-graph.json (topology
+ *                       "network"): its content files rebuilt from the pinned
+ *                       pack (open/content.js) must match byte for byte.
+ * Other map directories (the rural content maps) are skipped.
  * Nothing here touches the network.
  *
  * Exit code 0 = everything matches, 1 = something failed, 2 = usage.
@@ -27,6 +30,7 @@ import { importOsm } from '../src/osm/import.js';
 import { encodeWorldPack, WORLD_PACK_FILES } from '../src/pack/pack.js';
 import { checkMapChain, MAP_CHAIN_FILES } from '../src/chain/chain.js';
 import { checkMapContent, MAP_CONTENT_FILES } from '../src/chain/content.js';
+import { checkOpenContent, OPEN_CONTENT_FILES } from '../src/open/content.js';
 import { UsageError, parseArgs, readDirFiles, loadWorldDir, storedName, subdirs, rel } from './io.js';
 
 const USAGE = 'usage: check.js [--root <dir>] [--json]';
@@ -100,7 +104,11 @@ function main(argv) {
         results.maps.push({ id, version, dir: rel(root, dir), ok: false, code: 'unreadable', message: e.message });
         continue;
       }
-      if (!('route.json' in files)) continue;
+      if (!('route.json' in files)) {
+        const o = openMap(root, id, version, dir, files, packs);
+        if (o) results.maps.push(o);
+        continue;
+      }
       const r = { id, version, dir: rel(root, dir), ok: false };
       results.maps.push(r);
       let route;
@@ -153,7 +161,7 @@ function main(argv) {
       console.log('world ' + (w.id + '@' + w.version).padEnd(28) + (w.ok ? 'ok  ' + (w.reimported ? 're-imported from ' + w.source + ', identical' :'decoded (no source.osm.json to re-import)') : 'FAIL ' + w.code + ': ' + w.message));
     }
     for (const m of results.maps) {
-      const names = MAP_CHAIN_FILES.concat(MAP_CONTENT_FILES);
+      const names = m.open ? OPEN_CONTENT_FILES.slice() : MAP_CHAIN_FILES.concat(MAP_CONTENT_FILES);
       console.log('map   ' + (m.id + '@' + m.version).padEnd(28) + (m.ok ? 'ok  rebuilt on ' + m.world + ', ' + names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1] + ' identical' : 'FAIL ' + m.code + ': ' + m.message));
     }
     console.log(
@@ -163,6 +171,46 @@ function main(argv) {
     );
   }
   return failed ? 1 : 0;
+}
+
+// An open world's content map (road-graph.json with topology "network"):
+// rebuilt from its pinned pack. null when the directory is not one.
+function openMap(root, id, version, dir, files, packs) {
+  let graph;
+  try {
+    graph = 'road-graph.json' in files ? JSON.parse(files['road-graph.json']) : null;
+  } catch (_e) {
+    graph = null;
+  }
+  if (!graph || graph.topology !== 'network') return null;
+  const r = { id, version, dir: rel(root, dir), ok: false, open: true };
+  const pin = graph.world || {};
+  if (graph.map_id !== id || graph.map_version !== version) {
+    r.code = 'misplaced';
+    r.message = 'road-graph.json names map ' + graph.map_id + '@' + graph.map_version;
+    return r;
+  }
+  r.world = pin.id + '@' + pin.version;
+  if (!packs.has(r.world)) packs.set(r.world, loadWorldDir(path.join(root, 'worlds', String(pin.id), String(pin.version))));
+  const pack = packs.get(r.world);
+  if (!pack.ok) {
+    r.code = 'bad_world';
+    r.message = 'world ' + r.world + ': ' + pack.message;
+    return r;
+  }
+  if (pack.sha256 !== pin.sha256) {
+    r.code = 'bad_world';
+    r.message = 'road-graph.json pins pack ' + String(pin.sha256).slice(0, 12) + ', the pack is ' + String(pack.sha256).slice(0, 12);
+    return r;
+  }
+  const res = checkOpenContent({ files, world: pack.world, packId: pin.id, version: pin.version, sha256: pack.sha256, hand: graph.hand });
+  if (!res.ok) {
+    r.code = res.code;
+    r.message = res.message;
+    return r;
+  }
+  r.ok = true;
+  return r;
 }
 
 function pickChain(files) {

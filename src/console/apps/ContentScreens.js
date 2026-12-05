@@ -649,13 +649,35 @@ export const ContentNav = {
 
 // ================================================================= MAP overlay
 
+/** The route's line on an open world's network (flat [x, z, ...]), or null. */
+export function contentRouteLine() {
+  const VC = csVC();
+  if (!VC || !VC.service || !VC.service.net) return null;
+  const rv = VC.routeView();
+  return rv && rv.line && rv.line.length >= 4 ? rv.line : null;
+}
+
 /** Route highlight + POI pins on the map app. project(x, z) -> [sx, sy]. */
 export function contentMapOverlay(ctx, rect, project, k) {
   const VC = csVC();
   const svc = VC.service;
   const road = svc.road;
-  const v = road.vehiclePosition();
   const rv = VC.routeView();
+  // An open world: the route's line over the network (routeView().line).
+  const v = svc.net ? null : road.vehiclePosition();
+  if (svc.net && rv && rv.line && rv.line.length >= 4) {
+    ctx.beginPath();
+    for (let q = 0; q + 1 < rv.line.length; q += 2) {
+      const p = project(rv.line[q], rv.line[q + 1]);
+      if (q === 0) ctx.moveTo(p[0], p[1]);
+      else ctx.lineTo(p[0], p[1]);
+    }
+    ctx.strokeStyle = 'rgba(64,224,208,0.85)';
+    ctx.lineWidth = Math.max(4, 6 * Math.min(1.5, k * 4));
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.stroke();
+  }
   if (rv && v && rv.stops.length) {
     const last = rv.stops[rv.stops.length - 1].i;
     const step = last >= v.i ? 1 : -1;

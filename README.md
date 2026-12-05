@@ -484,9 +484,13 @@ every load from the same start. It slows for corners and keeps to the
 street's speed limit. Give it a route with `world.route({ waypoints })`
 ([`API.md`](API.md)) and it drives there and stops.
 
-Still missing ([`worlds-plan.md`](worlds-plan.md) WP25-WP26):
-- traffic;
-- content sessions.
+**Content in the open world.** A content session runs on the open world
+too (map `ingolstadt-01-open`): POIs stand beside its streets, searches give
+the distance by road (one-way streets and turns included), `navigate_to`
+hands the way to the autopilot, which stops at the place, and the nav and
+map apps on the centre console draw the town's streets round the car.
+
+Still missing ([`worlds-plan.md`](worlds-plan.md) WP25-WP26): traffic.
 
 Map worlds have the water too: the Danube runs beside the route, and a
 route over an OSM bridge crosses it on an engine bridge.

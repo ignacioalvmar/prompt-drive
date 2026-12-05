@@ -16,6 +16,7 @@ const files = [
   'config.js',
   'ui.js',
   'apps/ContentScreens.js',
+  'apps/OpenRoads.js',
   'apps/MapApp.js',
   'apps/NavApp.js',
   'apps/AudioApp.js',

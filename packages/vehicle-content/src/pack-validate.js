@@ -7,6 +7,10 @@
  *
  * `roadGraph` (PromptDrive export: { map_id, map_version, nodes:[{id}],
  * reachable_from_start?:[ids] }) enables the road-node and reachability checks.
+ * A network graph (an open world's: { topology: 'network', edges: [{ id,
+ * length_m, core }] }) names places `<edge id>@<metres>` instead: the edge
+ * must exist, the metres lie on it, and a place off the drive core (strongly
+ * connected) is unreachable.
  */
 
 import { computeContentHash } from './canonical.js';
@@ -100,8 +104,21 @@ export function validatePack(pack, options) {
   if (graph && pack.map && (graph.map_id !== pack.map.map_id || graph.map_version !== pack.map.map_version)) {
     E('map_mismatch', `road graph is ${graph.map_id}@${graph.map_version}, pack expects ${pack.map.map_id}@${pack.map.map_version}`, 'map');
   }
-  const nodeSet = graph ? new Set((graph.nodes || []).map((n) => n.id)) : null;
-  const reachable = graph && graph.reachable_from_start ? new Set(graph.reachable_from_start) : null;
+  const network = !!(graph && graph.topology === 'network');
+  const edgeMap = network ? new Map((graph.edges || []).map((e) => [e.id, e])) : null;
+  const nodeSet = graph && !network ? new Set((graph.nodes || []).map((n) => n.id)) : null;
+  const reachable = graph && !network && graph.reachable_from_start ? new Set(graph.reachable_from_start) : null;
+  // A place on a network graph: null when it is one, else [code, message].
+  const placeProblem = (id) => {
+    const at = id.lastIndexOf('@');
+    const tail = at > 0 ? id.slice(at + 1) : '';
+    if (!/^\d+(\.\d)?$/.test(tail)) return ['bad_road_node', `place ${id} is not <edge id>@<metres>`];
+    const e = edgeMap.get(id.slice(0, at));
+    if (!e) return ['bad_road_node', `place ${id}: street edge ${id.slice(0, at)} does not exist in ${graph.map_id}@${graph.map_version}`];
+    if (Number(tail) > e.length_m + 0.05) return ['bad_road_node', `place ${id}: street edge ${e.id} is ${e.length_m} m long`];
+    if (!e.core) return ['unreachable', `place ${id} is not on the drive core, so it may not be reachable`];
+    return null;
+  };
   pois.forEach((poi, i) => {
     const p = `pois[${i}]`;
     if (!entry(poi, p)) return;
@@ -111,7 +128,10 @@ export function validatePack(pack, options) {
     if (loc.coord_system !== 'map_local') E('schema', 'location.coord_system must be "map_local" in v1', p + '.location.coord_system');
     if (!isNum(loc.x) || !isNum(loc.y)) E('schema', 'location.x and location.y must be numbers', p + '.location');
     if (!isStr(loc.road_node_id)) E('schema', 'location.road_node_id is required', p + '.location.road_node_id');
-    else if (nodeSet && !nodeSet.has(loc.road_node_id)) E('bad_road_node', `${poi.id}: road node ${loc.road_node_id} does not exist in ${graph.map_id}@${graph.map_version}`, p + '.location.road_node_id');
+    else if (network && placeProblem(loc.road_node_id)) {
+      const [code, message] = placeProblem(loc.road_node_id);
+      E(code, `${poi.id}: ${message}`, p + '.location.road_node_id');
+    } else if (nodeSet && !nodeSet.has(loc.road_node_id)) E('bad_road_node', `${poi.id}: road node ${loc.road_node_id} does not exist in ${graph.map_id}@${graph.map_version}`, p + '.location.road_node_id');
     else if (reachable && !reachable.has(loc.road_node_id)) E('unreachable', `${poi.id}: road node ${loc.road_node_id} is not reachable from the start position`, p + '.location.road_node_id');
     if (poi.placement != null && ['procedural', 'manual'].indexOf(poi.placement) === -1) E('schema', 'placement must be procedural or manual', p + '.placement');
     if (poi.opening_hours != null && !parseOpeningHours(poi.opening_hours)) W('opening_hours', `${poi.id}: opening_hours "${poi.opening_hours}" not understood (open_now will be unknown)`, p + '.opening_hours');

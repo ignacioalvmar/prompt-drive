@@ -36,6 +36,7 @@ const files = [
   'packages/world-plan/src/urban/plan.js',
   'packages/world-plan/src/open/tiles.js',
   'packages/world-plan/src/open/drive.js',
+  'packages/world-plan/src/open/places.js',
   'packages/world-plan/src/water/carve.js',
   'src/world/registry.js',
   'src/world/store.js',

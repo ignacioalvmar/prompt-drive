@@ -9,6 +9,7 @@
 import { CONSOLE_COLORS } from '../config.js';
 import { clamp, drawText, fillRoundRect, iconPlus, iconMinus, iconMap } from '../ui.js';
 import { contentLive, contentMapOverlay } from './ContentScreens.js';
+import { orWorld, orDrawMapLayer } from './OpenRoads.js';
 
 const MAP_ZOOMS = [0.55, 1, 1.8, 3.2]; // relative zoom steps
 const MAP_BASE_AHEAD = 420; // metres visible ahead of the ego at zoom 1
@@ -74,8 +75,15 @@ export const MapApp = {
     // Subtle world-aligned grid (rotates with the vehicle — orientation cue).
     this._drawGrid(ctx, rect, ego, k, anchorX, anchorY);
 
-    const nodes = h ? mapRoadNodes(h, (MAP_BASE_AHEAD / MAP_ZOOMS[s.zoom]) * 1.3) : null;
-    if (!nodes) {
+    // An open world: every street in view (worlds-plan WP25), not the dummy road.
+    const wr = orWorld();
+    const nodes = wr ? null : h ? mapRoadNodes(h, (MAP_BASE_AHEAD / MAP_ZOOMS[s.zoom]) * 1.3) : null;
+    if (wr) {
+      // As far as the farthest corner of the pane from the car's anchor.
+      const reach = Math.hypot(Math.max(anchorX, rect.w - anchorX), Math.max(anchorY, rect.h - anchorY)) / k;
+      if (!s.openLayer) s.openLayer = {};
+      orDrawMapLayer(ctx, s.openLayer, wr, { x: ego.x, z: ego.z, sin: ego.sin, cos: ego.cos, k, ax: anchorX, ay: anchorY }, reach);
+    } else if (!nodes) {
       drawText(ctx, 'Waiting for road data…', rect.w / 2, rect.h / 2, {
         size: rect.compact ? 16 : 20, color: CONSOLE_COLORS.muted, align: 'center', baseline: 'middle',
       });

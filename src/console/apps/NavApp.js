@@ -12,7 +12,8 @@
 
 import { CONSOLE_COLORS } from '../config.js';
 import { drawText, fillRoundRect, iconNav, iconChevron } from '../ui.js';
-import { contentLive, ContentNav } from './ContentScreens.js';
+import { contentLive, ContentNav, contentRouteLine } from './ContentScreens.js';
+import { orWorld, orCar, orDrawStreets, orDrawRoute } from './OpenRoads.js';
 
 const NAV_AHEAD_M = 48; // metres from the ego to the top of the pane
 const NAV_BEHIND_NODES = 2;
@@ -149,6 +150,13 @@ export const NavApp = {
       k: (rect.h * 0.74) / NAV_AHEAD_M,
     };
 
+    // An open world: the pack's streets round the car, not the dummy road.
+    const wr = orWorld();
+    if (wr) {
+      this._drawOpen(ctx, rect, env, view, wr);
+      return;
+    }
+
     const samples = h ? navSamples(h) : null;
     if (!samples) {
       drawText(ctx, 'Waiting for road data…', rect.w / 2, rect.h / 2, {
@@ -165,6 +173,41 @@ export const NavApp = {
     this._drawHeadway(ctx, view, d, rect);
     this._drawBanner(ctx, rect, h);
     this._drawStatusStrip(ctx, rect, d, samples);
+  },
+
+  /** The bird view on an open world (worlds-plan WP25). */
+  _drawOpen(ctx, rect, env, view, wr) {
+    const d = env.data;
+    const project = (x, z) => navW2S(x, z, view);
+    let streets = [];
+    try { streets = wr.openStreetsNear(view.x, view.z, NAV_AHEAD_M * 1.6); } catch (_e) {}
+    orDrawStreets(ctx, streets, project, view.k, 'nav', wr);
+    try { orDrawRoute(ctx, contentRouteLine(), project, Math.max(3, 0.6 * view.k)); } catch (_e) {}
+    this._drawActors(ctx, view, d);
+    this._drawEgoBox(ctx, view, d.handles, d);
+    this._drawHeadway(ctx, view, d, rect);
+    const car = orCar(wr);
+    const st = car && car.street;
+    // Banner: the street the car is on (or a wrong-way warning).
+    let text = st ? st.name || st.ref || 'Unnamed ' + String(st.cls || 'street').replace(/_/g, ' ') : 'Off the street network';
+    if (car && car.wrongWay) text = 'Wrong way · ' + text;
+    const w = Math.min(rect.w - 24, rect.compact ? 240 : 300);
+    const x = rect.w / 2 - w / 2;
+    fillRoundRect(ctx, x, 12, w, 42, 12, 'rgba(8, 10, 13, 0.8)');
+    drawText(ctx, text, x + w / 2, 33, {
+      size: 17, color: car && car.wrongWay ? CONSOLE_COLORS.danger : CONSOLE_COLORS.text, align: 'center', baseline: 'middle', maxWidth: w - 24,
+    });
+    // Status strip: the car's lane and lanes its way, the limit, the speed.
+    const y = rect.h - 34;
+    fillRoundRect(ctx, 12, y, rect.w - 24, 26, 8, 'rgba(8, 10, 13, 0.65)');
+    const lanes = st && st.lanes ? `lane ${st.lane} of ${st.lanes}` + (st.vmaxKmh ? ` · ${st.vmaxKmh} km/h` : '') : '';
+    drawText(ctx, lanes, 26, y + 13, { size: 14, color: CONSOLE_COLORS.muted, baseline: 'middle' });
+    drawText(ctx, `${Math.round(d.speedDisplay)} ${d.speedUnit}`, rect.w / 2, y + 13, {
+      size: 14, color: CONSOLE_COLORS.text, align: 'center', baseline: 'middle',
+    });
+    if (d.autodrive) {
+      drawText(ctx, 'AUTODRIVE', rect.w - 26, y + 13, { size: 13, color: CONSOLE_COLORS.accent, align: 'right', baseline: 'middle' });
+    }
   },
 
   _drawRoad(ctx, samples, view) {

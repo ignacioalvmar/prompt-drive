@@ -1,6 +1,6 @@
 # Worlds plan — highway, suburban, urban and OpenStreetMap map worlds
 
-**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 (router and corridor) done on 2026-12-04, results in Appendix P. WP14 (Ingolstadt pack) done on 2026-12-04, results in Appendix Q. WP15 (map runtime) done on 2026-12-04, results in Appendix R. WP16 (map scenery, **Milestone B**) done on 2026-12-04, results in Appendix S. WP17 (content integration) done on 2026-12-04, results in Appendix T. WP18 (suburban) done on 2026-12-04, results in Appendix U. WP19 (urban, **Milestone C**) done on 2026-12-04, results in Appendix V. Every scheduled WP is done. After WP19: the world viewer and draft routes (2026-12-04), in Appendix W. WP20 (open-world spike: drive every street of a pack) done on 2026-12-05, results in Appendix X. WP21 (open core) done on 2026-12-05, results in Appendix Y. WP22 (edges and collisions) done on 2026-12-05, results in Appendix Z. WP23 (water and bridges) done on 2026-12-05 in both modes, results in Appendix AA. WP24 (network autopilot) done on 2026-12-05, results in Appendix AB; WP25-WP26 (open worlds) planned.
+**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 (router and corridor) done on 2026-12-04, results in Appendix P. WP14 (Ingolstadt pack) done on 2026-12-04, results in Appendix Q. WP15 (map runtime) done on 2026-12-04, results in Appendix R. WP16 (map scenery, **Milestone B**) done on 2026-12-04, results in Appendix S. WP17 (content integration) done on 2026-12-04, results in Appendix T. WP18 (suburban) done on 2026-12-04, results in Appendix U. WP19 (urban, **Milestone C**) done on 2026-12-04, results in Appendix V. Every scheduled WP is done. After WP19: the world viewer and draft routes (2026-12-04), in Appendix W. WP20 (open-world spike: drive every street of a pack) done on 2026-12-05, results in Appendix X. WP21 (open core) done on 2026-12-05, results in Appendix Y. WP22 (edges and collisions) done on 2026-12-05, results in Appendix Z. WP23 (water and bridges) done on 2026-12-05 in both modes, results in Appendix AA. WP24 (network autopilot) done on 2026-12-05, results in Appendix AB. WP25's content half (content and the console apps on the open network) done on 2026-12-05, results in Appendix AC; WP25's traffic half and WP26 planned.
 **Audience:** AI coding agents implementing and verifying the work packages in §6. Every claim is anchored to a file (and line where load-bearing). `D` = `src-extracted/deobfuscated.js`. Verify anchors before patching — line numbers drift.
 
 Companion docs: [`AGENTS.md`](AGENTS.md) (build pipeline, extension pattern, engine symbol map), [`API.md`](API.md) (integration API), [`docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md`](docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md) (content packs; names `wgs84` / OSM as the future extension point).
@@ -446,6 +446,8 @@ Sizes are T-shirt sizes. Every WP ends with `npm run build`, the tests, and the 
 - **Goal:** traffic actors on the network, with lanes per edge and yielding at junctions. Content sessions, slots and the nav and map apps on an open world.
 - **Depends on:** WP24, WP17.
 - **Acceptance:** as WP17 and the traffic acceptance of the rural road, on the network; a wrong world still fails closed.
+- **Scope agreed:** content first, then traffic, as two pushes. Junctions: class first, then priority to the right (from the left in left-hand worlds); left turners yield to oncoming traffic; a deadlock breaker lets one car go; no signals. The ego autopilot yields at junctions and follows (a `spawnStopped` vehicle is still not seen by it). Content places are edge positions (`<edge id>@<metres>`) with network distances, in a new content map pinned to the pack.
+- **As built (content half):** a content map of kind `open` (`ingolstadt-01-open@2026.12`) pinned to the pack id, derived from the pack (`world:open-content`, rebuilt by `world:check`): 1,686 edges and 954 slots. Places, network distances and paths are in `open/places.js`. The session's distances are metres by road, and `navigate_to` hands the way to the autopilot, which stops at the place (`odFollow`). The nav and map apps draw the pack's streets. Every content check passed in the browser, and a wrong world fails closed (AC.1). **Change from plan:** a WP24 bug in the line's chain entries at straight joints was fixed (`OPEN_DRIVE_VERSION` 2, AC.5). **Traffic is not built yet.**
 
 ### WP26 — Scale — **M-L**
 
@@ -3302,6 +3304,7 @@ At the end of each arc, `odNextArc` draws the next arc from the core successors,
 **Known limits:**
 
 - **No traffic and no rules at junctions.** The car takes every junction at its corner speed, without yielding or stopping (WP25).
+- **Chain entries at straight joints** were credited to the arc before; fixed in WP25 (AC.5, `OPEN_DRIVE_VERSION` 2).
 - **Always the outer lane.** There are no lane changes, so a left turn from a multi-lane street starts from the outer lane.
 - **The wall shift may cross the centre line.** It moves the line up to 1.4 m, which on a narrow two-way street is the other lane. That is harmless without traffic; WP25 must look at it again.
 - **The core is 79 of the pack's 166 km.** Service streets, living streets and the town's edges are never chosen. A planned route may use any routable arc. After it ends, `route(null)` takes the shortest way back onto the core.
@@ -3313,3 +3316,70 @@ At the end of each arc, `odNextArc` draws the next arc from the core successors,
 - **Page.** The Worker-pumped `zz-test.html` (deleted afterwards), at `/zz-test?world=open:ingolstadt-01@2026.12&autostart=1` with `WorldRoads.openForget()` before the load, so the drive started at the pack's start. The autopilot was switched on with `PromptDriveBridge.handles.autodrive.set(true)`. The Browser pane was hidden. Physics runs on wall-clock time, so the drive's seconds match real minutes.
 - **Offline sim.** A kinematic bicycle (2.7 m wheelbase, steering ≤ 0.6 rad with the engine's lerp, 2.5 m/s² up and 6 m/s² down) steered by the same pure-pursuit formula to `odStep`'s target at 60 Hz. It counts ground codes under the rear axle and body corners, wall hits, lateral acceleration and wrong-way frames.
 - **Cleanup.** `localStorage` restored to its 35 baseline keys (removing `pd-open-pose:*`, `has-autodrive` and the keys the pages added). The preview server was stopped.
+
+## Appendix AC — WP25 results, content half (content on the open network)
+
+WP25 runs in two pushes: content first, then traffic. This appendix covers the content half. A content session now runs on the open world. POIs stand beside its streets, distances are metres by road, and `navigate_to` hands the way to the network autopilot, which stops at the place. The centre console's nav and map apps draw the pack's streets around the car. Traffic on the network is the second push and is not built yet.
+
+### AC.1 Summary
+
+| Check | Result |
+| --- | --- |
+| A content session on the open world reaches ready | **Pass.** In the browser, on `?world=open:ingolstadt-01@2026.12`, the es-CO starter pack moved onto the open map's slots validated against its `road-graph.json` and loaded (`phase: 'ready'`), and `content.map.check('ingolstadt-01-open', '2026.12')` passed. In Node, `test/content/open-world.test.js` covers the same against the built bundle, with a WorldRoads stub running the real `open/places.js` on the committed pack |
+| Tools on the network (WP17's acceptance) | **Pass.** `search_poi` gives network distances: `p_0118` stands 173 m from the car as the crow flies and 820 m by legal road. `navigate_to` to `p_0132` planned 643 m over 10 arcs. With the autopilot on, the car drove it, `arrived` fired 20 m before the place (within the 25 m arrival radius), and the car stopped there. A second `navigate_to` (921 m) started at once. Roadside signs: all 40 POIs were built at their places (`signs.state()`: `road_node_id` is the place) |
+| A wrong world fails closed | **Pass.** The open session fails `map_mismatch`: on the rural road (`expected world "open:ingolstadt-01@2026.12", loaded world "rural"`), on the Ingolstadt map world, and on another pack (`pins pack c01be2d55429, the open world runs pack ffffffffffff`). The rural session on the open world gives `map_mismatch`. An open world that failed to load gives `map_not_loaded` at once. A pack with a place off the network fails validation (`bad_road_node`) |
+| Rural path and map worlds unchanged | **Pass.** `content.map.check('synth-town-01', '2026.11')` passes on seed `b4e6eba7` with no world. The Ingolstadt map world loads with `violations` 0 and `map.check('ingolstadt-01', '2026.12')` passes. On both, the open map answers `map_mismatch` and `openStreetsNear` gives `[]`. The rural and map-world content files are unchanged (`world:check`: 2 worlds and 3 maps identical) |
+| Nav and map apps | **Pass.** The nav view draws the streets within 77 m, with edge lines, the yellow divider and lane lines; the car sits in the right-hand lane. The banner gives the street's name, and the strip gives the car's lane, its way's lane count and the limit. The map draws every street in view, with the route's line over them. Cost per console draw: map 0.29 ms (0.34 ms with no streets at all), nav 1.35 ms |
+| Tests | `test:world` 347 pass (new: `packages/world-plan/test/places.test.js`, 7 tests: place ids, resolving, distances, paths, the autopilot stopping at a place, the open content map rebuilt byte for byte, every slot on a core place). `test:content` 52 pass (new: `test/content/open-world.test.js`, 5 tests). `test:build` 6 pass |
+
+### AC.2 Places and network distances
+
+A place is `<edge id>@<metres from the edge's first point>`, rounded to 0.1 m (`open/places.js`, `OP_` / `op`, pure, bundled into `world.js`; `OPEN_PLACES_VERSION` 1). It is carried in a POI's `location.road_node_id`, so the pack format does not change.
+
+- `opPlace(ctx, id)` resolves a place on the drive's context (`odCreate`): its point, heading, arcs and whether a core arc drives it. It fails with `bad_place`, `unknown_edge`, `not_routable` or `off_edge`.
+- `opCarAt` puts the car on an arc (the autopilot's while it drives).
+- `opSearch` is one Dijkstra over the legal successors (one-ways, `THETA_MAX`, no U-turns, turn restrictions), which answers every place at once.
+- `opPath` and `opLine` give the way and its centre line.
+
+The facade wraps these as `openPlace`, `openCarPlace`, `openDistances`, `openPath` and `openStreetsNear`. They answer `not_open` off an open world and `not_ready` while the pack loads.
+
+### AC.3 The content map
+
+`maps/ingolstadt-01-open/2026.12/` is derived from the pack by `npm run world:open-content -- --pack ingolstadt-01@2026.12` (`open/content.js`, Node only, `OPEN_CONTENT_VERSION` 1). `world:check` rebuilds it byte for byte.
+
+- `road-graph.json` has `topology: 'network'`: the 1,686 routable edges, 708 of them on the core, each with `length_m`, `oneway` and `core`. Its header pins the pack (`world.sha256`) and gives the hand, the core and the georeference.
+- `slots.json` has 954 slots: residential 654, rural 298, commercial 2. They stand every 80 m beside core edges, 4 m beyond the carriageway, on both sides. A slot is dropped within 15 m of a junction, on a building, street or water, outside the town, or on a short edge. Their `zone_type` follows WP17's rule.
+
+The registry entry (`src/content/maps.js`, `kind: 'open'`) pins the pack id. It has no fingerprint and no start node: the pack is the geometry. `vehicle-content` 1.1.0 validates network places (the edge exists, the metres lie on it, and a place off the core is `unreachable`).
+
+### AC.4 The session
+
+`ContentService` keeps a `NetPlaces` (`src/content/NetPlaces.js`) instead of the recorded road on an open map:
+
+- Distances from the car are one `openDistances` call, cached for 250 ms.
+- `routeCorridorDistance` is the crow-flies distance from a POI's street point to the route's line.
+- `destinationDistance` is network metres from the destination.
+- A stop counts as reached at 25 m by road.
+- `navigate_to` and `add_waypoint` hand the whole way to the autopilot (`odFollow`: the arcs, then stop at the place's metres into the last one). They hand it again, at most once a second, if the drive was placed afresh.
+- Loading a session forgets the saved open-world position, as it resets saved road progress.
+- PoiSigns faces each sign along its street at its place.
+
+### AC.5 A WP24 fix: the line's entries at straight joints (`OPEN_DRIVE_VERSION` 2)
+
+The route's remaining distance stalled for about 9 s right after the hand-over, then jumped 72 m. Offline, the drive's current arc stayed on a 32 m arc (`e29238184_0`) for 60 m after the car had left it, at a joint that runs straight on into `e51856492_0`.
+
+The fillet pass in `odBuildLine` gave a near-straight vertex the entry of the segment before it (`E[k − 1]`), so an arc's first segment after a straight joint was credited to the arc before. That skewed the current arc, the speed limit used along that segment, and the sample a route to a place stops at. The vertex now takes its own segment's entry, as the last point of a fillet already did.
+
+Because the drive changes for the same pack and seed, `OPEN_DRIVE_VERSION` is now 2. That also renames the seeded stream, so free drives choose differently than before. Separately, the facade measures a search from whichever of the next three chain arcs the car is nearest to, so the drive's arc can never hold a distance at an arc's end.
+
+### AC.6 Not verified, known limits
+
+- **Not verified:** a left-hand pack; the cabin view while driving (the console's data refreshes only in the cabin view, so the checks refreshed it by hand); a long session with many tasks; HMI touch flows on the open map.
+- **Signs** are culled by crow-flies distance (3 km), not by distance on the network.
+- **The route line** in the apps is the centre line of the way, not the drive's lane line.
+- **Traffic** (the second WP25 push): actors on the network, lanes per edge, yielding at junctions (class, then priority to the right, left from the left in left-hand worlds, left turners yield to oncoming traffic, a deadlock breaker), and the ego autopilot yielding and following. It must also revisit the wall shift that may cross the centre line (AB.6).
+
+### AC.7 Harness notes
+
+- **Page and cleanup.** Run as in AB.7: the Worker-pumped `zz-test.html` (deleted afterwards). Console views were drawn with `CenterConsole.lastInstance._refreshData()` and `draw()`, and captured through an `<img>` overlay. `localStorage` was restored to its 35 baseline keys (removing `pd-open-pose:*`, `has-autodrive` and `pd-world-config`), and the preview server was stopped.
+- **Offline repro.** The stall was reproduced in Node with the kinematic bicycle of AB.7, from the pack's start to `e24537982_1@104`.

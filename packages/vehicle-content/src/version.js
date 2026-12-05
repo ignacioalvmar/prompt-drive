@@ -7,7 +7,7 @@
  * major version. Thresholds below are frozen within 1.x.
  */
 
-export const PACKAGE_VERSION = '1.0.0';
+export const PACKAGE_VERSION = '1.1.0';
 export const SCHEMA_VERSION = '1.0';
 export const TOOLS_VERSION = 'vehicle-tools/1.0';
 export const SUPPORTED_TOOLS_VERSIONS = ['vehicle-tools/1.0'];

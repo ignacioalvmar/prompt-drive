@@ -25,6 +25,7 @@
     "world:import": "node packages/world-plan/cli/import-osm.js",
     "world:route": "node packages/world-plan/cli/build-route.js",
     "world:check": "node packages/world-plan/cli/check.js",
+    "world:open-content": "node packages/world-plan/cli/open-content.js",
     "content:slots": "node scripts/content/export-slots.js"
   },
   "devDependencies": {}

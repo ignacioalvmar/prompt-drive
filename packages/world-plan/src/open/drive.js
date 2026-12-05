@@ -41,7 +41,7 @@ import { createSynthRng } from '../synth/rng.js';
 import { owLanes, owInside, owNearest, owWall } from './tiles.js';
 
 /** Bump when the drive (core, choices, line or speeds) changes for the same pack, seed and start. */
-export const OPEN_DRIVE_VERSION = 1;
+export const OPEN_DRIVE_VERSION = 2;
 
 export const OD_LIMITS = Object.freeze({
   // Planned lateral acceleration in a curve (m/s²); the acceptance bound is 3.
@@ -542,9 +542,10 @@ function odBuildLine(drv, stop) {
     const th = Math.atan2(cr, dt);
     const ath = Math.abs(th);
     if (ath < L.minCorner || ath > Math.PI - 0.05) {
+      // Point k starts segment k: its entry (an arc that runs on straight from a joint starts there).
       FX.push(X[k]);
       FZ.push(Z[k]);
-      FE.push(E[k - 1]);
+      FE.push(E[k]);
       continue;
     }
     const tanH = Math.tan(ath / 2);
@@ -634,6 +635,19 @@ function odBuildLine(drv, stop) {
   let stopAt = -1;
   if (stop) {
     stopAt = Math.max(0, m - 1 - Math.round(L.stopBack / L.step));
+    // A route to a place (odFollow) stops at the place, `endAt` metres into its last arc.
+    const r = drv.route;
+    if (r && r.endAt != null) {
+      const lastEntry = drv.chain.length - 1;
+      let f = -1;
+      for (let k = 0; k < m; k++) {
+        if (RE[k] === lastEntry) {
+          f = k;
+          break;
+        }
+      }
+      if (f >= 0) stopAt = Math.max(0, Math.min(m - 1, f + Math.round(r.endAt / L.step)));
+    }
     for (let k = stopAt; k < m; k++) V[k] = 0;
   }
   for (let k = m - 2; k >= 0; k--) V[k] = Math.min(V[k], Math.sqrt(V[k + 1] * V[k + 1] + 2 * L.decel * L.step));
@@ -814,6 +828,29 @@ export function odRoute(drv, waypoints, origin, options) {
     odExtend(drv, x, z);
   }
   return waypoints == null ? { ok: true } : { ok: true, length: drv.route.length, arcs: drv.route.arcs.length, turns: drv.route.turns, waypoints: drv.route.waypoints };
+}
+
+/**
+ * Follow `arcs` (indices into graph.arcs, the first the arc the car is on, as
+ * places.js opPath gives them) and stop `endAt` metres into the last one: a
+ * route to a place in the middle of a street. `length` (m) is reported as the
+ * route's. Returns { ok: true } or { ok: false, code, message }.
+ */
+export function odFollow(drv, arcs, endAt, length) {
+  const cur = odCurrentArc(drv);
+  if (cur < 0) return { ok: false, code: 'not_ready', message: 'the car is not on a street yet' };
+  if (!Array.isArray(arcs) || !arcs.length || arcs[0] !== cur) return { ok: false, code: 'bad_request', message: 'a route to follow starts on the arc the car is on' };
+  for (let k = 1; k < arcs.length; k++) {
+    if ((drv.ctx.succ[arcs[k - 1]] || []).indexOf(arcs[k]) < 0) return { ok: false, code: 'bad_request', message: 'arc ' + arcs[k] + ' does not follow arc ' + arcs[k - 1] };
+  }
+  drv.route = { arcs: arcs.slice(1), next: 0, length: Math.max(0, +length || 0), turns: 0, waypoints: [], endAt: Math.max(0, +endAt || 0) };
+  const ent = drv.line.e[drv.at];
+  drv.chain.length = ent + 1;
+  const x = drv.line.x[drv.at];
+  const z = drv.line.z[drv.at];
+  drv.line = null;
+  odExtend(drv, x, z);
+  return { ok: true };
 }
 
 /**

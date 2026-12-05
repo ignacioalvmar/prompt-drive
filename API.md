@@ -930,9 +930,10 @@ tool or task works. There is no default pack. Error codes: `bad_session_config`,
 `pack_unavailable`, `pack_mismatch`, `hash_mismatch`, `tools_version_unsupported`,
 `map_mismatch`, `map_not_loaded`, `map_start_offset`, `road_graph_missing`.
 `content.map.apply('synth-town-01')` stages the map's scene config (reload).
-A content map is pinned on the native road or on one map world:
-`content.map.list()` gives each map's `world` (`'rural'` or
-`'map:ingolstadt-01@2026.12'`), `hand` and `pins`. Any other
+A content map is pinned on the native road, on one map world or on one open
+world: `content.map.list()` gives each map's `kind` (`'road'` or `'open'`),
+`world` (`'rural'`, `'map:ingolstadt-01@2026.12'` or
+`'open:ingolstadt-01@2026.12'`), `hand` and `pins`. Any other
 [guided world](#guided-worlds-preview) gives `map_mismatch` (`expected world
 "rural"`), and `map.apply` stores the map's world before it reloads:
 `content.map.apply('ingolstadt-01', '2026.12')` switches to the Ingolstadt map
@@ -950,6 +951,24 @@ road the car drives on. The road geometry is recorded
 once per page load: after a live regeneration (a seed or road-complexity
 change in the scene menu) the fingerprint still compares the road from
 before it and answers `map_mismatch`, so reload before checking a map again.
+**Open worlds** (map `ingolstadt-01-open@2026.12`, worlds-plan WP25). The map
+is the whole street network of the open world `open:ingolstadt-01@2026.12`
+and is pinned by its pack id (`pins.world_sha256`): `content.map.check`
+answers `map_pending` while the pack loads, `map_load_failed` if it failed and
+`map_mismatch` on another pack or any other world. A POI's
+`location.road_node_id` is a place, `<edge id>@<metres from the edge's first
+point>` (`e816133986_0@79.3`), on an edge of the map's `road-graph.json`
+(`topology: 'network'`); `validatePack(pack, { roadGraph })` checks the edge
+and the metres, and gives `unreachable` off the drive's core.
+`content.map.position()` gives the car's place (`{ id, edge, along, dir, x, y
+}`). Distances (`search_poi`, `get_poi`, `distance_m`) are metres by road from
+the car, along the legal way (one-ways, turns); `navigate_to` and
+`add_waypoint` plan that way, `content.routeView()` adds its `line` (flat
+`[x, z, ...]`) and each stop's `place`, and with the autopilot on the car
+drives it and stops at the last stop. A stop counts as reached within 25 m by
+road. The session forgets the saved open-world position, as it resets saved
+progress on the road.
+
 Sessions start at the map's start node. `map_start_offset` means the sim resumed a
 previous drive mid-route instead of starting at the map's start node; the saved
 progress is reset when it is reported, so reloading and loading the session again

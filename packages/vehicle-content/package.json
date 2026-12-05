@@ -1,6 +1,6 @@
 {
   "name": "@hcis/vehicle-content",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Shared content-pack contract for PromptDrive and WorlDrive: pack schema checks, canonical hashing, the deterministic vehicle-tools/1.0 resolver, tool schemas + provider adapters, and the failure labeler.",
   "type": "module",
   "main": "index.js",
