@@ -475,8 +475,16 @@ or outside the town moves to the nearest street. The API's
 `world.position()`, `world.road()`, `toLocal` / `toWgs84` and telemetry
 follow the street under the car ([`API.md`](API.md)).
 
-Still missing ([`worlds-plan.md`](worlds-plan.md) WP23-WP26):
-- the autopilot;
+**Autopilot in the open world.** Switch the autopilot on and the car
+drives the town by itself. It keeps to its street through junctions, takes
+one-way streets only their way, never turns round, never enters a dead
+end and stays inside the town. At each junction it picks the next street
+itself, mostly straight on or along the same street, the same way on
+every load from the same start. It slows for corners and keeps to the
+street's speed limit. Give it a route with `world.route({ waypoints })`
+([`API.md`](API.md)) and it drives there and stops.
+
+Still missing ([`worlds-plan.md`](worlds-plan.md) WP25-WP26):
 - traffic;
 - content sessions.
 

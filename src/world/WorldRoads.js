@@ -281,6 +281,11 @@
  *   _openLane()       { off, half }: the car's offset from its lane's centre
  *                     (+ to the driver's left, as the metrics measure it) and
  *                     the lane's half-width, or null off the streets
+ *   _openDrive(x, z, h, v, dt)  the open world's autopilot (WP24): where the
+ *                     car at (x, z), heading h, speed v steers to and how fast
+ *                     it may go, { x, z, speed, d }, { reset: true } when the
+ *                     car is lost or stuck, or null (brake) before the pack
+ *                     is ready or with no street near
  */
 
 import { terrainProfile } from '../../packages/world-plan/src/terrain.js';
@@ -298,6 +303,7 @@ import { URBAN_CHUNK } from '../../packages/world-plan/src/urban/plan.js';
 import { createSteerCorridor } from '../../packages/world-plan/src/corridor/steer.js';
 import { WORLD_DRAFT_KEY, decodeWorldDraft } from '../../packages/world-plan/src/chain/draft.js';
 import { OPEN_VERSION, OW_LIMITS, OW_EDGE_WALL, owIndex, owGround, owNearest, owLocate, owStartPose, owSnapPose, owInside, owWall } from '../../packages/world-plan/src/open/tiles.js';
+import { OPEN_DRIVE_VERSION, OD_LIMITS, odCreate, odDriver, odStep, odPlace, odRoute, odCurrentArc } from '../../packages/world-plan/src/open/drive.js';
 import { createProjection } from '../../packages/world-plan/src/projection.js';
 import { WC_LIMITS, wcBuild, wcDepth } from '../../packages/world-plan/src/water/carve.js';
 
@@ -528,6 +534,8 @@ const worldListeners = {
   // An open world: the car started or stopped driving against a one-way
   // street (the engine's own wrongWay update follows _openNode()).
   wrongWay: new Set(),
+  // An open world: the autopilot reached the end of a planned route.
+  driveEnd: new Set(),
 };
 
 /** Validate a spec or config without storing it (see header). */
@@ -1067,6 +1075,11 @@ const worldOpen = worldActive.open
     inside: null,
     frames: 0,
     locateMs: 0,
+    // The autopilot (WP24): the planner's view of the network, the driver
+    // (made the first time the autopilot drives) and what it has done.
+    driveCtx: null,
+    driveMs: null,
+    drive: null,
   }
   : null;
 
@@ -1082,6 +1095,15 @@ function adoptOpen(res) {
   }
   worldOpen.index = index;
   worldOpen.indexMs = Math.round(((typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) - t0) * 10) / 10;
+  // The autopilot's network: a pack it cannot plan on still drives by hand.
+  const t1 = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+  try {
+    worldOpen.driveCtx = odCreate(index, res.world.network, handSign());
+  } catch (e) {
+    worldOpen.driveCtx = null;
+    console.warn('WorldRoads: the open world autopilot cannot plan on this pack: ' + (e && e.message ? e.message : e));
+  }
+  worldOpen.driveMs = Math.round(((typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) - t1) * 10) / 10;
   worldOpen.ms = res.ms;
   worldOpen.licence = res.licence;
   worldOpen.osmBase = res.osmBase;
@@ -1113,6 +1135,7 @@ function adoptOpen(res) {
   try {
     const o = res.world && res.world.projection && res.world.projection.origin;
     worldOpenWorld = o ? createProjection(o) : null;
+    worldOpen.origin = o || null;
   } catch (_e) {
     worldOpenWorld = null;
   }
@@ -1237,6 +1260,151 @@ function openWrongWay(loc, h, v) {
   return a >= OPEN_WRONG_OFF;
 }
 
+/**
+ * The open world's autopilot (WP24). Farther than OPEN_DRIVE_LOST metres from
+ * its line for OPEN_DRIVE_LOST_S seconds, or standing still for
+ * OPEN_DRIVE_STUCK_S seconds while it should drive, the car is reset onto the
+ * nearest street (the engine's own autopilot resets after 5 s off its road
+ * and 3 s stuck).
+ */
+const OPEN_DRIVE_LOST = 6;
+const OPEN_DRIVE_LOST_S = 3;
+const OPEN_DRIVE_STUCK_S = 6;
+/** A jump this long in one frame is a reset or a new start (m). */
+const OPEN_DRIVE_JUMP = 20;
+/** Lateral acceleration is reported from the yaw rate smoothed over about this long (s), and not for this long after a reset (s). */
+const OPEN_DRIVE_YAW_S = 0.15;
+const OPEN_DRIVE_SETTLE_S = 1;
+
+function openDriveState() {
+  if (!worldOpen.drive) {
+    worldOpen.drive = {
+      drv: odDriver(worldOpen.driveCtx, worldOpen.name),
+      car: null,
+      yaw: 0,
+      lostS: 0,
+      stuckS: 0,
+      lastT: null,
+      last: null,
+      settleS: 0,
+      resetLog: [],
+      routeDone: false,
+      stats: { frames: 0, seconds: 0, metres: 0, resets: 0, lost: 0, stuck: 0, offStreet: 0, wrongWay: 0, latMax: 0, latOver: 0, stepMsMax: 0 },
+    };
+  }
+  return worldOpen.drive;
+}
+
+function openNow() {
+  return typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+}
+
+/** One autopilot frame (the _openDrive seam): see the header. */
+function openDrive(x, z, h, v, dt) {
+  if (!worldOpen || worldOpen.state !== 'ready' || !worldOpen.driveCtx || !finiteArgs(x, z, h, v)) return null;
+  const D = openDriveState();
+  const S = D.stats;
+  const sec = dt > 0 && dt < 0.5 ? dt : 1 / 60;
+  if (D.car && Math.hypot(x - D.car.x, z - D.car.z) > OPEN_DRIVE_JUMP) {
+    odPlace(D.drv, x, z, h);
+    D.car = null;
+    D.lostS = 0;
+    D.stuckS = 0;
+    D.settleS = OPEN_DRIVE_SETTLE_S;
+  }
+  D.settleS = Math.max(0, D.settleS - sec);
+  const t0 = openNow();
+  const t = odStep(D.drv, x, z, h, v);
+  S.stepMsMax = Math.max(S.stepMsMax, openNow() - t0);
+  // What the drive did this frame: on a street, the right way, how hard it turned.
+  S.frames += 1;
+  S.seconds += sec;
+  if (D.car) {
+    S.metres += Math.hypot(x - D.car.x, z - D.car.z);
+    const dh = Math.atan2(Math.sin(h - D.car.h), Math.cos(h - D.car.h));
+    const k = Math.min(1, sec / OPEN_DRIVE_YAW_S);
+    D.yaw = D.settleS > 0 ? 0 : D.yaw * (1 - k) + (dh / sec) * k;
+    const lat = Math.abs(v * D.yaw);
+    if (v > 2 && D.settleS <= 0) {
+      S.latMax = Math.max(S.latMax, lat);
+      if (lat > 3) S.latOver += 1;
+    }
+  }
+  if (worldOpen.car && worldOpen.car.ground !== 0) S.offStreet += 1;
+  if (worldOpen.wrongWay) S.wrongWay += 1;
+  D.car = { x, z, h };
+  D.last = t;
+  D.lastT = Date.now();
+  const reset = (why) => {
+    S.resets += 1;
+    S[why] += 1;
+    D.lostS = 0;
+    D.stuckS = 0;
+    D.car = null;
+    D.settleS = OPEN_DRIVE_SETTLE_S;
+    const at = { why, x: openRound(x), z: openRound(z), edge: worldOpen.loc ? worldOpen.loc.edge : null, name: worldOpen.loc ? worldOpen.loc.name : null, seconds: Math.round(S.seconds) };
+    if (D.resetLog.length < 20) D.resetLog.push(at);
+    console.warn('WorldRoads: open world autopilot ' + why + ' at (' + at.x + ', ' + at.z + ') on ' + (at.name || at.edge) + '; the car is reset onto the nearest street');
+    return { reset: true };
+  };
+  if (!t) {
+    D.lostS += sec;
+    return D.lostS > OPEN_DRIVE_LOST_S ? reset('lost') : null;
+  }
+  D.lostS = t.d > OPEN_DRIVE_LOST ? D.lostS + sec : 0;
+  if (D.lostS > OPEN_DRIVE_LOST_S) return reset('lost');
+  D.stuckS = v < 0.3 && t.speed > 1 ? D.stuckS + sec : 0;
+  if (D.stuckS > OPEN_DRIVE_STUCK_S) return reset('stuck');
+  if (t.done && !D.routeDone) {
+    D.routeDone = true;
+    const r = D.drv.route;
+    emitWorld('driveEnd', { world: worldActive.id, length: r ? Math.round(r.length) : null, x: openRound(x), z: openRound(z), edge: worldOpen.loc ? worldOpen.loc.edge : null, name: worldOpen.loc ? worldOpen.loc.name : null });
+  }
+  return { x: t.x, z: t.z, speed: t.speed, d: t.d };
+}
+
+/** The autopilot's state for open().drive. */
+function describeOpenDrive() {
+  const ctx = worldOpen.driveCtx;
+  if (!ctx) return null;
+  const D = worldOpen.drive;
+  const drv = D ? D.drv : null;
+  const arc = drv ? odCurrentArc(drv) : -1;
+  const st = arc >= 0 ? ctx.streetOf[arc] : null;
+  const r = drv ? drv.route : null;
+  const t = D ? D.last : null;
+  const S = D ? D.stats : null;
+  return {
+    version: OPEN_DRIVE_VERSION,
+    ms: worldOpen.driveMs,
+    core: Object.assign({}, ctx.stats),
+    active: !!(D && D.lastT && Date.now() - D.lastT < 500),
+    seed: drv ? drv.seed : worldOpen.name,
+    street: st ? { edge: st.id, name: st.name, cls: st.cls, core: !!ctx.core[arc] } : null,
+    target: t ? { speed: openRound(t.speed), d: openRound(t.d) } : null,
+    route: r ? { length: Math.round(r.length), arcs: r.arcs.length, left: t && t.left != null ? Math.round(t.left) : null, done: D.routeDone } : null,
+    resets: D ? D.resetLog.slice() : [],
+    stats: S ? Object.assign({}, S, { seconds: Math.round(S.seconds * 10) / 10, metres: Math.round(S.metres), latMax: openRound(S.latMax), stepMsMax: openRound(S.stepMsMax, 1000) }) : null,
+    limits: { latAcc: OD_LIMITS.latAcc, decel: OD_LIMITS.decel, turnR: OD_LIMITS.turnR },
+  };
+}
+
+/** Follow a planned route (planRouteFrom's waypoints), or drop it (null): see WorldRoads.openRoute. */
+function openSetRoute(waypoints, options) {
+  if (!worldOpen) return { ok: false, code: 'not_open', message: 'only an open world takes a planned route' };
+  if (worldOpen.state !== 'ready' || !worldOpen.driveCtx) return { ok: false, code: 'not_ready', message: 'the open world is still loading its pack' };
+  const D = openDriveState();
+  if (D.drv.line == null && D.car == null) {
+    const c = worldOpen.car;
+    if (!c || !odPlace(D.drv, c.x, c.z, c.h)) return { ok: false, code: 'not_ready', message: 'the car is not on a street yet' };
+  }
+  const origin = worldOpen.origin || null;
+  const res = odRoute(D.drv, waypoints, origin, options);
+  if (!res.ok) return { ok: false, code: res.code, message: res.message };
+  D.routeDone = false;
+  return { ok: true, value: waypoints == null ? null : { length: Math.round(res.length), arcs: res.arcs, turns: res.turns, waypoints: res.waypoints } };
+}
+
 function describeOpen() {
   if (!worldOpen) return null;
   const ix = worldOpen.index;
@@ -1261,6 +1429,7 @@ function describeOpen() {
     placed: worldOpen.placed,
     car: describeOpenCar(),
     locateMs: openRound(worldOpen.locateMs, 1000),
+    drive: describeOpenDrive(),
     error: worldOpen.error ? Object.assign({}, worldOpen.error) : null,
   };
 }
@@ -1378,6 +1547,27 @@ function openWall(x, z, out, cx, cz, h, wheels) {
     const b1 = b < 0 ? 0 : side;
     reach = Math.max(a0 * fm, a1 * fm) + Math.max(b0 * rm, b1 * rm) - (a * fm + b * rm);
     if (!(reach > 0)) reach = 0;
+    // The reach is exact against a wall's face. Near a building's corner the
+    // wall is a point, not a half-plane, and the reach along the way to it
+    // would count the middle of the car's side as touching a corner that
+    // stands clear of it (WP24, Appendix AB.5). Unless that point lies in the
+    // quarter, the quarter meets a wall only as deep as its deepest corner.
+    const px = x - w.nx * w.d;
+    const pz = z - w.nz * w.d;
+    const pa = (px - cx) * sh + (pz - cz) * ch;
+    const pb = (px - cx) * ch - (pz - cz) * sh;
+    const g = OPEN_WALL_HYST;
+    if (!(pa > a0 - g && pa < a1 + g && pb > b0 - g && pb < b1 + g)) {
+      let deep = -Infinity;
+      for (const qa of [a0, a1]) {
+        for (const qb of [b0, b1]) {
+          const q = owWall(worldOpen.index, cx + qa * sh + qb * ch, cz + qa * ch - qb * sh);
+          deep = Math.max(deep, q ? -q.d : -OW_LIMITS.wallReach);
+        }
+      }
+      // reach − d is how deep the quarter meets the wall; keep the shallower.
+      reach = Math.min(reach, Math.max(0, deep + w.d));
+    }
   }
   const raw = reach - w.d;
   // Which id the wheel knows the wall by, and on which side the engine holds it.
@@ -1636,6 +1826,18 @@ const WorldRoads = {
     const l = owLocate(worldOpen.index, x, z, hh, handSign());
     return l ? Object.assign(l, { ground: owGround(worldOpen.index, x, z) }) : null;
   },
+  /**
+   * An open world's autopilot (WP24): follow a planned route from the street
+   * the car drives, through `waypoints` ([{ x, z } | { lat, lon } | { vertex }],
+   * any via points then the end; `options` as world:route's), stopping at its
+   * end; or drop the route (`waypoints` null) and drive on by the autopilot's
+   * own choices. { ok, value: { length, arcs, turns, waypoints } | null } or
+   * { ok: false, code, message } (not_open, not_ready, bad_request,
+   * bad_waypoint, no_route).
+   */
+  openRoute(waypoints, options) {
+    return openSetRoute(waypoints, options);
+  },
   /** Forget an open world's saved pose and odometer (the next load starts at the pack's start); true if one was stored. */
   openForget() {
     if (!worldOpen) return false;
@@ -1821,6 +2023,7 @@ const WorldRoads = {
     if (!worldOpen || !worldOpen.car) return null;
     return { dist: openOdometer(), wrongWay: worldOpen.wrongWay };
   },
+  _openDrive: (x, z, h, v, dt) => openDrive(x, z, h, v, dt),
   _openLane() {
     const l = worldOpen && worldOpen.loc;
     if (!l || l.laneOffset === null || !(l.d < OW_LIMITS.reach)) return null;

@@ -263,3 +263,51 @@ export function planRoute(graph, request, origin) {
   }
   return { ok: true, arcs, waypoints: resolved, length, turns, options: opt };
 }
+
+/**
+ * Plan a route onward from arc `from` (a car already driving it, WP24)
+ * through `waypoints` (1-64: any via points, then the end; as planRoute's).
+ * The first leg leaves where `from` ends, by a turn `from` allows, so the
+ * route never starts with a U-turn. Returns planRoute's result, with `arcs`
+ * not including `from`.
+ */
+export function planRouteFrom(graph, from, waypoints, origin, options) {
+  if (!from || graph.arcs[from.index] !== from) return fail('bad_request', 'the route must start on an arc of this graph');
+  if (!Array.isArray(waypoints) || waypoints.length < 1 || waypoints.length > 64) return fail('bad_request', 'waypoints must list 1-64 points: any via points, then the end');
+  const oc = checkRouteOptions(options);
+  if (oc.error) return fail('bad_request', oc.error);
+  const opt = oc.value;
+  let proj = null;
+  if (waypoints.some((w) => w && w.lat !== undefined)) {
+    if (!origin) return fail('bad_request', 'lat / lon waypoints need the world origin');
+    proj = createProjection(origin);
+  }
+  const resolved = [{ vertex: from.to, distance: 0 }];
+  for (let i = 0; i < waypoints.length; i++) {
+    const role = i === waypoints.length - 1 ? 'end' : 'via';
+    const r = resolveWaypoint(graph, waypoints[i], role, proj, opt.snapMax);
+    if (r.error) return fail('bad_waypoint', 'waypoint ' + i + ' (' + role + '): ' + r.error, { waypoint: i });
+    resolved.push(r);
+  }
+  const arcs = [];
+  let at = from;
+  for (let i = 1; i < resolved.length; i++) {
+    if (resolved[i].vertex === at.to) continue;
+    const leg = searchLeg(graph, at.to, at, resolved[i].vertex, opt);
+    if (!leg) {
+      const a = at.to;
+      const b = resolved[i].vertex;
+      return fail('no_route', 'no route from vertex ' + a + ' to vertex ' + b + ' (waypoint ' + (i - 1) + '): ' + diagnose(graph, a, b), { waypoint: i - 1 });
+    }
+    for (const a of leg) arcs.push(a);
+    at = leg[leg.length - 1];
+  }
+  if (!arcs.length) return fail('bad_waypoint', 'the route ends where it starts', { waypoint: waypoints.length - 1 });
+  let length = 0;
+  const turns = [];
+  for (let k = 0; k < arcs.length; k++) {
+    length += arcs[k].len;
+    turns.push({ vertex: arcs[k].from, angle: graph.turn(k ? arcs[k - 1] : from, arcs[k]) });
+  }
+  return { ok: true, arcs, waypoints: resolved.slice(1), length, turns, options: opt };
+}

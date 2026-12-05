@@ -1469,6 +1469,27 @@ const PromptDrive = {
         error: wr.error(),
       }))),
       position: () => worldPosition(),
+      // An open world's planned route (WP24): route({ waypoints, options })
+      // plans from the street the car drives through the waypoints ([{ x, z } |
+      // { lat, lon } | { vertex }], via points then the end) and the autopilot
+      // follows it to its end (event worldDriveEnd); route(null) drops it and
+      // the autopilot drives on by its own choices; route() reads the drive.
+      route: need((wr, req) => {
+        if (!(wr._open && wr._open())) return err('not_open', { message: 'only an open world takes a planned route' });
+        if (req === undefined) {
+          const o = wr.open();
+          return o && o.drive ? ok(o.drive) : err('not_ready', { message: 'the open world is still loading its pack' });
+        }
+        let wps = null;
+        let opts;
+        if (req !== null) {
+          if (Array.isArray(req)) wps = req;
+          else if (req && typeof req === 'object' && Array.isArray(req.waypoints)) { wps = req.waypoints; opts = req.options; }
+          else return err('bad_request', { message: 'route({ waypoints, options }) takes a list of waypoints, or null to drop the route' });
+        }
+        const r = wr.openRoute(wps, opts);
+        return r.ok ? ok(r.value) : fail(r);
+      }),
       // WGS84 degrees -> world metres { x, z } (y is the engine's terrain).
       toLocal: need((wr, a, b) => {
         const g = geo(wr);
@@ -1700,6 +1721,7 @@ if (typeof window !== 'undefined' && window.PromptDriveBridge && worldRoads() &&
   }, e)));
   wr.on('routeEnd', (e) => b.emit('worldRouteEnd', e));
   wr.on('edge', (e) => b.emit('worldEdge', e));
+  wr.on('driveEnd', (e) => b.emit('worldDriveEnd', e));
   const loadError = (e) => b.emit('worldError', Object.assign({ kind: 'load' }, e));
   wr.on('loadError', loadError);
   // The check may have failed before this script ran.

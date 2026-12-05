@@ -597,6 +597,21 @@ test('walls: a wheel near a building or the town edge gets the engine\'s wall fi
   const hit = WR._openWall(free.x, free.z, o4, free.x, free.z, free.h, wheels);
   assert.equal(o4.wSolid, hit);
   assert.ok(host(WR.open()).walls.reports >= 3);
+  // A building's corner diagonal to a wheel (Regerstraße, Appendix AB.5):
+  // the middle of the car's side passes 0.7 m clear of it, so no contact,
+  // even for a wheel the engine holds on the wall (the hysteresis applied).
+  const rc = { x: -637.81, z: -869.93, h: 3.332 };
+  const rs = Math.sin(rc.h);
+  const rco = Math.cos(rc.h);
+  const rw = { x: rc.x - rco * 0.68, z: rc.z + rs * 0.68 }; // rear right
+  const corner = { insideWall: true, wi: 2910 };
+  WR._openWall(rw.x, rw.z, corner, rc.x, rc.z, rc.h, wheels);
+  assert.equal(corner.wi, 2910);
+  assert.ok(corner.wd < -0.3, 'phantom corner contact: ' + corner.wd);
+  // The same car 1 m further right meets the building's face.
+  const rf = { insideWall: true, wi: 2910 };
+  WR._openWall(rw.x - rco, rw.z + rs, rf, rc.x - rco, rc.z + rs, rc.h, wheels);
+  assert.ok(rf.wd > 0, 'face contact: ' + rf.wd);
   assert.deepEqual(host(WR.open()).walls.open, { kind: 36, street: 50 });
   // WP23: the Danube's shore is a wall too (off the bridges' spans).
   const danube = ix.zones.find((z) => z.id === 'r2535285');

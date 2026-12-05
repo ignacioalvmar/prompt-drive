@@ -208,21 +208,24 @@ modules, no dependencies, no I/O. `scripts/build-world.js` also bundles
 `packages/world-plan/src/terrain.js`, `stamps.js`, `deco.js`, `kits.js`,
 `hwkit.js`, `synth/rng.js`, `synth/profile.js`, `synth/highway.js`,
 `synth/suburban.js`, `synth/urban.js`, `corridor/steer.js`, `pack/hash.js`,
-`pack/pack.js`, `chain/draft.js`, `projection.js`, `mapkit/plan.js`,
-`mapkit/mesh.js`, `suburb/plan.js`, `urban/plan.js`, `open/tiles.js` and `water/carve.js` into `world.js`, in one scope with
+`pack/pack.js`, `chain/draft.js`, `projection.js`, `constants.js`,
+`route/graph.js`, `route/router.js`, `mapkit/plan.js`,
+`mapkit/mesh.js`, `suburb/plan.js`, `urban/plan.js`, `open/tiles.js`, `open/drive.js` and `water/carve.js` into `world.js`, in one scope with
 `src/world/`, so keep those files free of imports (except of each other:
 `pack/pack.js` and `chain/draft.js` import `pack/hash.js`, `suburb/plan.js` imports
 `mapkit/plan.js`, `synth/rng.js` and `pack/hash.js`, `synth/urban.js` imports
 `synth/rng.js`, `urban/plan.js` imports `mapkit/plan.js`, `synth/rng.js`,
 `synth/urban.js` and `pack/hash.js`, `open/tiles.js` imports `mapkit/plan.js` and
-`projection.js`, and the build strips every import) and
+`projection.js`, `route/router.js` imports `constants.js` and `projection.js`,
+`open/drive.js` imports `route/graph.js`, `route/router.js`, `constants.js`,
+`synth/rng.js` and `open/tiles.js`, and the build strips every import) and
 their top-level names distinct
 (`src/world/WorldPanel.js`, the settings-sidebar section, prefixes its names
 `WP_` / `wp`; the scenery files use `SC_` / `sc`, `source-suburb.js`
 `SC_SUBURB_` / `scSuburb`, `source-open.js` `SC_OPEN_` / `scOpen`; `hwkit.js` uses `HK_` / `hk`; `synth/suburban.js`
 uses `SU_` / `su`; `suburb/plan.js` uses `SB_` / `sb`; `synth/urban.js` uses
 `UR_` / `ur`; `urban/plan.js` uses `UB_` / `ub`; `pack/` uses `pk` /
-`PK_`; `chain/draft.js` uses `DR_` / `dr`; `mapkit/` uses `MK_` / `mk`; `open/tiles.js` uses `OW_` / `ow`; `water/carve.js` uses `WC_` / `wc`; `src/world/loader.js` uses `LD_` / `ld`). The API side
+`PK_`; `chain/draft.js` uses `DR_` / `dr`; `mapkit/` uses `MK_` / `mk`; `open/tiles.js` uses `OW_` / `ow`; `open/drive.js` uses `OD_` / `od`; `water/carve.js` uses `WC_` / `wc`; `src/world/loader.js` uses `LD_` / `ld`). The API side
 (`world.*` config keys, `PromptDrive.world.*`, world events) delegates to the
 facade: validation lives in `src/world/registry.js` (`WorldRoads.check`), not
 in `src/api/`. `stamps.js` reproduces the engine's `laneSync` /
@@ -275,7 +278,7 @@ on the map and snapped to a street with `owSnapPose` (`&openStart=x,z,h`).
 
 **Open worlds** (WP20 spike, worlds-plan Appendix X; WP21 open core,
 Appendix Y; WP22 walls, Appendix Z; WP23 water and bridges,
-Appendix AA; WP24-WP26 planned):
+Appendix AA; WP24 network autopilot, Appendix AB; WP25-WP26 planned):
 `open:<pack>` (`?world=open:ingolstadt-01@2026.12`) drives every street of a
 world pack instead of one route. Only packs pinned in `WORLD_OPEN_PACKS`
 (`src/world/registry.js`, by the pack id) load; `test/world/open.test.js`
@@ -321,7 +324,7 @@ for the whole body, a push on it levers another part of the body further
 in and spins the car up. Second, the engine keeps a wheel's side of a
 wall from the first `wd` it sees. So a wall new to a wheel is always
 handed over on the allowed side, and a wheel held beyond it gets the wall
-under a second id (`+10000000`). A start pose in a building or outside
+under a second id (`+10000000`). Near a building's corner the quarter's reach toward the nearest wall point overstates the contact, so unless that point lies in the quarter a wheel meets a wall only as deep as the quarter's deepest corner (WP24, Appendix AB.5; it only ever removes contacts). A start pose in a building or outside
 the town moves to the nearest clear street (`open().start.moved`).
 **Water and bridges** (WP23): water zones lie `OW_LIMITS.waterDepth`
 (2.5 m) below the ground behind quay walls, and their shores are walls
@@ -350,7 +353,7 @@ takes `_openPose` (the start pose, then the nearest street on Reset), the
 HUD odometer (`Bh.dist`) and the engine's wrong-way warning follow
 `_openNode()` (patch `WorldRoads open odometer and wrong way`; the
 warning comes on only on a street's own ribbon, never in a junction pad,
-where `owNearest` gives the highest class rank), and the autopilot, traffic tick and far-grid achievement stay off; the metrics' lane
+where `owNearest` gives the highest class rank), and the traffic tick and far-grid achievement stay off; the metrics' lane
 offset comes from `_openLane` and they log no node index. Where the car is
 is saved per pack in `localStorage['pd-open-pose:<pack>']` (`{ v: 1, x, z,
 h, metres }`, every 2 s and on `pagehide`); the next load starts there
@@ -365,8 +368,30 @@ telemetry `road`, `info().open` and `health()` on a failed pack. The
 engine's heightmap cache threw once it overflowed without ever visiting
 cell (0, 0), which only a road far from the origin does. It adds the missing
 access record and is a no-op wherever the engine did not throw before.
-Known gaps (WP24+): tunnels have no roof, there is no autopilot or traffic, and content
-and the nav and map apps still follow the dummy road.
+**Network autopilot** (WP24, Appendix AB): the engine's autopilot drives
+the network. Patch `WorldRoads open autopilot` returns early from its
+`update(e)` through `WR_openAuto`, which asks
+`WorldRoads._openDrive(x, z, heading, speed, dt)` for a target point and
+speed, steers to it with the engine's own pure-pursuit formula and steering
+lerp, and holds the speed with its accelerator and brake (no synthetic
+keys). `packages/world-plan/src/open/drive.js` (pure) builds the drive's
+network once per pack (`odCreate`: the route graph, so one-ways,
+`THETA_MAX`, no U-turns and turn restrictions hold, and its *core*, the
+largest strongly connected set of through-street arcs inside the town, so
+there is no dead end and no way out), draws each next arc from a seeded
+generator (the pack name; weighted to straight on and the same street),
+and lays the line: the outer lane's offset, eased toward the smaller lane
+at a joint and toward the kerb on a kerb-side turn, filleted, sampled every
+metre, with speeds under `OD_LIMITS.latAcc` (2.4 m/s²) and braked back at
+`decel`. `planRouteFrom` (`route/router.js`) plans a route from the arc
+the car is on; `WorldRoads.openRoute(waypoints, options)` (API
+`world.route`) follows it to its end, stops and emits `driveEnd`
+(`worldDriveEnd`). The facade resets the car onto the nearest street after
+3 s more than 6 m off its line or 6 s stuck, and counts `open().drive.stats`
+(resets, off-street and wrong-way frames, the peak lateral acceleration).
+Bump `OPEN_DRIVE_VERSION` when the drive changes for the same pack, seed and
+start. Known gaps (WP25+): tunnels have no roof, there is no traffic, and
+content and the nav and map apps still follow the dummy road.
 
 **Map scenery** (WP16, worlds-plan Appendix S): a map world's buildings, side
 streets and junction mouths. The plan is pure, in

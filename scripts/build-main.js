@@ -2051,6 +2051,65 @@ src = replaceOnce(
       return null;
     }
   };
+  // The autopilot in an open world (WP24): the facade's planner gives the
+  // point to steer to on the network and the speed to drive there; the car
+  // steers to it as the engine's autopilot steers to its target on its own
+  // road (an arc from the rear axle through the target, the same steering
+  // lerp) and holds the speed with the engine's accelerator and brake. It
+  // asks for a reset (onto the nearest street) when the car is lost or stuck.
+  // True when it drove this frame; false leaves the engine's own update.
+  const WR_openAuto = (ad, dt) => {
+    try {
+      const t = WR_get()._openDrive(Ae.position.x, Ae.position.z, Ae.heading, Ae.speed, dt);
+      const inp = ad.inputs;
+      if (!t || !isFinite(t.x) || !isFinite(t.z) || !isFinite(t.speed)) {
+        inp.accel = 0;
+        inp.brake = 1;
+        inp.steer = ad.pSteer * 0.5;
+        ad.pSteer = inp.steer;
+        return true;
+      }
+      if (t.reset) {
+        ad.reset();
+        ad.resetVehicle();
+        return true;
+      }
+      const dx = t.x - Ae.position.x;
+      const dz = t.z - Ae.position.z;
+      const dist = Math.max(0.5, Math.sqrt(dx * dx + dz * dz));
+      let ang = Ae.heading - Fl(dx, dz);
+      if (ang > Math.PI) {
+        ang -= Ed;
+      } else if (ang < -Math.PI) {
+        ang += Ed;
+      }
+      let steer = Math.atan(Ae.wheels.length / (dist / 2 / Math.sin(Math.abs(ang))));
+      if (!isFinite(steer)) steer = 0;
+      if (ang > 0) steer = -steer;
+      steer = Math.max(Math.min(Ae.metrics.maxSteer, steer), -Ae.metrics.maxSteer);
+      inp.steer = ad.pSteer * 0.5 + steer * 0.5;
+      ad.pSteer = inp.steer;
+      ad.targetSpeed = t.speed;
+      const v = Ae.speed;
+      if (v > t.speed + 0.2) {
+        inp.accel = 0;
+        inp.brake = Math.min(1, 0.1 + (v - t.speed) * 0.25);
+      } else if (v < t.speed) {
+        inp.accel = Ae.metrics.accel * Math.max(0.1, Math.min(1, (t.speed - v) / 2));
+        inp.brake = 0;
+      } else {
+        inp.accel = 0;
+        inp.brake = 0;
+      }
+      if (t.speed <= 0 && v < 0.3) {
+        inp.accel = 0;
+        inp.brake = 1;
+      }
+      return true;
+    } catch (wrErr) {
+      return false;
+    }
+  };
   const laneNextWidth = prevW => {`,
   'WorldRoads helpers',
 );
@@ -2240,41 +2299,16 @@ src = replaceOnce(
   'WorldRoads open traffic off',
 );
 
-// No autopilot in an open world yet: it follows the engine's road. Autodrive
-// stays off there (requests to switch it on are refused) and the stored
-// preference is kept for the other worlds. This runs before the helpers
-// above exist, so it asks the facade itself.
+// The autopilot in an open world (WP24) drives the pack's network through
+// the facade's planner (WR_openAuto) instead of following the dummy road.
 src = replaceOnce(
   src,
-  `  let de = le.autodrive == 1;
-  if (!de && le.autodrive !== false) {
-    de = window.localStorage.getItem("has-autodrive") !== null;
-  }
-  var ce = new class extends l {
-    set(e) {
-      super.set(e);`,
-  `  let de = le.autodrive == 1;
-  if (!de && le.autodrive !== false) {
-    de = window.localStorage.getItem("has-autodrive") !== null;
-  }
-  const WR_openNoAuto = () => {
-    try {
-      return !!(typeof window !== "undefined" && window.WorldRoads && window.WorldRoads._open && window.WorldRoads._open());
-    } catch (wrErr) {
-      return false;
-    }
-  };
-  if (de && WR_openNoAuto()) {
-    de = false;
-  }
-  var ce = new class extends l {
-    set(e) {
-      if (e && WR_openNoAuto()) {
-        super.set(false);
-        return;
-      }
-      super.set(e);`,
-  'WorldRoads open autodrive off',
+  `    update(e) {
+      this.vehicleAccel = (Ae.speed - this.pVehicleSpeed) / e;`,
+  `    update(e) {
+      if (WR_openC() && WR_openAuto(this, e)) return;
+      this.vehicleAccel = (Ae.speed - this.pVehicleSpeed) / e;`,
+  'WorldRoads open autopilot',
 );
 
 // The heightmap's constructor caches cell (0, 0) without an access record, so

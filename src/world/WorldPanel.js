@@ -354,7 +354,7 @@ class WorldPanel {
     if (kind === 'open' || open) {
       notes.push('An open world drives every street of an OpenStreetMap pack (map data © OpenStreetMap contributors, ODbL): ' +
         'turn wherever you like. A reload resumes where the car was, odometer included; <b>Forget position</b> starts the next load at the pack\'s start. ' +
-        'No autopilot or traffic yet, and buildings are not solid.');
+        'The autopilot drives the town by itself, choosing its own turns. No traffic yet.');
     }
     if (this.forgot) notes.push('Position forgotten: the next load starts at the pack\'s start.');
     notes.push(

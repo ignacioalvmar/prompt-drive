@@ -410,6 +410,7 @@ sim starts, except `position()`.
 | `world.position()` | Where the car is along the road, or on an open world's network (below). `not_ready` until the car is on the road. |
 | `world.toLocal(lat, lon)` | Map and open worlds: WGS84 degrees → world metres `{ x, z }` (x east, z south; the height is the engine's terrain). Also takes `{ lat, lon }`. |
 | `world.toWgs84(x, z)` | Map and open worlds: world metres → `{ lat, lon }`. Also takes `{ x, z }`. |
+| `world.route(req?)` | Open worlds (WP24): `route({ waypoints, options })` (or `route([...])`) plans a route from the street the car drives, through `waypoints` (any via points, then the end; each `{ x, z }`, `{ lat, lon }` or `{ vertex }`, snapped to the network) with the router's `options`, never starting with a U-turn, and the autopilot follows it to its end, stops and fires `worldDriveEnd` → `{ length, arcs, turns, waypoints }`. `route(null)` drops the route and the autopilot drives on by its own choices → `null`. `route()` reads the drive: `{ version, core: { arcs, coreArcs, coreKm }, active, seed, street, target: { speed, d }, route: { length, arcs, left, done } \| null, stats: { frames, seconds, metres, resets, lost, stuck, offStreet, wrongWay, latMax, latOver, stepMsMax }, limits }`. Errors: `not_open`, `not_ready`, `bad_request`, `bad_waypoint`, `no_route`. |
 | `world.road(k?)` | Map worlds: the OpenStreetMap edge under road node `k` (default: the car's node) → `{ node, edge, dir, name, ref, cls, junctions }`, or `null` on the run-out after the route end. The lead-in before the start lies along the first street and reports its edge. `junctions` lists the OSM node ids of junctions the node crosses (or `null`). Open worlds have no road nodes: `road()` is the car's street and `road({ x, z, heading })` the street at any point (heading defaults to 0), both as `street` in `world.position()` with `ground`, or `null` more than 25 m from a street; a number answers `bad_value`. |
 
 The three geographic calls answer `not_ready` while a map world is still
@@ -1121,6 +1122,7 @@ PromptDrive.subscribe((event, payload) => { … }); // every event
 | `worldReady` | `world.get().active` | World — the world's road is loaded and the car is on it (rural: when the engine attaches; guided: when the engine attaches to the world, again after a regeneration). |
 | `worldError` | `{ kind, code, message, … }` | World — `kind:'rejected'`: a `?world=` / `?map=` was refused at load (`code` as for `world.set`); `kind:'steer'`, `code:'bad_steer'`: the first unusable steer of this load (`world`, `node`, `detail`), the road continues straight; `kind:'load'`: a map world's files failed their check (`world`, `map`, `code`, `file`), and no road is built (see [Map worlds](#worlds--world)). |
 | `worldEdge` | `{ world, previous, node, edge, dir, name, ref, cls, junctions }` | World — map and open worlds: the car moved onto another OpenStreetMap edge (`previous` is the last edge id, `null` at the start). Fired first for the edge the car starts on; not fired on the run-out. On an open world `node` and `junctions` are `null`. |
+| `worldDriveEnd` | `{ world, length, x, z, edge, name }` | World — open worlds: the autopilot reached the end of a planned route (`world.route`) and stops there. Fired once per route. |
 | `worldRouteEnd` | `{ world, node, routeEndNode }` | World — the car passed the last table node; the endless run-out follows. Fired once per load. |
 | `vehicleState` | `{ changed, snapshot }` | Vehicle — fired for each `vehicle.set`. |
 | `vehicleReset` | `{ snapshot }` | Vehicle — fired by `vehicle.reset`. |
@@ -1577,9 +1579,17 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   when it changes. `world.position()`, `world.road()`, `world.toLocal` /
   `toWgs84`, telemetry `road` and `world.info().open` answer on the
   network, and `health()` reports a failed pack (`engine: 'error'`, title
-  *Open world not loaded*). **Not yet** (WP23-WP26): the autopilot
-  (switching it on is refused), traffic, content sessions and the nav and
-  map apps.
+  *Open world not loaded*). **Autopilot** (WP24): `dynamic.autodrive(true)`
+  drives the network with no input. It keeps to its street through
+  junctions, takes one-ways only their way, makes no U-turn, never enters a
+  dead end and stays inside the town, choosing at each junction from a
+  seeded draw (the same start gives the same drive). It slows for corners
+  to at most 2.4 m/s² of lateral acceleration and keeps to the street's
+  limit. `world.route({ waypoints, options })` plans a route from the
+  street the car is on and the autopilot follows it to its end, where it
+  stops (`worldDriveEnd`); `world.route(null)` drops it, and
+  `world.route()` reads `info().open.drive`. **Not yet** (WP25-WP26):
+  traffic, content sessions and the nav and map apps.
 - **Terrain:** a guided world brings its own ground. The highway, suburban
   and test kinds use the `gentle` profile: rolling ground
   about 30-70 m high, with no water, sea walls or bridges, and road grades
