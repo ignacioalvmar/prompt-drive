@@ -269,9 +269,12 @@ checks the pack, so a draft fails closed like any map. Its id
 (`map:draft-<12 hex>`) and progress suffix follow the corridor hash, so no
 content map matches it and drafts never share saved progress. The viewer
 opens the game at `./?map=…`, not `./index.html?…`: `npx serve` redirects
-`/index.html` and drops the query.
+`/index.html` and drops the query. On a pack pinned in `WORLD_OPEN_PACKS`
+it also opens the open world (`./?world=open:<pack>`), on a start picked
+on the map and snapped to a street with `owSnapPose` (`&openStart=x,z,h`).
 
-**Open worlds** (WP20 spike, worlds-plan Appendix X; WP21-WP26 planned):
+**Open worlds** (WP20 spike, worlds-plan Appendix X; WP21 open core,
+Appendix Y; WP22-WP26 planned):
 `open:<pack>` (`?world=open:ingolstadt-01@2026.12`) drives every street of a
 world pack instead of one route. Only packs pinned in `WORLD_OPEN_PACKS`
 (`src/world/registry.js`, by the pack id) load; `test/world/open.test.js`
@@ -282,29 +285,52 @@ which `source-open.js` hides (road, near and far grids, roadside, vegetation
 and sea; not the weather). `loader.js` `loadOpenWorld` fetches and checks
 the pack only, failing closed like a map, while `_defer` holds `generate()`.
 `packages/world-plan/src/open/tiles.js` is pure: `owIndex` (streets but
-tunnels, buildings, zones, an 8 m segment grid, the town box), `owTile`
-(250 m tiles: ribbon pieces by segment midpoint, buildings by centroid, the
-zones reaching in; every segment and building in exactly one tile),
-`owWanted`, `owGround`, `owLocate`, `owStartPose` and `owSnapPose`. Bump
-`OPEN_VERSION` (and the counts pinned in
-`packages/world-plan/test/open.test.js`) when they give other content for
-the same pack. `ScMapLayer` streams a tile source (`src.tiles`) in its own
+tunnels, buildings, zones, an 8 m segment grid, the town box, junction pads
+and sidewalks), `owTile` (250 m tiles: ribbon pieces by segment midpoint,
+buildings by centroid, pads and walks, the zones reaching in; every segment
+and building in exactly one tile), `owWanted`, `owGround`, `owLocate`,
+`owStartPose`, `owSnapPose` and `owDividerRatio`. **Junction pads**
+(WP21): at every vertex where two or more streets end (but two that run on
+straight at one width) a paved polygon of each street's cross-section at its
+setback and, between neighbouring streets, a kerb return (6 m, 3 m with a
+service street), a sharp corner, the outside of a bend or a straight side;
+each ribbon is trimmed to its pads (`rs` / `cum` start at the setback, so
+dashes run on) and its end sections are the pad's. **Sidewalks** (2 m,
+`MK_LIMITS.sideWalk`) line a street's side where a building's centroid
+stands within 40 m, end at the kerb returns and go round them; `owGround`
+answers 3 there. A street's lane divider follows its OSM lanes
+(`owDividerRatio`, read as `st.dratio` by `mkStreetArrays`; map worlds
+pass none and are unchanged). Bump `OPEN_VERSION` (now 2) and the counts
+pinned in `packages/world-plan/test/open.test.js` when they give other
+content for the same pack. `ScMapLayer` streams a tile source (`src.tiles`) in its own
 order with `keep(c)`, a per-tile origin, a ground item (a third mesh with a
 canvas texture of the land use, water included) and a ribbon lift per class
 rank. The engine seams ask `WR_openC()` (constant per page) and do nothing
 otherwise: `testGround`'s heightmap fallback takes the street code from
-`_openGround` (road grip and `onRoad` on a carriageway, the verge band
-beside it), `setPose` takes `_openPose` (the start pose, then the nearest
-street on Reset), and the autopilot, traffic tick and far-grid achievement
-stay off; the metrics' lane offset comes from `_openLane`. The
+`_openGround` (road grip and `onRoad` on a carriageway or pad, the verge
+band beside it, the ground raised by `_openKerb` on a sidewalk), `setPose`
+takes `_openPose` (the start pose, then the nearest street on Reset), the
+HUD odometer (`Bh.dist`) and the engine's wrong-way warning follow
+`_openNode()` (patch `WorldRoads open odometer and wrong way`; the
+warning comes on only on a street's own ribbon, never in a junction pad,
+where `owNearest` gives the highest class rank), and the autopilot, traffic tick and far-grid achievement stay off; the metrics' lane
+offset comes from `_openLane` and they log no node index. Where the car is
+is saved per pack in `localStorage['pd-open-pose:<pack>']` (`{ v: 1, x, z,
+h, metres }`, every 2 s and on `pagehide`); the next load starts there
+(`open().start.source` `'saved'`) unless `&openStart=` says otherwise, and
+the odometer runs on. `WorldRoads.openForget()` (the panel's *Forget
+position*) drops it; remove the key after browser tests. The API answers on
+the network: `world.position()` (`node` null; `street`, `edge`,
+`lateral`, `ground`, `odometer`, `wrongWay`), `world.road()` and
+`road({ x, z, heading })` (`WorldRoads.locate`), `toLocal` / `toWgs84`,
+telemetry `road`, `info().open` and `health()` on a failed pack. The
 `Heightmap cache access guard` patch is the one change on every path: the
 engine's heightmap cache threw once it overflowed without ever visiting
 cell (0, 0), which only a road far from the origin does. It adds the missing
 access record and is a no-op wherever the engine did not throw before.
-Known gaps (WP21+): junction corners are grass, buildings are not solid, the
-car can leave the town, water is painted flat ground, and the odometer,
-saved progress, `world.position()`, `world.road()` / `toLocal` and content
-still follow the dummy road.
+Known gaps (WP22+): buildings are not solid, the car can leave the town,
+water is painted flat ground, there is no autopilot or traffic, and content
+and the nav and map apps still follow the dummy road.
 
 **Map scenery** (WP16, worlds-plan Appendix S): a map world's buildings, side
 streets and junction mouths. The plan is pure, in

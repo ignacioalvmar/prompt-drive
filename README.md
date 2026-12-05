@@ -448,22 +448,29 @@ can place POIs along it ([content layer](#content-layer--vehicle-tools)).
 `world:check` rebuilds them. A session on the map fails closed if any other
 road is loaded, or if the map world failed or runs another route.
 
-**Driving anywhere (open world, preview).** A route ends: past its last
-node the road runs straight on through generic country. To drive the whole
-town instead, open the sim with `?world=open:ingolstadt-01@2026.12` (or pick
-**Open world** in the world section of the settings sidebar). Every street
-of the pack is drivable, and you can turn wherever you like. The town is
-streamed in 250 m tiles round the car, nearest-ahead first, so the tiles in
-front are built long before you reach them. Each tile has its streets,
-buildings and land use, with the Danube and the ponds painted blue. The car
-starts on a main street near the pack's origin.
-`&openStart=x,z,heading` starts it elsewhere for one load. **Reset** puts it
-back on the nearest street. This is a first spike
-([`worlds-plan.md`](worlds-plan.md) Appendix X), so several things are
-missing: the autopilot, traffic, odometer and saved progress, paved junction
-corners, solid buildings, and a town edge. Water is flat painted ground, and
-bridges are flat. Content sessions and `world.position()` don't work here
-yet. These come in WP21-WP26.
+**Driving anywhere (open world).** A route ends: past its last node the
+road runs straight on through generic country. To drive the whole town
+instead, open the sim with `?world=open:ingolstadt-01@2026.12` (or pick
+**Open world** and the pack in the world section of the settings sidebar).
+Every street of the pack is drivable, and you can turn wherever you like.
+The town is streamed in 250 m tiles round the car, nearest-ahead first, so
+the tiles in front are built long before you reach them. Each tile has its
+streets, with lane markings by their OpenStreetMap lanes, paved junctions
+with rounded kerbs, sidewalks where houses stand, buildings and land use,
+with the Danube and the ponds painted blue. The odometer counts the metres
+driven, and the wrong-way warning shows on one-way streets (on the street
+itself, not while you turn through a junction). A reload
+resumes where the car was, odometer included; **Forget position** in the
+sidebar starts the next load on a main street near the pack's origin
+instead. `&openStart=x,z,heading` starts it elsewhere for one load, and the
+world viewer (below) opens the game on a street picked on its map.
+**Reset** puts the car back on the nearest street. The API's
+`world.position()`, `world.road()`, `toLocal` / `toWgs84` and telemetry
+follow the street under the car ([`API.md`](API.md)). Still missing
+([`worlds-plan.md`](worlds-plan.md) WP22-WP26): the autopilot, traffic,
+solid buildings and a town edge, content sessions, and real water and
+bridges (water is flat painted ground, and bridges are flat). See
+Appendices X and Y.
 
 The tools run in Node, with no dependencies:
 

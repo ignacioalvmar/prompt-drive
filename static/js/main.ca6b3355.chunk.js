@@ -3935,16 +3935,43 @@
     return WR_openCache;
   };
   // What a wheel at (x, z) stands on in an open world, off the engine's near
-  // cells: a street (road grip, on the road), its verge band, or the ground
-  // (the engine's own answer, grass, stands).
+  // cells: a street or a junction pad (road grip, on the road), its verge
+  // band, a sidewalk (paved, a kerb higher, off the road), or the ground (the
+  // engine's own answer, grass, stands).
   const WR_openGround = (x, z, out) => {
     try {
-      const c = WR_get()._openGround(x, z);
+      const wr = WR_get();
+      const c = wr._openGround(x, z);
       if (c === 0) {
         out.f = Wt;
         out.r = true;
       } else if (c === 1) {
         out.f = Et;
+      } else if (c === 3) {
+        out.f = Wt;
+        const k = wr._openKerb;
+        out.h += typeof k === "number" && isFinite(k) ? k : 0.1;
+      }
+    } catch (wrErr) {}
+  };
+  // The odometer and the wrong-way warning in an open world (WP21), from the
+  // facade's locator on the pack's streets instead of the idle dummy road:
+  // the same HUD distance, U-turn icon and wrongWay update the engine gives on
+  // its own road.
+  const WR_openNode = () => {
+    try {
+      const st = WR_get()._openNode();
+      if (!st) return;
+      if (isFinite(st.dist)) Bh.dist = st.dist;
+      if (st.wrongWay && !Ae.wrongWay) {
+        el.sendUpdate("wrongWay");
+        Ae.wrongWay = true;
+        gd.set(ld.UTurn);
+      } else if (!st.wrongWay && Ae.wrongWay) {
+        Ae.wrongWay = false;
+        if (gd.value == ld.UTurn) {
+          gd.set(ld.None);
+        }
       }
     } catch (wrErr) {}
   };
@@ -20271,7 +20298,8 @@
             lateralOffset: _moff,
             laneHalfL: _mhalf,
             laneHalfR: _mhalf,
-            nodeIndex: si.vehicleIndex,
+            // An open world has no road nodes (the dummy road stands still).
+            nodeIndex: WR_openC() ? null : si.vehicleIndex,
             onRoad: Ae.onRoad,
             collided: this.didCollide,
             vehicle: Fe.value.type,
@@ -21056,6 +21084,7 @@
           }
         }
         Bh.dist = (si.vehicleNode.i - si.initIndex + jh.accumulatedProgress) * 10;
+        if (WR_openC()) WR_openNode();
         if (this.analytics.rawDS > this.nextUpdateDistance) {
           this.nextUpdateDistance = this.analytics.rawDS + this.nextUpdateIncrement;
           if (this.nextUpdateIncrement < this.maxUpdateIncrement) {

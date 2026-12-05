@@ -6085,7 +6085,8 @@ function mkStreetArrays(road, st, heightAt, opts) {
   let lp = MK_PLAIN;
   if (st.marked) {
     const total = Math.max(1, st.lanes);
-    lp = [st.hw, total, st.oneway ? -1 : 0];
+    // An open world's street sets its own divider (tiles.js owDividerRatio).
+    lp = [st.hw, total, typeof st.dratio === 'number' ? st.dratio : st.oneway ? -1 : 0];
   }
   for (const p of st.pieces) {
     const marked = st.marked && !p.corner;
@@ -8189,26 +8190,33 @@ function createUrbanPlan(opts) {
 
 
 /* --- tiles.js --- */
-// Open worlds (worlds-plan.md WP20, Appendix X): the pure side of driving
-// every street of a world pack instead of one route.
+// Open worlds (worlds-plan.md WP20-WP21, Appendices X and Y): the pure side
+// of driving every street of a world pack instead of one route.
 //
 // owIndex(world) indexes a decoded pack (pack/pack.js decodeWorldPack's
 // `world`): its streets (every network edge but tunnels) with their
 // half-widths, as mapkit/plan.js draws side streets; its buildings and land
 // use zones; a grid of street segments for ground and nearest-street queries;
-// and the pack's data box (its Overpass bbox) on the world plane.
+// and the pack's data box (its Overpass bbox) on the world plane. Where
+// streets meet, a junction pad paves the corners between them (kerb returns,
+// owJunctions) and each street's ribbon runs from pad to pad; streets of the
+// walk classes get sidewalks on each side where buildings stand near, round
+// the pads' corners too.
 //
 // The world is cut into square tiles of OW_LIMITS.tile metres, addressed by
 // (ix, iz) = floor(x / tile), floor(z / tile). owTile(index, ix, iz) gives a
 // tile's content: each street's ribbon pieces whose segments have their
 // midpoint in the tile (a piece runs on to the first point of the next tile,
 // and its end cross-sections are computed with the neighbouring points, so
-// pieces of neighbouring tiles meet edge to edge), the buildings whose
-// centroid is in the tile, and the land use zones that reach into it. Every
-// street segment and every building is in exactly one tile.
+// pieces of neighbouring tiles meet edge to edge), the pads whose vertex is
+// in the tile, the sidewalk pieces split like the ribbons, the buildings
+// whose centroid is in the tile, and the land use zones that reach into it.
+// Every street segment, pad, sidewalk segment and building is in exactly one
+// tile.
 //
-// owGround(index, x, z) says what the wheels are on: 0 a carriageway, 1 the
-// verge band beside one (OW_LIMITS.band, the engine's own), 2 the ground.
+// owGround(index, x, z) says what the wheels are on: 0 a carriageway or a
+// pad, 1 the verge band beside a carriageway (OW_LIMITS.band, the engine's
+// own), 2 the ground, 3 a sidewalk (OW_LIMITS.kerb high).
 // owLocate finds the street under or near the car and its lane; owStartPose
 // and owSnapPose place the car on a street.
 //
@@ -8219,7 +8227,7 @@ function createUrbanPlan(opts) {
 
 
 /** Bump when owIndex / owTile give other content for the same pack. */
-const OPEN_VERSION = 1;
+const OPEN_VERSION = 2;
 const OW_LIMITS = Object.freeze({
   // Tile side (m).
   tile: 250,
@@ -8236,8 +8244,44 @@ const OW_LIMITS = Object.freeze({
   // Ground texture: pixels per tile side.
   groundPx: 128,
   // Street ribbons lie this much higher per class rank (m), so where two
-  // overlap at a junction the more important one is drawn on top.
-  liftStep: 0.01,
+  // overlap outside a junction pad the more important one is drawn on top.
+  liftStep: 0.002,
+  // Junction pads lie this high (m), above every ribbon (rank <= 10).
+  padLift: 0.025,
+  // Junctions: a pad reaches at most this far along a street (m).
+  padMax: 25,
+  // and at least this far.
+  padMin: 1,
+  // The direction of a street end is taken over this much of it (m).
+  endReach: 6,
+  // Two streets meeting this straight (rad between their ends) with half-widths
+  // this close (m) need no pad: their ribbons join.
+  straight: (160 * Math.PI) / 180,
+  straightHw: 0.5,
+  // Gaps between two streets this close to a straight line (rad) are a straight
+  // side; gaps this small (rad) a cap.
+  straightGap: (5 * Math.PI) / 180,
+  capGap: (5 * Math.PI) / 180,
+  // Two streets this close (rad) whose edges part beyond the pads' reach are
+  // a fork: the pad covers both cross-sections as one.
+  fork: (30 * Math.PI) / 180,
+  // Kerb returns: radius between two streets (m), between a service street and
+  // another, the longest tangent (the radius shrinks to fit), and the smallest
+  // radius kept (a smaller one is a sharp corner).
+  returnR: 6,
+  returnRService: 3,
+  returnTangentMax: 12,
+  returnMin: 1,
+  // A kerb return's arc is drawn in steps of at most this angle (rad).
+  arcStep: (10 * Math.PI) / 180,
+  // Sidewalks: width and kerb height (m), as the map scenery's side streets.
+  walk: MK_LIMITS.sideWalk,
+  kerb: MK_LIMITS.sideKerb,
+  // A street gets sidewalks where a building's centroid stands this near (m).
+  walkNear: 40,
+  // A sidewalk keeps this far from other carriageways (m) and is at least this long.
+  walkGap: 0.3,
+  walkMinLen: 2,
 });
 
 // Street classes and their rank (draw order at junctions; which street the
@@ -8256,6 +8300,13 @@ const OW_MARKED = Object.freeze({
 
 // Classes the car may start on (owStartPose).
 const OW_START = Object.freeze({ primary: true, secondary: true, tertiary: true });
+
+// Classes whose streets get sidewalks where buildings stand near
+// (mapkit/plan.js MK_STREET_WALKS).
+const OW_WALK_CLS = Object.freeze({
+  primary: true, secondary: true, tertiary: true, primary_link: true, secondary_link: true, tertiary_link: true,
+  unclassified: true, residential: true, living_street: true,
+});
 
 // Land use colours of the ground texture (sRGB), and the base colour (grass).
 const OW_GROUND = Object.freeze({
@@ -8331,6 +8382,365 @@ function owDataBox(world, streets) {
   return box;
 }
 
+/** Length of flat polyline p (m). */
+function owLength(p) {
+  let l = 0;
+  for (let i = 2; i < p.length; i += 2) l += Math.hypot(p[i] - p[i - 2], p[i + 1] - p[i - 1]);
+  return l;
+}
+
+/**
+ * Point and unit direction at arc length a along flat polyline p (clamped):
+ * { x, z, tx, tz }. At a vertex the segment starting there is taken, or with
+ * `late` the one ending there.
+ */
+function owFrameAt(p, a, late) {
+  const n = p.length >> 1;
+  let acc = 0;
+  let tx = 1;
+  let tz = 0;
+  for (let j = 0; j + 1 < n; j++) {
+    const ax = p[2 * j];
+    const az = p[2 * j + 1];
+    const dx = p[2 * j + 2] - ax;
+    const dz = p[2 * j + 3] - az;
+    const l = Math.hypot(dx, dz);
+    if (l > 0) {
+      tx = dx / l;
+      tz = dz / l;
+    }
+    if ((l > 0 && (late ? a <= acc + l : a < acc + l)) || j + 2 >= n) {
+      const u = l > 0 ? Math.max(0, Math.min(1, (a - acc) / l)) : 0;
+      return { x: ax + dx * u, z: az + dz * u, tx, tz };
+    }
+    acc += l;
+  }
+  return { x: p[0], z: p[1], tx, tz };
+}
+
+/** The part of flat polyline p from arc length a to b (vertices within 1 cm of either end dropped). */
+function owSubLine(p, a, b, length) {
+  if (a <= 0 && b >= length) return p.slice();
+  const f0 = owFrameAt(p, a, false);
+  const out = [f0.x, f0.z];
+  let acc = 0;
+  for (let i = 2; i < p.length; i += 2) {
+    acc += Math.hypot(p[i] - p[i - 2], p[i + 1] - p[i - 1]);
+    if (acc <= a + 0.01) continue;
+    if (acc >= b - 0.01) break;
+    out.push(p[i], p[i + 1]);
+  }
+  const f1 = owFrameAt(p, b, true);
+  out.push(f1.x, f1.z);
+  return out;
+}
+
+/** Whether (x, z) is inside closed flat polygon `loop` (even-odd). */
+function owInPoly(loop, x, z) {
+  let inside = false;
+  const n = loop.length >> 1;
+  for (let i = 0, j = n - 1; i < n; j = i++) {
+    const xi = loop[2 * i];
+    const zi = loop[2 * i + 1];
+    const xj = loop[2 * j];
+    const zj = loop[2 * j + 1];
+    if (zi > z !== zj > z && x < ((xj - xi) * (z - zi)) / (zj - zi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
+/**
+ * Where street a's next-side edge (offset ha) meets street b's previous-side
+ * edge (offset hb), both through (cx, cz): { pa, pb, x, z } (pa, pb along each
+ * street from the vertex), or null when they are parallel.
+ */
+function owEdgeMeet(cx, cz, a, ha, b, hb) {
+  // t_a pa - t_b pb = -m_a ha - m_b hb, m = (-tz, tx).
+  const rx = a.tz * ha + b.tz * hb;
+  const rz = -a.tx * ha - b.tx * hb;
+  const det = -(a.tx * b.tz - a.tz * b.tx);
+  if (Math.abs(det) < 1e-9) return null;
+  const pa = (rx * -b.tz - rz * -b.tx) / det;
+  const pb = (a.tx * rz - a.tz * rx) / det;
+  return { pa, pb, x: cx + a.tx * pa - a.tz * ha, z: cz + a.tz * pa + a.tx * ha };
+}
+
+/**
+ * The corner of a junction at (cx, cz) between end a and the next end b
+ * counter-clockwise, `alpha` (rad) apart. Ends carry { tx, tz } (unit, away
+ * from the vertex), hw, smax and s (the street). Returns { kind, pts, needA,
+ * needB, ... }: kind 'arc' (a kerb return), 'sharp' (the edges' meeting
+ * point), 'reflex' (the outside of a bend: the edges meet behind or beside
+ * the vertex) or 'chord' (a straight side, or no corner fits); pts the outline
+ * between the two streets' edges, needA / needB how far along each street the
+ * pad must reach for it.
+ */
+function owCorner(cx, cz, a, b, alpha) {
+  const L = OW_LIMITS;
+  const chord = { kind: 'chord', pts: [], needA: 0, needB: 0 };
+  if (Math.abs(alpha - Math.PI) <= L.straightGap) return { ...chord, straight: true };
+  if (alpha < L.capGap) return { ...chord, kind: 'fork' };
+  if (alpha > 2 * Math.PI - L.capGap) return chord;
+  const P = owEdgeMeet(cx, cz, a, a.hw, b, b.hw);
+  if (!P) return chord;
+  if (alpha > Math.PI) {
+    if (Math.abs(P.pa) > L.padMax || Math.abs(P.pb) > L.padMax) return chord;
+    const Q = owEdgeMeet(cx, cz, a, a.hw + L.walk, b, b.hw + L.walk);
+    return { kind: 'reflex', pts: [[P.x, P.z]], needA: Math.max(0, P.pa), needB: Math.max(0, P.pb), outer: Q ? [Q.x, Q.z] : null };
+  }
+  // Nearly straight on, the wider street's edge runs on past the vertex: a
+  // change of width, no corner.
+  if (alpha >= L.straight && (P.pa < 0 || P.pb < 0)) return chord;
+  // The edges part beyond a pad's reach (a short street, or a fork): the pad
+  // reaches as far toward their meeting point as it may.
+  if (P.pa > a.smax || P.pb > b.smax) {
+    const far = { ...chord, needA: Math.min(a.smax, Math.max(0, P.pa)), needB: Math.min(b.smax, Math.max(0, P.pb)) };
+    if (alpha < L.fork) far.kind = 'fork';
+    return far;
+  }
+  let R = a.s.cls === 'service' || b.s.cls === 'service' ? L.returnRService : L.returnR;
+  const tanH = Math.tan(alpha / 2);
+  let td = R / tanH;
+  const tdMax = Math.min(L.returnTangentMax, a.smax - P.pa, b.smax - P.pb);
+  if (td > tdMax) {
+    td = Math.max(0, tdMax);
+    R = td * tanH;
+  }
+  if (R < L.returnMin) return { kind: 'sharp', pts: [[P.x, P.z]], needA: Math.max(0, P.pa), needB: Math.max(0, P.pb) };
+  // Tangent points on both edges and the arc's centre, in the gap.
+  const Ta = P.pa + td;
+  const Tb = P.pb + td;
+  const ox = cx + a.tx * Ta - a.tz * (a.hw + R);
+  const oz = cz + a.tz * Ta + a.tx * (a.hw + R);
+  const bx = cx + b.tx * Tb + b.tz * b.hw;
+  const bz = cz + b.tz * Tb - b.tx * b.hw;
+  // From the centre, the first tangent point lies at -m_a, m_a = (-tz, tx).
+  const a0 = Math.atan2(-a.tx, a.tz);
+  let sw = Math.atan2(bz - oz, bx - ox) - a0;
+  while (sw > Math.PI) sw -= 2 * Math.PI;
+  while (sw <= -Math.PI) sw += 2 * Math.PI;
+  const n = Math.max(1, Math.ceil(Math.abs(sw) / L.arcStep));
+  const pts = [];
+  for (let k = 0; k <= n; k++) {
+    const t = a0 + (sw * k) / n;
+    pts.push([ox + R * Math.cos(t), oz + R * Math.sin(t)]);
+  }
+  return { kind: 'arc', pts, needA: Math.max(0, Ta), needB: Math.max(0, Tb), arc: { ox, oz, R, a0, sw, n } };
+}
+
+/**
+ * Arc length from one end of flat polyline p (length len) to its first point
+ * d metres from (cx, cz), or len when it never gets that far.
+ */
+function owArcAt(p, len, atStart, cx, cz, d) {
+  if (d <= 0) return 0;
+  const n = p.length >> 1;
+  let acc = 0;
+  for (let k = 0; k + 1 < n; k++) {
+    const i = atStart ? k : n - 1 - k;
+    const j = atStart ? k + 1 : n - 2 - k;
+    const ax = p[2 * i] - cx;
+    const az = p[2 * i + 1] - cz;
+    const dx = p[2 * j] - cx - ax;
+    const dz = p[2 * j + 1] - cz - az;
+    const l = Math.hypot(dx, dz);
+    if (Math.hypot(ax + dx, az + dz) >= d) {
+      // |a + u (b - a)| = d, the larger root.
+      const A = dx * dx + dz * dz;
+      const B = 2 * (ax * dx + az * dz);
+      const C = ax * ax + az * az - d * d;
+      const disc = B * B - 4 * A * C;
+      const u = A > 0 && disc >= 0 ? (-B + Math.sqrt(disc)) / (2 * A) : 1;
+      return acc + Math.max(0, Math.min(1, u)) * l;
+    }
+    acc += l;
+  }
+  return len;
+}
+
+/**
+ * Junction pads of the streets (worlds-plan Appendix Y): at every vertex
+ * where two or more streets end, but two streets that run on straight at
+ * the same width, a paved polygon: each street's cross-section at its
+ * setback, and between consecutive streets a kerb return, a sharp corner,
+ * the outside of a bend or a straight side. Each street is taken as straight
+ * from the vertex: first toward its point OW_LIMITS.endReach along, then
+ * toward its point at the setback that gives, fitting the corners again
+ * until the setbacks settle (four times at most). A setback is a distance
+ * from the vertex. Sets each street's padStart / padEnd, its end record: set,
+ * the setback; cut, the arc length from the street's end to its point at the
+ * setback, where its ribbon starts; ax, az / bx, bz, the cross-section there
+ * on the end's previous / next side; walkNext / walkPrev, the arc lengths
+ * where its sidewalks end on the end's next and previous side. Returns
+ * { pads, stats }.
+ */
+function owJunctions(streets) {
+  const L = OW_LIMITS;
+  const byV = new Map();
+  for (const s of streets) {
+    if (s.from == null || s.to == null) continue;
+    for (const atStart of [true, false]) {
+      const v = atStart ? s.from : s.to;
+      let list = byV.get(v);
+      if (!list) byV.set(v, (list = []));
+      list.push({ s, atStart });
+    }
+  }
+  const pads = [];
+  const stats = { pads: 0, joins: 0, arc: 0, sharp: 0, reflex: 0, chord: 0, fork: 0 };
+  // Direction of end e from (cx, cz) toward its street's point `reach` along.
+  const aim = (e, cx, cz, reach) => {
+    const s = e.s;
+    const f = owFrameAt(s.pts, e.atStart ? reach : s.length - reach, !e.atStart);
+    let tx = f.x - cx;
+    let tz = f.z - cz;
+    const l = Math.hypot(tx, tz);
+    if (l > 1e-6) {
+      tx /= l;
+      tz /= l;
+    } else {
+      tx = e.atStart ? f.tx : -f.tx;
+      tz = e.atStart ? f.tz : -f.tz;
+    }
+    e.tx = tx;
+    e.tz = tz;
+    e.phi = Math.atan2(tz, tx);
+  };
+  // Corners between consecutive ends counter-clockwise, and each end's setback.
+  const fit = (ends, cx, cz) => {
+    ends.sort((p, q) => p.phi - q.phi || p.s.i - q.s.i || (p.atStart ? 0 : 1) - (q.atStart ? 0 : 1));
+    const n = ends.length;
+    const corners = [];
+    for (let k = 0; k < n; k++) {
+      const a = ends[k];
+      const b = ends[(k + 1) % n];
+      corners.push(owCorner(cx, cz, a, b, b.phi - a.phi + (k === n - 1 ? 2 * Math.PI : 0)));
+    }
+    for (let k = 0; k < n; k++) {
+      const e = ends[k];
+      e.set = Math.min(e.smax, Math.max(L.padMin, corners[k].needA, corners[(k + n - 1) % n].needB));
+    }
+    return corners;
+  };
+  const keys = [...byV.keys()].sort((p, q) => p - q);
+  for (const v of keys) {
+    const ends = byV.get(v);
+    if (ends.length < 2) continue;
+    let cx = 0;
+    let cz = 0;
+    for (const e of ends) {
+      const p = e.s.pts;
+      const m = p.length >> 1;
+      cx += e.atStart ? p[0] : p[2 * m - 2];
+      cz += e.atStart ? p[1] : p[2 * m - 1];
+    }
+    cx /= ends.length;
+    cz /= ends.length;
+    for (const e of ends) {
+      e.hw = e.s.hw;
+      e.smax = Math.min(L.padMax, e.s.length / 2);
+      aim(e, cx, cz, Math.min(L.endReach, e.s.length / 2));
+    }
+    if (ends.length === 2 && ends[0].tx * ends[1].tx + ends[0].tz * ends[1].tz <= Math.cos(L.straight) && Math.abs(ends[0].hw - ends[1].hw) <= L.straightHw) {
+      stats.joins += 1;
+      continue;
+    }
+    let corners = fit(ends, cx, cz);
+    for (let pass = 0; pass < 4; pass++) {
+      const before = ends.map((e) => e.set);
+      for (const e of ends) aim(e, cx, cz, owArcAt(e.s.pts, e.s.length, e.atStart, cx, cz, e.set));
+      corners = fit(ends, cx, cz);
+      if (ends.every((e, k) => Math.abs(e.set - before[k]) < 0.05)) break;
+    }
+    const n = ends.length;
+    for (let k = 0; k < n; k++) {
+      const e = ends[k];
+      const cn = corners[k];
+      const cp = corners[(k + n - 1) % n];
+      stats[cn.kind] += 1;
+      // The cross-section at the setback, square to the end's direction, on
+      // the lines the corners were fitted to (the street's ribbon is cut
+      // where the street is as far from the vertex, and starts on it).
+      e.mx = -e.tz;
+      e.mz = e.tx;
+      e.cut = owArcAt(e.s.pts, e.s.length, e.atStart, cx, cz, e.set);
+      const qx = cx + e.tx * e.set;
+      const qz = cz + e.tz * e.set;
+      e.ax = qx - e.mx * e.hw;
+      e.az = qz - e.mz * e.hw;
+      e.bx = qx + e.mx * e.hw;
+      e.bz = qz + e.mz * e.hw;
+      // Sidewalks end at the kerb return's tangent point, else at the pad.
+      e.walkNext = cn.kind === 'arc' ? owArcAt(e.s.pts, e.s.length, e.atStart, cx, cz, Math.min(e.set, cn.needA)) : e.cut;
+      e.walkPrev = cp.kind === 'arc' ? owArcAt(e.s.pts, e.s.length, e.atStart, cx, cz, Math.min(e.set, cp.needB)) : e.cut;
+      if (e.atStart) e.s.padStart = e;
+      else e.s.padEnd = e;
+    }
+    // Outline: each end's cross-section, then the corner to the next end
+    // (points within 1 cm of the last one dropped).
+    const loop = [];
+    const put = (x, z) => {
+      const m = loop.length;
+      if (m && Math.hypot(x - loop[m - 2], z - loop[m - 1]) < 0.01) return;
+      loop.push(x, z);
+    };
+    // A fork's two streets share one side: from the first's far edge to the
+    // second's.
+    for (let k = 0; k < n; k++) {
+      const e = ends[k];
+      if (corners[(k + n - 1) % n].kind !== 'fork') put(e.ax, e.az);
+      if (corners[k].kind !== 'fork') put(e.bx, e.bz);
+      for (const q of corners[k].pts) put(q[0], q[1]);
+    }
+    while (loop.length > 6 && Math.hypot(loop[0] - loop[loop.length - 2], loop[1] - loop[loop.length - 1]) < 0.01) loop.length -= 2;
+    pads.push({ i: pads.length, v, x: cx, z: cz, ends, corners, loop, box: owBox(loop) });
+    stats.pads += 1;
+  }
+  return { pads, stats };
+}
+
+/** Grid key of cell (a, b) for every cell box b reaches (padded by r). */
+function owCellsOf(box, r, cell, fn) {
+  const a0 = Math.floor((box.x0 - r) / cell);
+  const a1 = Math.floor((box.x1 + r) / cell);
+  const b0 = Math.floor((box.z0 - r) / cell);
+  const b1 = Math.floor((box.z1 + r) / cell);
+  for (let a = a0; a <= a1; a++) for (let b = b0; b <= b1; b++) fn(owKey(a, b));
+}
+
+/** Which sides (+1 right, -1 left) of street s have a building centroid within OW_LIMITS.walkNear. */
+function owWalkSides(s, bgrid) {
+  const R = OW_LIMITS.walkNear;
+  const out = { right: false, left: false };
+  const rs = mkResample(s.pts, OW_LIMITS.step);
+  const n = rs.length >> 1;
+  for (let k = 0; k < n && !(out.right && out.left); k += 4) {
+    const x = rs[2 * k];
+    const z = rs[2 * k + 1];
+    const q = Math.min(n - 1, k + 1);
+    const p = q === k ? k - 1 : k;
+    const tx = rs[2 * q] - rs[2 * p];
+    const tz = rs[2 * q + 1] - rs[2 * p + 1];
+    const ca = Math.floor(x / R);
+    const cb = Math.floor(z / R);
+    for (let a = ca - 1; a <= ca + 1; a++) {
+      for (let b = cb - 1; b <= cb + 1; b++) {
+        const list = bgrid.get(owKey(a, b));
+        if (!list) continue;
+        for (let i = 0; i < list.length; i += 2) {
+          const dx = list[i] - x;
+          const dz = list[i + 1] - z;
+          if (dx * dx + dz * dz > R * R) continue;
+          // Right of the direction is (-tz, tx).
+          if (dx * -tz + dz * tx >= 0) out.right = true;
+          else out.left = true;
+        }
+      }
+    }
+  }
+  return out;
+}
+
 /**
  * Index a decoded world pack (see header). Returns
  * { version, streets, buildings, zones, grid, tiles, box, data, town, stats }.
@@ -8345,10 +8755,6 @@ function owIndex(world) {
     const pts = e.geom.map((v) => v / 10);
     const hw = owHalfWidth(e);
     const rank = Object.prototype.hasOwnProperty.call(OW_RANK, e.cls) ? OW_RANK[e.cls] : 0;
-    // Resampled centre line, its arc length, and its tile runs (filled below).
-    const rs = mkResample(pts, L.step);
-    const cum = [0];
-    for (let i = 2; i < rs.length; i += 2) cum.push(cum[cum.length - 1] + Math.hypot(rs[i] - rs[i - 2], rs[i + 1] - rs[i - 1]));
     streets.push({
       i: streets.length,
       id: e.id,
@@ -8362,15 +8768,38 @@ function owIndex(world) {
       vmaxF: typeof e.vmaxF === 'number' ? e.vmaxF : null,
       vmaxB: typeof e.vmaxB === 'number' ? e.vmaxB : null,
       routable: e.routable !== false,
+      from: e.from == null ? null : e.from,
+      to: e.to == null ? null : e.to,
       bridge: e.bridge === true,
       layer: typeof e.layer === 'number' ? e.layer : 0,
       rank,
       marked: !!OW_MARKED[e.cls],
       pts,
-      rs,
-      cum,
-      length: cum[cum.length - 1],
+      length: owLength(pts),
+      // Filled below: the pads at either end, the ribbon between them.
+      padStart: null,
+      padEnd: null,
+      walkR: false,
+      walkL: false,
+      rs: null,
+      cum: null,
     });
+  }
+
+  // Junction pads, then each street's ribbon between them: its resampled
+  // centre line and arc length (from the street's start, so lane dashes run
+  // on through a trim).
+  const junctions = owJunctions(streets);
+  const pads = junctions.pads;
+  for (const s of streets) {
+    const t0 = s.padStart ? s.padStart.cut : 0;
+    const t1 = s.length - (s.padEnd ? s.padEnd.cut : 0);
+    if (t1 - t0 < 0.05) continue;
+    const rs = mkResample(owSubLine(s.pts, t0, t1, s.length), L.step);
+    const cum = [t0];
+    for (let i = 2; i < rs.length; i += 2) cum.push(cum[cum.length - 1] + Math.hypot(rs[i] - rs[i - 2], rs[i + 1] - rs[i - 1]));
+    s.rs = rs;
+    s.cum = cum;
   }
 
   // Grid of segments (of the original geometry) by the cells their
@@ -8401,30 +8830,16 @@ function owIndex(world) {
       }
     }
   }
-
-  // Tiles: street runs by segment midpoint, buildings by centroid, zones by box.
-  const tiles = new Map();
-  const T = L.tile;
-  const tileOf = (x, z) => owTileId(Math.floor(x / T), Math.floor(z / T));
-  const tileRec = (id) => {
-    let t = tiles.get(id);
-    if (!t) tiles.set(id, (t = { runs: [], buildings: [], zones: [] }));
-    return t;
-  };
-  for (const s of streets) {
-    const rs = s.rs;
-    const n = rs.length >> 1;
-    let run = null;
-    for (let j = 0; j + 1 < n; j++) {
-      const id = tileOf((rs[2 * j] + rs[2 * j + 2]) / 2, (rs[2 * j + 1] + rs[2 * j + 3]) / 2);
-      if (run && run.tile === id) {
-        run.b = j + 1;
-        continue;
-      }
-      run = { tile: id, s: s.i, a: j, b: j + 1 };
-      tileRec(id).runs.push(run);
-    }
+  // Pads by the cells their box reaches.
+  const pgrid = new Map();
+  for (const pad of pads) {
+    owCellsOf(pad.box, 0, cell, (key) => {
+      let list = pgrid.get(key);
+      if (!list) pgrid.set(key, (list = []));
+      list.push(pad.i);
+    });
   }
+
   const buildings = [];
   for (const b of areas.buildings || []) {
     if (!b || !Array.isArray(b.outer) || b.outer.length < 6) continue;
@@ -8438,10 +8853,191 @@ function owIndex(world) {
     }
     cx /= nv;
     cz /= nv;
-    const rec = { i: buildings.length, src: b, outer, cx, cz };
-    buildings.push(rec);
-    tileRec(tileOf(cx, cz)).buildings.push(rec.i);
+    buildings.push({ i: buildings.length, src: b, outer, cx, cz });
   }
+
+  // Sidewalks (worlds-plan Appendix Y): beside streets of the walk classes on
+  // each side where a building stands near, from corner to corner, round the
+  // pads' kerb returns, along their straight sides and round the outside of
+  // bends; sections on another carriageway or a pad are left out.
+  const W = L.walk;
+  const bgrid = new Map();
+  for (const b of buildings) {
+    const key = owKey(Math.floor(b.cx / L.walkNear), Math.floor(b.cz / L.walkNear));
+    let list = bgrid.get(key);
+    if (!list) bgrid.set(key, (list = []));
+    list.push(b.cx, b.cz);
+  }
+  const blocked = (x, z, own1, own2) => {
+    const key = owKey(Math.floor(x / cell), Math.floor(z / cell));
+    const list = grid.get(key);
+    if (list) {
+      for (let n = 0; n < list.length; n += 2) {
+        const si = list[n];
+        if (si === own1 || si === own2) continue;
+        const st = streets[si];
+        if (owSegDist(st.pts, list[n + 1], x, z).d < st.hw + L.walkGap) return true;
+      }
+    }
+    const pl = pgrid.get(key);
+    if (pl) for (const pi of pl) if (owInPoly(pads[pi].loop, x, z)) return true;
+    return false;
+  };
+  const walks = [];
+  const walkStats = { street: 0, arc: 0, chord: 0, reflex: 0 };
+  let walkLength = 0;
+  // left / right: [x, z, v, ...] of equal counts; the kerb is on the left
+  // (side +1) or the right (side -1).
+  const addWalk = (kind, side, left, right, own1, own2) => {
+    const n = left.length / 3;
+    let run = [];
+    const flush = () => {
+      if (run.length >= 2) {
+        const L3 = [];
+        const R3 = [];
+        const C = [];
+        let len = 0;
+        for (let q = 0; q < run.length; q++) {
+          const k = run[q];
+          L3.push(left[3 * k], left[3 * k + 1], left[3 * k + 2]);
+          R3.push(right[3 * k], right[3 * k + 1], right[3 * k + 2]);
+          C.push((left[3 * k] + right[3 * k]) / 2, (left[3 * k + 1] + right[3 * k + 1]) / 2);
+          if (q > 0) len += Math.hypot(C[2 * q] - C[2 * q - 2], C[2 * q + 1] - C[2 * q - 1]);
+        }
+        if (len >= L.walkMinLen) {
+          walks.push({ i: walks.length, kind, side, street: own1, left: L3, right: R3, centre: C, length: len });
+          walkStats[kind] += 1;
+          walkLength += len;
+        }
+      }
+      run = [];
+    };
+    for (let k = 0; k < n; k++) {
+      const mx = (left[3 * k] + right[3 * k]) / 2;
+      const mz = (left[3 * k + 1] + right[3 * k + 1]) / 2;
+      const ox = side > 0 ? right[3 * k] : left[3 * k];
+      const oz = side > 0 ? right[3 * k + 1] : left[3 * k + 1];
+      if (blocked(mx, mz, own1, own2) || blocked(ox, oz, own1, own2)) flush();
+      else run.push(k);
+    }
+    flush();
+  };
+  for (const s of streets) {
+    if (!OW_WALK_CLS[s.cls]) continue;
+    const sides = owWalkSides(s, bgrid);
+    s.walkR = sides.right;
+    s.walkL = sides.left;
+  }
+  for (const s of streets) {
+    for (const side of [1, -1]) {
+      if (!(side > 0 ? s.walkR : s.walkL)) continue;
+      // A pad's end: its next side is the street's right at the street's
+      // start, its left at the street's end.
+      const ps = s.padStart;
+      const pe = s.padEnd;
+      const a = ps ? (side > 0 ? ps.walkNext : ps.walkPrev) : 0;
+      const b = s.length - (pe ? (side > 0 ? pe.walkPrev : pe.walkNext) : 0);
+      if (b - a < L.walkMinLen) continue;
+      const secs = mkSections(mkResample(owSubLine(s.pts, a, b, s.length), L.step), W / 2, side * (s.hw + W / 2));
+      const left = [];
+      const right = [];
+      for (const c of secs) {
+        left.push(c.lx, c.lz, c.v + a);
+        right.push(c.rx, c.rz, c.v + a);
+      }
+      addWalk('street', side, left, right, s.i, -1);
+    }
+  }
+  for (const pad of pads) {
+    const n = pad.ends.length;
+    for (let k = 0; k < n; k++) {
+      const a = pad.ends[k];
+      const b = pad.ends[(k + 1) % n];
+      const c = pad.corners[k];
+      // End a's next side and end b's previous side face this corner.
+      if (!(a.atStart ? a.s.walkR : a.s.walkL) || !(b.atStart ? b.s.walkL : b.s.walkR)) continue;
+      let kerb = null;
+      let outer = null;
+      if (c.kind === 'arc') {
+        const { ox, oz, R, a0, sw, n: m } = c.arc;
+        const r2 = Math.max(0.1, R - W);
+        kerb = c.pts;
+        outer = [];
+        for (let q = 0; q <= m; q++) {
+          const t = a0 + (sw * q) / m;
+          outer.push([ox + r2 * Math.cos(t), oz + r2 * Math.sin(t)]);
+        }
+      } else if (c.kind === 'chord' && c.straight) {
+        kerb = [[a.bx, a.bz], [b.ax, b.az]];
+        outer = [[a.bx + a.mx * W, a.bz + a.mz * W], [b.ax - b.mx * W, b.az - b.mz * W]];
+      } else if (c.kind === 'reflex' && c.outer) {
+        kerb = [[a.bx, a.bz], c.pts[0], [b.ax, b.az]];
+        outer = [[a.bx + a.mx * W, a.bz + a.mz * W], c.outer, [b.ax - b.mx * W, b.az - b.mz * W]];
+      }
+      if (!kerb) continue;
+      const left = [];
+      const right = [];
+      let v = 0;
+      for (let q = 0; q < kerb.length; q++) {
+        if (q > 0) v += Math.hypot(kerb[q][0] - kerb[q - 1][0], kerb[q][1] - kerb[q - 1][1]);
+        left.push(kerb[q][0], kerb[q][1], v);
+        right.push(outer[q][0], outer[q][1], v);
+      }
+      addWalk(c.kind, 1, left, right, a.s.i, b.s.i);
+    }
+  }
+  // Walks by the cells their centre line's capsule reaches.
+  const wgrid = new Map();
+  for (const w of walks) {
+    const C = w.centre;
+    for (let j = 0; j + 3 < C.length; j += 2) {
+      const box = { x0: Math.min(C[j], C[j + 2]), x1: Math.max(C[j], C[j + 2]), z0: Math.min(C[j + 1], C[j + 3]), z1: Math.max(C[j + 1], C[j + 3]) };
+      owCellsOf(box, W / 2, cell, (key) => {
+        let list = wgrid.get(key);
+        if (!list) wgrid.set(key, (list = []));
+        list.push(w.i, j);
+      });
+    }
+  }
+
+  // Tiles: street and walk runs by segment midpoint, pads by their vertex,
+  // buildings by centroid, zones by box.
+  const tiles = new Map();
+  const T = L.tile;
+  const tileOf = (x, z) => owTileId(Math.floor(x / T), Math.floor(z / T));
+  const tileRec = (id) => {
+    let t = tiles.get(id);
+    if (!t) tiles.set(id, (t = { runs: [], buildings: [], zones: [], pads: [], walks: [] }));
+    return t;
+  };
+  const runsOf = (pts, push) => {
+    const n = pts.length >> 1;
+    let run = null;
+    for (let j = 0; j + 1 < n; j++) {
+      const id = tileOf((pts[2 * j] + pts[2 * j + 2]) / 2, (pts[2 * j + 1] + pts[2 * j + 3]) / 2);
+      if (run && run.tile === id) {
+        run.b = j + 1;
+        continue;
+      }
+      run = { tile: id, a: j, b: j + 1 };
+      push(run);
+    }
+  };
+  for (const s of streets) {
+    if (!s.rs) continue;
+    runsOf(s.rs, (run) => {
+      run.s = s.i;
+      tileRec(run.tile).runs.push(run);
+    });
+  }
+  for (const w of walks) {
+    runsOf(w.centre, (run) => {
+      run.w = w.i;
+      tileRec(run.tile).walks.push(run);
+    });
+  }
+  for (const pad of pads) tileRec(tileOf(pad.x, pad.z)).pads.push(pad.i);
+  for (const b of buildings) tileRec(tileOf(b.cx, b.cz)).buildings.push(b.i);
   let box = { x0: Infinity, z0: Infinity, x1: -Infinity, z1: -Infinity };
   for (const s of streets) {
     const b = owBox(s.pts);
@@ -8470,12 +9066,17 @@ function owIndex(world) {
   const town = { x0: data.x0 + L.inset, z0: data.z0 + L.inset, x1: data.x1 - L.inset, z1: data.z1 - L.inset };
   let length = 0;
   for (const s of streets) length += s.length;
+  const js = junctions.stats;
   return {
     version: OPEN_VERSION,
     streets,
     buildings,
     zones,
+    pads,
+    walks,
     grid,
+    pgrid,
+    wgrid,
     tiles,
     box,
     data,
@@ -8490,6 +9091,12 @@ function owIndex(world) {
       water: zones.filter((z) => z.kind === 'water').length,
       tiles: tiles.size,
       cells: grid.size,
+      pads: js.pads,
+      joins: js.joins,
+      corners: { arc: js.arc, sharp: js.sharp, reflex: js.reflex, chord: js.chord, fork: js.fork },
+      walks: walks.length,
+      walkKinds: walkStats,
+      walkKm: Math.round(walkLength) / 1000,
     },
   };
 }
@@ -8508,13 +9115,16 @@ function owSegDist(p, j, x, z) {
   return { d: Math.hypot(x - qx, z - qz), u, qx, qz };
 }
 
-/** What (x, z) is: 0 a carriageway, 1 the verge band beside one, 2 the ground. */
+/**
+ * What (x, z) is: 0 a carriageway or a junction pad, 1 the verge band beside
+ * a carriageway, 2 the ground, 3 a sidewalk (OW_LIMITS.kerb above the ground).
+ */
 function owGround(index, x, z) {
-  const list = index.grid.get(owKey(Math.floor(x / OW_LIMITS.cell), Math.floor(z / OW_LIMITS.cell)));
-  if (!list) return 2;
+  const key = owKey(Math.floor(x / OW_LIMITS.cell), Math.floor(z / OW_LIMITS.cell));
+  const list = index.grid.get(key);
   let code = 2;
   const band = OW_LIMITS.band;
-  for (let n = 0; n < list.length; n += 2) {
+  for (let n = 0; list && n < list.length; n += 2) {
     const s = index.streets[list[n]];
     const j = list[n + 1];
     const p = s.pts;
@@ -8529,6 +9139,13 @@ function owGround(index, x, z) {
     const d = Math.hypot(x - ax - u * dx, z - az - u * dz);
     if (d < s.hw) return 0;
     if (d < s.hw + band) code = 1;
+  }
+  const pl = index.pgrid && index.pgrid.get(key);
+  if (pl) for (let n = 0; n < pl.length; n++) if (owInPoly(index.pads[pl[n]].loop, x, z)) return 0;
+  const wl = index.wgrid && index.wgrid.get(key);
+  if (wl) {
+    const r = OW_LIMITS.walk / 2;
+    for (let n = 0; n < wl.length; n += 2) if (owSegDist(index.walks[wl[n]].centre, wl[n + 1], x, z).d < r) return 3;
   }
   return code;
 }
@@ -8605,7 +9222,9 @@ function owLanes(s, dir, hand) {
  * network: { street, edge, name, ref, cls, dir ('forward' | 'backward'),
  * wrongWay, along, lateral (m to the driver's right of the centre line), lane
  * (1 = outer), lanes (mine), laneOffset (m right of the lane's centre),
- * laneHalf, vmaxKmh, d } or null when no street is within reach.
+ * laneHalf, vmaxKmh, d, streetHeading (rad, of the street's geometry there),
+ * legal (1 forward only, -1 backward only, 0 both ways) } or null when no
+ * street is within reach.
  */
 function owLocate(index, x, z, h, hand, prefer) {
   const n = owNearest(index, x, z, OW_LIMITS.reach, prefer);
@@ -8645,6 +9264,8 @@ function owLocate(index, x, z, h, hand, prefer) {
     laneHalf: ln.width / 2,
     vmaxKmh: dir > 0 ? s.vmaxF : s.vmaxB,
     d: Math.round(n.d * 1000) / 1000,
+    streetHeading: Math.round(Math.atan2(n.tx, n.tz) * 1e6) / 1e6,
+    legal: s.lanesF > 0 && s.lanesB === 0 ? 1 : s.lanesB > 0 && s.lanesF === 0 ? -1 : 0,
   };
 }
 
@@ -8708,6 +9329,17 @@ function owSnapPose(index, x, z, h, hand) {
   return owLanePose(n.s, n.j, n.u, owLegalDir(n.s, want), hand);
 }
 
+/**
+ * The lane divider of street s as the road shader's dratio: -1 with lanes in
+ * one direction only, else (lanesB - lanesF) / total, so the shader puts
+ * lanesB lanes on the oncoming side (worlds-plan Appendix Y).
+ */
+function owDividerRatio(s) {
+  const total = s.lanesF + s.lanesB;
+  if (s.lanesF === 0 || s.lanesB === 0 || total === 0) return -1;
+  return (s.lanesB - s.lanesF) / total;
+}
+
 /** Whether (x, z) is inside the town (the data box inset by OW_LIMITS.inset). */
 function owInside(index, x, z) {
   const t = index.town;
@@ -8716,9 +9348,12 @@ function owInside(index, x, z) {
 
 /**
  * Content of tile (ix, iz): { id, ix, iz, x0, z0, x1, z1, streets, buildings,
- * zones }, where streets are map-layer streets ({ id, marked, lanes, hw,
- * oneway, lift, pieces: [{ left, right }], walks: [] }, mesh.js
- * mkStreetArrays), buildings planned like the map scenery's ({ id, kind,
+ * zones }, where streets are map-layer streets ({ id, street, marked, lanes,
+ * dratio, hw, oneway, lift, pieces: [{ left, right }], walks: [] }, mesh.js
+ * mkStreetArrays), then one record of the tile's pads (cls 'pad', street -1:
+ * a plain piece per pad, a fan from its vertex) and one of its sidewalks
+ * (cls 'walk', street -1, kerb: pieces [], walks [{ side, left, right }],
+ * mesh.js mkWalkArrays), buildings planned like the map scenery's ({ id, kind,
  * outer, holes, tris, area, profile, form }) and zones the land use zones
  * reaching into the tile (index records).
  */
@@ -8726,7 +9361,7 @@ function owTile(index, ix, iz, opts) {
   const o = opts || {};
   const T = OW_LIMITS.tile;
   const id = owTileId(ix, iz);
-  const rec = index.tiles.get(id) || { runs: [], buildings: [], zones: [] };
+  const rec = index.tiles.get(id) || { runs: [], buildings: [], zones: [], pads: [], walks: [] };
   const streets = [];
   for (const run of rec.runs) {
     const s = index.streets[run.s];
@@ -8744,19 +9379,63 @@ function owTile(index, ix, iz, opts) {
       left.push(c.lx, c.lz, c.v + base);
       right.push(c.rx, c.rz, c.v + base);
     }
+    // A ribbon trimmed at a pad ends on the pad's cross-section: the end's
+    // next side is the street's right at its start, its left at its end.
+    if (run.a === 0 && s.padStart) {
+      const e = s.padStart;
+      left.splice(0, 2, e.ax, e.az);
+      right.splice(0, 2, e.bx, e.bz);
+    }
+    if (run.b === n - 1 && s.padEnd) {
+      const e = s.padEnd;
+      const m = left.length - 3;
+      left.splice(m, 2, e.bx, e.bz);
+      right.splice(m, 2, e.ax, e.az);
+    }
     streets.push({
       id: s.id + '@' + run.a,
       street: s.i,
       cls: s.cls,
-      // Marked as the map scenery marks side streets: centred lanes only.
-      marked: s.marked && (s.oneway || s.lanesF === s.lanesB),
+      marked: s.marked,
       lanes: Math.max(1, s.lanesF + s.lanesB),
+      // The lane divider (the shader's dratio): one direction only, or as
+      // many lanes either side as OSM says.
+      dratio: owDividerRatio(s),
       hw: s.hw,
       oneway: s.oneway,
       lift: s.rank * OW_LIMITS.liftStep,
       pieces: [{ left, right }],
       walks: [],
     });
+  }
+  // The junction pads whose vertex is in the tile: one plain piece each, a fan
+  // from the vertex round the pad's outline.
+  if (rec.pads.length) {
+    const pieces = [];
+    for (const pi of rec.pads) {
+      const pad = index.pads[pi];
+      const left = [];
+      const right = [];
+      const m = pad.loop.length >> 1;
+      for (let k = 0; k <= m; k++) {
+        const x = pad.loop[2 * (k % m)];
+        const z = pad.loop[2 * (k % m) + 1];
+        left.push(pad.x, pad.z, 0);
+        right.push(x, z, Math.hypot(x - pad.x, z - pad.z));
+      }
+      pieces.push({ left, right, corner: true, pad: pad.v });
+    }
+    streets.push({ id: 'pads@' + id, street: -1, cls: 'pad', marked: false, lanes: 1, hw: 0, oneway: false, lift: OW_LIMITS.padLift, pieces, walks: [] });
+  }
+  // The sidewalks' runs in the tile.
+  if (rec.walks.length) {
+    const walks = [];
+    for (const run of rec.walks) {
+      const w = index.walks[run.w];
+      const ws = { side: w.side, left: w.left.slice(3 * run.a, 3 * run.b + 3), right: w.right.slice(3 * run.a, 3 * run.b + 3) };
+      walks.push(ws);
+    }
+    streets.push({ id: 'walks@' + id, street: -1, cls: 'walk', marked: false, lanes: 1, hw: 0, oneway: false, lift: 0, kerb: OW_LIMITS.kerb, pieces: [], walks });
   }
   const buildings = [];
   for (const bi of rec.buildings) {
@@ -10232,8 +10911,8 @@ function ldEl(tag, style, text) {
 }
 
 /**
- * Cover the page with a blocking notice: the map world did not load and the
- * engine will not build a road. `info` = { spec, code, file, message };
+ * Cover the page with a blocking notice: the map or open world did not load
+ * and the engine will not build a road. `info` = { spec, code, file, message };
  * `actions` = { retry(), rural() }. Returns the element, or null without a
  * document.
  */
@@ -10248,9 +10927,12 @@ function ldShowOverlay(info, actions) {
   root.setAttribute('aria-modal', 'true');
   root.setAttribute('aria-labelledby', LD_OVERLAY_ID + '-title');
   const box = ldEl('div', 'max-width:560px;width:100%;background:#22262d;border:1px solid #3a404a;border-radius:10px;padding:22px 24px;box-shadow:0 10px 40px rgba(0,0,0,0.5)');
-  const title = ldEl('div', 'font-size:19px;font-weight:600;margin-bottom:8px', 'This map world could not be loaded');
+  const open = /^open:/.test(String(info.spec));
+  const title = ldEl('div', 'font-size:19px;font-weight:600;margin-bottom:8px', open ? 'This open world could not be loaded' : 'This map world could not be loaded');
   title.id = LD_OVERLAY_ID + '-title';
-  const what = ldEl('div', 'margin-bottom:12px;color:#c9ced6', 'Prompt Drive drives a map world only on the exact files this build pins, so it stopped before building any road.');
+  const what = ldEl('div', 'margin-bottom:12px;color:#c9ced6', open
+    ? 'Prompt Drive drives an open world only on the exact pack this build pins, so it stopped before building any street.'
+    : 'Prompt Drive drives a map world only on the exact files this build pins, so it stopped before building any road.');
   const spec = ldEl('div', 'font:13px/1.4 ui-monospace,SFMono-Regular,Consolas,monospace;background:#16191e;border-radius:6px;padding:10px 12px;margin-bottom:16px;white-space:pre-wrap;word-break:break-word');
   spec.textContent = info.spec + '\n' + info.code + (info.file ? ' (' + info.file + ')' : '') + ': ' + info.message;
   const btns = ldEl('div', 'display:flex;gap:10px;flex-wrap:wrap');
@@ -10374,6 +11056,7 @@ const WP_CSS = `
 #${WP_CONTENT_ID} .pd-wbtns button:hover{border-color:#3ec6b5}
 #${WP_CONTENT_ID} .pd-wbtns button.apply{background:#1d3a36;border-color:#3ec6b5;color:#eafffb}
 #${WP_CONTENT_ID} .pd-wbtns button:disabled{opacity:.5;cursor:default}
+#${WP_CONTENT_ID} .pd-wbtns button.hidden{display:none}
 #${WP_CONTENT_ID} .pd-note{font-size:11px;color:#8aa0a0;margin-top:10px;line-height:1.4}
 #${WP_CONTENT_ID} .pd-note b{color:#cfe9e6}
 #${WP_CONTENT_ID} .pd-werr{font-size:11px;color:#ff9a8a;margin-top:6px;line-height:1.4}
@@ -10482,8 +11165,17 @@ class WorldPanel {
       this.mapSel.appendChild(o);
     }
     this.mapRow.appendChild(this.mapSel);
-    // The pack an open world drives (WP20 spike: the first one this build pins).
-    this.openSpec = list.open && list.open.length ? list.open[0].spec : null;
+    // Packs an open world may drive (WP20, WP21).
+    this.openRow = wpEl('label', 'pd-wrow');
+    this.openRow.appendChild(wpEl('span', null, 'Pack'));
+    this.openSel = wpEl('select');
+    for (const p of list.open || []) {
+      const o = wpEl('option', null, p.pack);
+      o.value = p.spec;
+      o.title = p.label;
+      this.openSel.appendChild(o);
+    }
+    this.openRow.appendChild(this.openSel);
 
     this.specRow = wpEl('label', 'pd-wrow');
     this.specIn = wpEl('input');
@@ -10505,18 +11197,19 @@ class WorldPanel {
     this.handRow.appendChild(this.handSel);
 
     this.err = wpEl('div', 'pd-werr');
-    this.content.append(this.kindRow, this.testRow, this.mapRow, this.specRow, this.handRow, this.err);
+    this.content.append(this.kindRow, this.testRow, this.mapRow, this.openRow, this.specRow, this.handRow, this.err);
 
     const stop = (fn) => (e) => {
       e.stopPropagation();
       fn();
     };
-    for (const ctl of [this.kindSel, this.testSel, this.mapSel, this.specIn, this.handSel]) {
+    for (const ctl of [this.kindSel, this.testSel, this.mapSel, this.openSel, this.specIn, this.handSel]) {
       ctl.addEventListener('click', (e) => e.stopPropagation());
     }
     this.kindSel.addEventListener('change', () => this._render());
     this.testSel.addEventListener('change', () => this._render());
     this.mapSel.addEventListener('change', () => this._render());
+    this.openSel.addEventListener('change', () => this._render());
     this.specIn.addEventListener('input', () => this._render());
     this.handSel.addEventListener('change', () => this._render());
 
@@ -10525,7 +11218,11 @@ class WorldPanel {
     this.loadBtn.addEventListener('click', stop(() => this._load()));
     this.ruralBtn = wpEl('button', null, 'Back to rural');
     this.ruralBtn.addEventListener('click', stop(() => this._rural()));
-    btns.append(this.loadBtn, this.ruralBtn);
+    // An open world resumes where the car was: this starts the next load at the pack's start.
+    this.forgetBtn = wpEl('button', null, 'Forget position');
+    this.forgetBtn.title = "Start the next load at the pack's start, with the odometer at 0";
+    this.forgetBtn.addEventListener('click', stop(() => this._forget()));
+    btns.append(this.loadBtn, this.ruralBtn, this.forgetBtn);
     this.content.appendChild(btns);
 
     this.note = wpEl('div', 'pd-note');
@@ -10545,6 +11242,7 @@ class WorldPanel {
       if (!builtin) this.specIn.value = spec;
     }
     if (cfg.kind === 'map') this.mapSel.value = spec;
+    if (cfg.kind === 'open') this.openSel.value = spec;
   }
 
   /** The world the form describes: a spec string, or null with no input yet. */
@@ -10552,7 +11250,7 @@ class WorldPanel {
     const kind = this.kindSel.value;
     const hand = this._handShown() && this.handSel.value === 'right' ? ';hand:right' : '';
     if (kind === 'map') return this.mapSel.value || null;
-    if (kind === 'open') return this.openSpec;
+    if (kind === 'open') return this.openSel.value || null;
     if (kind !== 'test') return kind + hand;
     if (this.testSel.value !== WP_CUSTOM) return this.testSel.value + hand;
     const text = this.specIn.value.trim();
@@ -10578,6 +11276,13 @@ class WorldPanel {
       return;
     }
     this._reload();
+  }
+
+  _forget() {
+    if (this.busy || !this.wr.openForget) return;
+    this.wr.openForget();
+    this.forgot = true;
+    this._render();
   }
 
   _rural() {
@@ -10610,7 +11315,10 @@ class WorldPanel {
     const bootErr = this.wr.error();
     const synth = this.wr.synth ? this.wr.synth() : null;
     const map = this.wr.map ? this.wr.map() : null;
+    const open = this.wr.open ? this.wr.open() : null;
     const extras = [
+      open && open.state === 'loading' ? 'loading its pack' : null,
+      open && open.state === 'failed' ? 'NOT LOADED: ' + open.error.code + (open.error.file ? ' (' + open.error.file + ')' : '') : null,
       map && map.state === 'loading' ? 'loading its corridor' : null,
       map && map.state === 'failed' ? 'NOT LOADED: ' + map.error.code + (map.error.file ? ' (' + map.error.file + ')' : '') : null,
       synth ? 'laid out from seed ' + synth.seed : null,
@@ -10628,6 +11336,8 @@ class WorldPanel {
     const isCustom = isTest && this.testSel.value === WP_CUSTOM;
     this.testRow.classList.toggle('hidden', !isTest);
     this.mapRow.classList.toggle('hidden', kind !== 'map');
+    this.openRow.classList.toggle('hidden', kind !== 'open');
+    this.forgetBtn.classList.toggle('hidden', !open || open.state !== 'ready' || !!this.forgot);
     this.specRow.classList.toggle('hidden', !isCustom);
     this.handRow.classList.toggle('hidden', !this._handShown());
 
@@ -10649,10 +11359,12 @@ class WorldPanel {
       notes.push('A map world follows a pinned route through OpenStreetMap data (map data © OpenStreetMap contributors, ODbL). ' +
         'It loads only when its files match this build exactly; the seed shapes the ground, not the route. Traffic keeps to the side the map drives on.');
     }
-    if (kind === 'open') {
+    if (kind === 'open' || open) {
       notes.push('An open world drives every street of an OpenStreetMap pack (map data © OpenStreetMap contributors, ODbL): ' +
-        'turn wherever you like. It is a first spike (worlds-plan WP20): no autopilot, traffic or odometer yet.');
+        'turn wherever you like. A reload resumes where the car was, odometer included; <b>Forget position</b> starts the next load at the pack\'s start. ' +
+        'No autopilot or traffic yet, and buildings are not solid.');
     }
+    if (this.forgot) notes.push('Position forgotten: the next load starts at the pack\'s start.');
     notes.push(
       'A world is read when the page loads: <b>Load world</b> stores it and reloads. ' +
         'Seed, season and weather stay in the scene menu; a guided world takes its terrain from the seed ' +
@@ -13421,9 +14133,17 @@ function scBoxArrays(size) {
  * pack's tiles round the car (scenery/source-open.js); the physics asks
  * _openGround what the wheels are on and _openPose where to put the car.
  * open() describes the load and where the car is on the network (street,
- * direction, lane, speed limit, tile, metres driven, inside the town);
- * live().open repeats the car's part, roadAt() names the car's street and
- * the `edge` event fires when it changes. The autopilot and traffic stay off.
+ * direction, lane, speed limit, tile, metres driven, odometer, wrong way,
+ * inside the town); live().open repeats the car's part, roadAt() names the
+ * car's street, locate(x, z, h) any point's, and the `edge` event fires when
+ * it changes. Junction pads and sidewalks are paved (WP21, worlds-plan
+ * Appendix Y): _openGround answers 3 on a sidewalk, which stands
+ * _openKerb metres high. The engine's odometer and wrong-way warning follow
+ * _openNode(). Where the car is is saved per pack in
+ * localStorage['pd-open-pose:<pack>'] ({ v: 1, x, z, h, metres }) every few
+ * seconds and when the page hides; a reload starts there (start.source
+ * 'saved') unless &openStart= says otherwise, and the odometer runs on from
+ * the saved metres. openForget() drops it. The autopilot and traffic stay off.
  *
  * Query parameters (persisted like ?seed=):
  *   ?world=rural | highway | suburban | urban | test:<name> |
@@ -13500,10 +14220,17 @@ function scBoxArrays(size) {
  *   _engineReset()    the engine is regenerating the road
  *   _engineSteerError(k, detail)  a steer was unusable; the engine went straight
  *   _open()           boolean, constant for the page: an open world runs
- *   _openGround(x, z) 0 a carriageway, 1 the verge band, 2 the ground (open worlds)
+ *   _openGround(x, z) 0 a carriageway or a junction pad, 1 the verge band, 2
+ *                     the ground, 3 a sidewalk (open worlds)
+ *   _openKerb         a sidewalk's height above the ground (m)
+ *   _openNode()       { dist, wrongWay }: the odometer (m) and whether the car
+ *                     drives against a one-way street, or null
  *   _openPose(x, z, h) where setPose puts the car in an open world: the start
- *                     pose the first time, then the nearest street to (x, z)
- *                     in its legal direction nearest heading h; { x, z, h }
+ *                     pose the first time (and again while the car stands
+ *                     within 1 m of it, not yet driven: the engine places it
+ *                     twice while it starts), then the nearest street to
+ *                     (x, z) in its legal direction nearest heading h;
+ *                     { x, z, h }
  *   _openLane()       { off, half }: the car's offset from its lane's centre
  *                     (+ to the driver's left, as the metrics measure it) and
  *                     the lane's half-width, or null off the streets
@@ -13750,6 +14477,9 @@ const worldListeners = {
   load: new Set(),
   loadError: new Set(),
   edge: new Set(),
+  // An open world: the car started or stopped driving against a one-way
+  // street (the engine's own wrongWay update follows _openNode()).
+  wrongWay: new Set(),
 };
 
 /** Validate a spec or config without storing it (see header). */
@@ -14174,6 +14904,35 @@ function readOpenStart() {
   return { x: v[0], z: v[1], h: v[2] };
 }
 
+// Where the car was in an open world, per pack (WP21): saved every
+// OPEN_SAVE_MS and when the page hides, read at boot.
+const OPEN_POSE_KEY = 'pd-open-pose:';
+const OPEN_SAVE_MS = 2000;
+// Wrong way on a one-way street (rad between the heading and the street's
+// legal direction): on beyond OPEN_WRONG_ON at more than OPEN_WRONG_SPEED
+// m/s on the carriageway, off again within OPEN_WRONG_OFF (the engine's own
+// thresholds on its road).
+const OPEN_WRONG_ON = 2;
+const OPEN_WRONG_OFF = 1.4;
+const OPEN_WRONG_SPEED = 2;
+// A placement within this many metres of the start pose, before the car has
+// driven as far, is the engine's second start-up placement (see openPose).
+const OPEN_START_KEEP = 1;
+
+/** The saved pose of pack `name` ({ x, z, h, metres }), or null. */
+function readOpenSaved(name) {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(OPEN_POSE_KEY + name);
+    if (!raw) return null;
+    const v = JSON.parse(raw);
+    if (!v || v.v !== 1 || ![v.x, v.z, v.h, v.metres].every((n) => typeof n === 'number' && isFinite(n))) return null;
+    return { x: v.x, z: v.z, h: v.h, metres: Math.max(0, v.metres) };
+  } catch (_e) {
+    return null;
+  }
+}
+
 const worldOpen = worldActive.open
   ? {
     state: 'loading',
@@ -14189,8 +14948,15 @@ const worldOpen = worldActive.open
     osmBase: null,
     sha256: null,
     start: readOpenStart(),
+    saved: readOpenSaved(worldActive.open.name),
     startPose: null,
+    startSource: null,
     placed: 0,
+    // Odometer: the saved metres, then metres driven since this load.
+    metres0: 0,
+    savedAt: 0,
+    forgotten: false,
+    wrongWay: false,
     // Where the car is: pose, the street under it (owLocate), metres driven.
     car: null,
     loc: null,
@@ -14218,7 +14984,23 @@ function adoptOpen(res) {
   worldOpen.licence = res.licence;
   worldOpen.osmBase = res.osmBase;
   worldOpen.sha256 = res.sha256;
-  worldOpen.startPose = worldOpen.start || owStartPose(index, handSign());
+  // Start: &openStart=, else the saved pose (if a street is still near it),
+  // else the pack's own start.
+  const saved = worldOpen.saved;
+  worldOpen.metres0 = saved ? saved.metres : 0;
+  if (worldOpen.start) {
+    worldOpen.startPose = worldOpen.start;
+    worldOpen.startSource = 'query';
+  } else if (saved && owNearest(index, saved.x, saved.z, OW_LIMITS.reach)) {
+    worldOpen.startPose = { x: saved.x, z: saved.z, h: saved.h };
+    worldOpen.startSource = 'saved';
+  } else {
+    worldOpen.startPose = owStartPose(index, handSign());
+    worldOpen.startSource = 'pack';
+  }
+  if (typeof window !== 'undefined' && window.addEventListener) {
+    window.addEventListener('pagehide', () => saveOpenPose(true));
+  }
   try {
     const o = res.world && res.world.projection && res.world.projection.origin;
     worldOpenWorld = o ? createProjection(o) : null;
@@ -14294,8 +15076,56 @@ function describeOpenCar() {
     tile: worldOpen.tile ? worldOpen.tile.slice() : null,
     inside: worldOpen.inside,
     metres: Math.round(worldOpen.metres * 10) / 10,
+    odometer: Math.round(openOdometer() * 10) / 10,
+    wrongWay: worldOpen.wrongWay,
     street: l ? Object.assign({}, l) : null,
   };
+}
+
+/** Metres on the odometer: the saved metres and those driven since this load. */
+function openOdometer() {
+  return worldOpen ? worldOpen.metres0 + worldOpen.metres : 0;
+}
+
+/** Save where the car is (at most every OPEN_SAVE_MS unless forced), if it is near a street. */
+function saveOpenPose(force) {
+  if (!worldOpen || worldOpen.state !== 'ready' || worldOpen.forgotten || !worldOpen.car || !worldOpen.loc) return;
+  const now = Date.now();
+  if (!force && now - worldOpen.savedAt < OPEN_SAVE_MS) return;
+  worldOpen.savedAt = now;
+  const c = worldOpen.car;
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(OPEN_POSE_KEY + worldOpen.name, JSON.stringify({ v: 1, x: openRound(c.x), z: openRound(c.z), h: openRound(c.h, 1e5), metres: Math.round(openOdometer() * 10) / 10 }));
+  } catch (_e) {}
+}
+
+/**
+ * Whether `along` (m from the street's start) lies on street s's own
+ * carriageway, past the junction pads at its ends. In a pad the street with
+ * the highest rank wins the lookup, so a car turning near the mouth of a
+ * one-way street is found on it, heading against it.
+ */
+function openOnRibbon(s, along) {
+  const t0 = s.padStart ? s.padStart.cut : 0;
+  const t1 = s.length - (s.padEnd ? s.padEnd.cut : 0);
+  return along >= t0 && along <= t1;
+}
+
+/**
+ * Whether the car drives against a one-way street (with hysteresis, see
+ * OPEN_WRONG_*). It comes on only on the street's own carriageway, never in a
+ * junction pad.
+ */
+function openWrongWay(loc, h, v) {
+  const was = worldOpen.wrongWay;
+  if (!loc) return was;
+  if (!loc.legal) return false;
+  const s = worldOpen.index.streets[loc.street];
+  const lh = loc.streetHeading + (loc.legal < 0 ? Math.PI : 0);
+  const a = Math.abs(Math.atan2(Math.sin(h - lh), Math.cos(h - lh)));
+  if (!was) return a > OPEN_WRONG_ON && v > OPEN_WRONG_SPEED && loc.d < s.hw && openOnRibbon(s, loc.along);
+  return a >= OPEN_WRONG_OFF;
 }
 
 function describeOpen() {
@@ -14315,7 +15145,8 @@ function describeOpen() {
     index: ix ? Object.assign({}, ix.stats) : null,
     tile: OW_LIMITS.tile,
     town: ix ? { x0: openRound(ix.town.x0), z0: openRound(ix.town.z0), x1: openRound(ix.town.x1), z1: openRound(ix.town.z1) } : null,
-    start: worldOpen.startPose ? { x: openRound(worldOpen.startPose.x), z: openRound(worldOpen.startPose.z), h: openRound(worldOpen.startPose.h, 1000), street: worldOpen.startPose.street || null, source: worldOpen.start ? 'query' : 'pack' } : null,
+    start: worldOpen.startPose ? { x: openRound(worldOpen.startPose.x), z: openRound(worldOpen.startPose.z), h: openRound(worldOpen.startPose.h, 1000), street: worldOpen.startPose.street || null, source: worldOpen.startSource } : null,
+    saved: worldOpen.saved ? { x: worldOpen.saved.x, z: worldOpen.saved.z, h: worldOpen.saved.h, metres: worldOpen.saved.metres } : null,
     placed: worldOpen.placed,
     car: describeOpenCar(),
     locateMs: openRound(worldOpen.locateMs, 1000),
@@ -14349,6 +15180,12 @@ function openFrame() {
   worldOpen.tile = [Math.floor(x / OW_LIMITS.tile), Math.floor(z / OW_LIMITS.tile)];
   worldOpen.inside = owInside(ix, x, z);
   worldOpen.frames += 1;
+  const wrong = openWrongWay(loc, h, v);
+  if (wrong !== worldOpen.wrongWay) {
+    worldOpen.wrongWay = wrong;
+    emitWorld('wrongWay', { world: worldActive.id, wrongWay: wrong, edge: loc ? loc.edge : null, name: loc ? loc.name : null });
+  }
+  saveOpenPose(false);
   const edge = loc ? loc.edge : null;
   if (edge !== worldLive.edge) {
     const previous = worldLive.edge;
@@ -14361,7 +15198,12 @@ function openFrame() {
 function openPose(x, z, h) {
   if (!worldOpen || !worldOpen.index) return null;
   worldOpen.placed += 1;
-  if (worldOpen.placed === 1 && worldOpen.startPose) return { x: worldOpen.startPose.x, z: worldOpen.startPose.z, h: worldOpen.startPose.h };
+  // The engine places the car twice while it starts, the second time where
+  // the first put it: until the car has driven, a placement at the start
+  // pose keeps it (a saved or queried pose off a lane's centre included).
+  const s0 = worldOpen.startPose;
+  const atStart = s0 && worldOpen.metres < OPEN_START_KEEP && [x, z].every((n) => typeof n === 'number' && isFinite(n)) && Math.hypot(x - s0.x, z - s0.z) < OPEN_START_KEEP;
+  if (s0 && (worldOpen.placed === 1 || atStart)) return { x: s0.x, z: s0.z, h: s0.h };
   if (![x, z].every((n) => typeof n === 'number' && isFinite(n))) return worldOpen.startPose ? { x: worldOpen.startPose.x, z: worldOpen.startPose.z, h: worldOpen.startPose.h } : null;
   const p = owSnapPose(worldOpen.index, x, z, typeof h === 'number' && isFinite(h) ? h : 0, handSign());
   return p ? { x: p.x, z: p.z, h: p.h } : null;
@@ -14546,6 +15388,31 @@ const WorldRoads = {
     const d = worldDraft;
     return { map: d.map, world: d.world, worldSha256: d.worldSha256, hand: d.hand, label: d.label, created: d.created, length: d.length, waypoints: d.waypoints, routeSha256: d.routeSha256, corridorSha256: d.corridorSha256 };
   },
+  /**
+   * An open world: where (x, z), heading h (default 0), is on the network
+   * (owLocate: street, edge, name, dir, lateral, lane, ...) and what the
+   * ground is there; null elsewhere, before the pack is indexed, or when no
+   * street is within reach.
+   */
+  locate(x, z, h) {
+    if (!worldOpen || !worldOpen.index || !finiteArgs(x, z)) return null;
+    const hh = typeof h === 'number' && isFinite(h) ? h : 0;
+    const l = owLocate(worldOpen.index, x, z, hh, handSign());
+    return l ? Object.assign(l, { ground: owGround(worldOpen.index, x, z) }) : null;
+  },
+  /** Forget an open world's saved pose and odometer (the next load starts at the pack's start); true if one was stored. */
+  openForget() {
+    if (!worldOpen) return false;
+    let had = false;
+    try {
+      had = localStorage.getItem(OPEN_POSE_KEY + worldOpen.name) !== null;
+      localStorage.removeItem(OPEN_POSE_KEY + worldOpen.name);
+    } catch (_e) {}
+    // Not saved again on this page either.
+    worldOpen.saved = null;
+    worldOpen.forgotten = true;
+    return had;
+  },
   /** The OpenStreetMap edge under node k of a loaded map world (an open world: under the car, whatever k), or null. */
   roadAt(k) {
     if (worldOpen) {
@@ -14709,6 +15576,11 @@ const WorldRoads = {
   _open: () => !!worldOpen,
   _openGround: (x, z) => (worldOpen && worldOpen.index ? owGround(worldOpen.index, x, z) : 2),
   _openPose: (x, z, h) => openPose(x, z, h),
+  _openKerb: OW_LIMITS.kerb,
+  _openNode() {
+    if (!worldOpen || !worldOpen.car) return null;
+    return { dist: openOdometer(), wrongWay: worldOpen.wrongWay };
+  },
   _openLane() {
     const l = worldOpen && worldOpen.loc;
     if (!l || l.laneOffset === null || !(l.d < OW_LIMITS.reach)) return null;

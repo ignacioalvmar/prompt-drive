@@ -163,9 +163,17 @@
  * pack's tiles round the car (scenery/source-open.js); the physics asks
  * _openGround what the wheels are on and _openPose where to put the car.
  * open() describes the load and where the car is on the network (street,
- * direction, lane, speed limit, tile, metres driven, inside the town);
- * live().open repeats the car's part, roadAt() names the car's street and
- * the `edge` event fires when it changes. The autopilot and traffic stay off.
+ * direction, lane, speed limit, tile, metres driven, odometer, wrong way,
+ * inside the town); live().open repeats the car's part, roadAt() names the
+ * car's street, locate(x, z, h) any point's, and the `edge` event fires when
+ * it changes. Junction pads and sidewalks are paved (WP21, worlds-plan
+ * Appendix Y): _openGround answers 3 on a sidewalk, which stands
+ * _openKerb metres high. The engine's odometer and wrong-way warning follow
+ * _openNode(). Where the car is is saved per pack in
+ * localStorage['pd-open-pose:<pack>'] ({ v: 1, x, z, h, metres }) every few
+ * seconds and when the page hides; a reload starts there (start.source
+ * 'saved') unless &openStart= says otherwise, and the odometer runs on from
+ * the saved metres. openForget() drops it. The autopilot and traffic stay off.
  *
  * Query parameters (persisted like ?seed=):
  *   ?world=rural | highway | suburban | urban | test:<name> |
@@ -242,10 +250,17 @@
  *   _engineReset()    the engine is regenerating the road
  *   _engineSteerError(k, detail)  a steer was unusable; the engine went straight
  *   _open()           boolean, constant for the page: an open world runs
- *   _openGround(x, z) 0 a carriageway, 1 the verge band, 2 the ground (open worlds)
+ *   _openGround(x, z) 0 a carriageway or a junction pad, 1 the verge band, 2
+ *                     the ground, 3 a sidewalk (open worlds)
+ *   _openKerb         a sidewalk's height above the ground (m)
+ *   _openNode()       { dist, wrongWay }: the odometer (m) and whether the car
+ *                     drives against a one-way street, or null
  *   _openPose(x, z, h) where setPose puts the car in an open world: the start
- *                     pose the first time, then the nearest street to (x, z)
- *                     in its legal direction nearest heading h; { x, z, h }
+ *                     pose the first time (and again while the car stands
+ *                     within 1 m of it, not yet driven: the engine places it
+ *                     twice while it starts), then the nearest street to
+ *                     (x, z) in its legal direction nearest heading h;
+ *                     { x, z, h }
  *   _openLane()       { off, half }: the car's offset from its lane's centre
  *                     (+ to the driver's left, as the metrics measure it) and
  *                     the lane's half-width, or null off the streets
@@ -265,7 +280,7 @@ import { SUBURB_CHUNK } from '../../packages/world-plan/src/suburb/plan.js';
 import { URBAN_CHUNK } from '../../packages/world-plan/src/urban/plan.js';
 import { createSteerCorridor } from '../../packages/world-plan/src/corridor/steer.js';
 import { WORLD_DRAFT_KEY, decodeWorldDraft } from '../../packages/world-plan/src/chain/draft.js';
-import { OPEN_VERSION, OW_LIMITS, owIndex, owGround, owLocate, owStartPose, owSnapPose, owInside } from '../../packages/world-plan/src/open/tiles.js';
+import { OPEN_VERSION, OW_LIMITS, owIndex, owGround, owNearest, owLocate, owStartPose, owSnapPose, owInside } from '../../packages/world-plan/src/open/tiles.js';
 import { createProjection } from '../../packages/world-plan/src/projection.js';
 
 /**
@@ -492,6 +507,9 @@ const worldListeners = {
   load: new Set(),
   loadError: new Set(),
   edge: new Set(),
+  // An open world: the car started or stopped driving against a one-way
+  // street (the engine's own wrongWay update follows _openNode()).
+  wrongWay: new Set(),
 };
 
 /** Validate a spec or config without storing it (see header). */
@@ -916,6 +934,35 @@ function readOpenStart() {
   return { x: v[0], z: v[1], h: v[2] };
 }
 
+// Where the car was in an open world, per pack (WP21): saved every
+// OPEN_SAVE_MS and when the page hides, read at boot.
+const OPEN_POSE_KEY = 'pd-open-pose:';
+const OPEN_SAVE_MS = 2000;
+// Wrong way on a one-way street (rad between the heading and the street's
+// legal direction): on beyond OPEN_WRONG_ON at more than OPEN_WRONG_SPEED
+// m/s on the carriageway, off again within OPEN_WRONG_OFF (the engine's own
+// thresholds on its road).
+const OPEN_WRONG_ON = 2;
+const OPEN_WRONG_OFF = 1.4;
+const OPEN_WRONG_SPEED = 2;
+// A placement within this many metres of the start pose, before the car has
+// driven as far, is the engine's second start-up placement (see openPose).
+const OPEN_START_KEEP = 1;
+
+/** The saved pose of pack `name` ({ x, z, h, metres }), or null. */
+function readOpenSaved(name) {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(OPEN_POSE_KEY + name);
+    if (!raw) return null;
+    const v = JSON.parse(raw);
+    if (!v || v.v !== 1 || ![v.x, v.z, v.h, v.metres].every((n) => typeof n === 'number' && isFinite(n))) return null;
+    return { x: v.x, z: v.z, h: v.h, metres: Math.max(0, v.metres) };
+  } catch (_e) {
+    return null;
+  }
+}
+
 const worldOpen = worldActive.open
   ? {
     state: 'loading',
@@ -931,8 +978,15 @@ const worldOpen = worldActive.open
     osmBase: null,
     sha256: null,
     start: readOpenStart(),
+    saved: readOpenSaved(worldActive.open.name),
     startPose: null,
+    startSource: null,
     placed: 0,
+    // Odometer: the saved metres, then metres driven since this load.
+    metres0: 0,
+    savedAt: 0,
+    forgotten: false,
+    wrongWay: false,
     // Where the car is: pose, the street under it (owLocate), metres driven.
     car: null,
     loc: null,
@@ -960,7 +1014,23 @@ function adoptOpen(res) {
   worldOpen.licence = res.licence;
   worldOpen.osmBase = res.osmBase;
   worldOpen.sha256 = res.sha256;
-  worldOpen.startPose = worldOpen.start || owStartPose(index, handSign());
+  // Start: &openStart=, else the saved pose (if a street is still near it),
+  // else the pack's own start.
+  const saved = worldOpen.saved;
+  worldOpen.metres0 = saved ? saved.metres : 0;
+  if (worldOpen.start) {
+    worldOpen.startPose = worldOpen.start;
+    worldOpen.startSource = 'query';
+  } else if (saved && owNearest(index, saved.x, saved.z, OW_LIMITS.reach)) {
+    worldOpen.startPose = { x: saved.x, z: saved.z, h: saved.h };
+    worldOpen.startSource = 'saved';
+  } else {
+    worldOpen.startPose = owStartPose(index, handSign());
+    worldOpen.startSource = 'pack';
+  }
+  if (typeof window !== 'undefined' && window.addEventListener) {
+    window.addEventListener('pagehide', () => saveOpenPose(true));
+  }
   try {
     const o = res.world && res.world.projection && res.world.projection.origin;
     worldOpenWorld = o ? createProjection(o) : null;
@@ -1036,8 +1106,56 @@ function describeOpenCar() {
     tile: worldOpen.tile ? worldOpen.tile.slice() : null,
     inside: worldOpen.inside,
     metres: Math.round(worldOpen.metres * 10) / 10,
+    odometer: Math.round(openOdometer() * 10) / 10,
+    wrongWay: worldOpen.wrongWay,
     street: l ? Object.assign({}, l) : null,
   };
+}
+
+/** Metres on the odometer: the saved metres and those driven since this load. */
+function openOdometer() {
+  return worldOpen ? worldOpen.metres0 + worldOpen.metres : 0;
+}
+
+/** Save where the car is (at most every OPEN_SAVE_MS unless forced), if it is near a street. */
+function saveOpenPose(force) {
+  if (!worldOpen || worldOpen.state !== 'ready' || worldOpen.forgotten || !worldOpen.car || !worldOpen.loc) return;
+  const now = Date.now();
+  if (!force && now - worldOpen.savedAt < OPEN_SAVE_MS) return;
+  worldOpen.savedAt = now;
+  const c = worldOpen.car;
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(OPEN_POSE_KEY + worldOpen.name, JSON.stringify({ v: 1, x: openRound(c.x), z: openRound(c.z), h: openRound(c.h, 1e5), metres: Math.round(openOdometer() * 10) / 10 }));
+  } catch (_e) {}
+}
+
+/**
+ * Whether `along` (m from the street's start) lies on street s's own
+ * carriageway, past the junction pads at its ends. In a pad the street with
+ * the highest rank wins the lookup, so a car turning near the mouth of a
+ * one-way street is found on it, heading against it.
+ */
+function openOnRibbon(s, along) {
+  const t0 = s.padStart ? s.padStart.cut : 0;
+  const t1 = s.length - (s.padEnd ? s.padEnd.cut : 0);
+  return along >= t0 && along <= t1;
+}
+
+/**
+ * Whether the car drives against a one-way street (with hysteresis, see
+ * OPEN_WRONG_*). It comes on only on the street's own carriageway, never in a
+ * junction pad.
+ */
+function openWrongWay(loc, h, v) {
+  const was = worldOpen.wrongWay;
+  if (!loc) return was;
+  if (!loc.legal) return false;
+  const s = worldOpen.index.streets[loc.street];
+  const lh = loc.streetHeading + (loc.legal < 0 ? Math.PI : 0);
+  const a = Math.abs(Math.atan2(Math.sin(h - lh), Math.cos(h - lh)));
+  if (!was) return a > OPEN_WRONG_ON && v > OPEN_WRONG_SPEED && loc.d < s.hw && openOnRibbon(s, loc.along);
+  return a >= OPEN_WRONG_OFF;
 }
 
 function describeOpen() {
@@ -1057,7 +1175,8 @@ function describeOpen() {
     index: ix ? Object.assign({}, ix.stats) : null,
     tile: OW_LIMITS.tile,
     town: ix ? { x0: openRound(ix.town.x0), z0: openRound(ix.town.z0), x1: openRound(ix.town.x1), z1: openRound(ix.town.z1) } : null,
-    start: worldOpen.startPose ? { x: openRound(worldOpen.startPose.x), z: openRound(worldOpen.startPose.z), h: openRound(worldOpen.startPose.h, 1000), street: worldOpen.startPose.street || null, source: worldOpen.start ? 'query' : 'pack' } : null,
+    start: worldOpen.startPose ? { x: openRound(worldOpen.startPose.x), z: openRound(worldOpen.startPose.z), h: openRound(worldOpen.startPose.h, 1000), street: worldOpen.startPose.street || null, source: worldOpen.startSource } : null,
+    saved: worldOpen.saved ? { x: worldOpen.saved.x, z: worldOpen.saved.z, h: worldOpen.saved.h, metres: worldOpen.saved.metres } : null,
     placed: worldOpen.placed,
     car: describeOpenCar(),
     locateMs: openRound(worldOpen.locateMs, 1000),
@@ -1091,6 +1210,12 @@ function openFrame() {
   worldOpen.tile = [Math.floor(x / OW_LIMITS.tile), Math.floor(z / OW_LIMITS.tile)];
   worldOpen.inside = owInside(ix, x, z);
   worldOpen.frames += 1;
+  const wrong = openWrongWay(loc, h, v);
+  if (wrong !== worldOpen.wrongWay) {
+    worldOpen.wrongWay = wrong;
+    emitWorld('wrongWay', { world: worldActive.id, wrongWay: wrong, edge: loc ? loc.edge : null, name: loc ? loc.name : null });
+  }
+  saveOpenPose(false);
   const edge = loc ? loc.edge : null;
   if (edge !== worldLive.edge) {
     const previous = worldLive.edge;
@@ -1103,7 +1228,12 @@ function openFrame() {
 function openPose(x, z, h) {
   if (!worldOpen || !worldOpen.index) return null;
   worldOpen.placed += 1;
-  if (worldOpen.placed === 1 && worldOpen.startPose) return { x: worldOpen.startPose.x, z: worldOpen.startPose.z, h: worldOpen.startPose.h };
+  // The engine places the car twice while it starts, the second time where
+  // the first put it: until the car has driven, a placement at the start
+  // pose keeps it (a saved or queried pose off a lane's centre included).
+  const s0 = worldOpen.startPose;
+  const atStart = s0 && worldOpen.metres < OPEN_START_KEEP && [x, z].every((n) => typeof n === 'number' && isFinite(n)) && Math.hypot(x - s0.x, z - s0.z) < OPEN_START_KEEP;
+  if (s0 && (worldOpen.placed === 1 || atStart)) return { x: s0.x, z: s0.z, h: s0.h };
   if (![x, z].every((n) => typeof n === 'number' && isFinite(n))) return worldOpen.startPose ? { x: worldOpen.startPose.x, z: worldOpen.startPose.z, h: worldOpen.startPose.h } : null;
   const p = owSnapPose(worldOpen.index, x, z, typeof h === 'number' && isFinite(h) ? h : 0, handSign());
   return p ? { x: p.x, z: p.z, h: p.h } : null;
@@ -1288,6 +1418,31 @@ const WorldRoads = {
     const d = worldDraft;
     return { map: d.map, world: d.world, worldSha256: d.worldSha256, hand: d.hand, label: d.label, created: d.created, length: d.length, waypoints: d.waypoints, routeSha256: d.routeSha256, corridorSha256: d.corridorSha256 };
   },
+  /**
+   * An open world: where (x, z), heading h (default 0), is on the network
+   * (owLocate: street, edge, name, dir, lateral, lane, ...) and what the
+   * ground is there; null elsewhere, before the pack is indexed, or when no
+   * street is within reach.
+   */
+  locate(x, z, h) {
+    if (!worldOpen || !worldOpen.index || !finiteArgs(x, z)) return null;
+    const hh = typeof h === 'number' && isFinite(h) ? h : 0;
+    const l = owLocate(worldOpen.index, x, z, hh, handSign());
+    return l ? Object.assign(l, { ground: owGround(worldOpen.index, x, z) }) : null;
+  },
+  /** Forget an open world's saved pose and odometer (the next load starts at the pack's start); true if one was stored. */
+  openForget() {
+    if (!worldOpen) return false;
+    let had = false;
+    try {
+      had = localStorage.getItem(OPEN_POSE_KEY + worldOpen.name) !== null;
+      localStorage.removeItem(OPEN_POSE_KEY + worldOpen.name);
+    } catch (_e) {}
+    // Not saved again on this page either.
+    worldOpen.saved = null;
+    worldOpen.forgotten = true;
+    return had;
+  },
   /** The OpenStreetMap edge under node k of a loaded map world (an open world: under the car, whatever k), or null. */
   roadAt(k) {
     if (worldOpen) {
@@ -1451,6 +1606,11 @@ const WorldRoads = {
   _open: () => !!worldOpen,
   _openGround: (x, z) => (worldOpen && worldOpen.index ? owGround(worldOpen.index, x, z) : 2),
   _openPose: (x, z, h) => openPose(x, z, h),
+  _openKerb: OW_LIMITS.kerb,
+  _openNode() {
+    if (!worldOpen || !worldOpen.car) return null;
+    return { dist: openOdometer(), wrongWay: worldOpen.wrongWay };
+  },
   _openLane() {
     const l = worldOpen && worldOpen.loc;
     if (!l || l.laneOffset === null || !(l.d < OW_LIMITS.reach)) return null;

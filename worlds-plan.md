@@ -1,6 +1,6 @@
 # Worlds plan — highway, suburban, urban and OpenStreetMap map worlds
 
-**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 (router and corridor) done on 2026-12-04, results in Appendix P. WP14 (Ingolstadt pack) done on 2026-12-04, results in Appendix Q. WP15 (map runtime) done on 2026-12-04, results in Appendix R. WP16 (map scenery, **Milestone B**) done on 2026-12-04, results in Appendix S. WP17 (content integration) done on 2026-12-04, results in Appendix T. WP18 (suburban) done on 2026-12-04, results in Appendix U. WP19 (urban, **Milestone C**) done on 2026-12-04, results in Appendix V. Every scheduled WP is done. After WP19: the world viewer and draft routes (2026-12-04), in Appendix W. WP20 (open-world spike: drive every street of a pack) done on 2026-12-05, results in Appendix X; WP21-WP26 (open worlds) planned.
+**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 (router and corridor) done on 2026-12-04, results in Appendix P. WP14 (Ingolstadt pack) done on 2026-12-04, results in Appendix Q. WP15 (map runtime) done on 2026-12-04, results in Appendix R. WP16 (map scenery, **Milestone B**) done on 2026-12-04, results in Appendix S. WP17 (content integration) done on 2026-12-04, results in Appendix T. WP18 (suburban) done on 2026-12-04, results in Appendix U. WP19 (urban, **Milestone C**) done on 2026-12-04, results in Appendix V. Every scheduled WP is done. After WP19: the world viewer and draft routes (2026-12-04), in Appendix W. WP20 (open-world spike: drive every street of a pack) done on 2026-12-05, results in Appendix X. WP21 (open core) done on 2026-12-05, results in Appendix Y; WP22-WP26 (open worlds) planned.
 **Audience:** AI coding agents implementing and verifying the work packages in §6. Every claim is anchored to a file (and line where load-bearing). `D` = `src-extracted/deobfuscated.js`. Verify anchors before patching — line numbers drift.
 
 Companion docs: [`AGENTS.md`](AGENTS.md) (build pipeline, extension pattern, engine symbol map), [`API.md`](API.md) (integration API), [`docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md`](docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md) (content packs; names `wgs84` / OSM as the future extension point).
@@ -412,11 +412,12 @@ Sizes are T-shirt sizes. Every WP ends with `npm run build`, the tests, and the 
 - **Acceptance:** the table in X.5: errors, share of frames on a street, cost of tile crossings, loading ahead, render budget, memory, load time and the regression gates.
 - **As built:** `?world=open:ingolstadt-01@2026.12` drives all 2,800 streets (166 km) of the Ingolstadt pack. The engine's own road becomes a hidden, idle straight 25 km west of the town (X.3). The map layer streams 250 m tiles round the car, each with a ground textured with the land use (water included), the street ribbons in the engine's road material and the buildings. It builds the tiles ahead of the car first and drops tiles more than three away. Two physics seams give streets road grip and place the car on a street (X.3). Over 10 km of automated driving with 52 turns, every tile the car entered was already built, the nearest of them finished 931 m ahead. CPU per frame was p99 13.9 ms, against 80.1 ms on the route. Draw calls peaked at 144, triangles at 99k and heap growth at 31 MB, all within budget. 94.7% of frames were on a street, short of the 95% target; the shortfall comes from the test driver cutting junction corners, which have no paving yet. Each tile layer frame took at most 2.9 ms, except one frame of 37.8 ms caused by a single large building. Long tasks over 50 ms occurred in both modes in the hidden test page (X.5). One engine bug was found and fixed: the heightmap cache crashed away from the origin (X.6). **Verdict:** proceed to WP21-WP26, with the caveats in X.1.
 
-### WP21 — Open core — **L**
+### WP21 — Open core — **L** — done (Y)
 
 - **Goal:** make the open world a complete drive. Junction areas: the corners between crossing ribbons are paved and drivable. Sidewalks and kerbs from the street kits, with the kerb height in the ground seam. Lane markings by OSM lanes on every street, including asymmetric ones. Odometer and saved pose (`_suffix` already names the world). A wrong-way warning on one-way streets (`owLocate` already reports `wrongWay`). The API: `world.position()`, `world.road()`, `toLocal` / `toWgs84`, telemetry, `health()` on a failed pack, all on the network instead of the dummy road. Metrics. A pack choice in the panel. A "start here" for open worlds in the world viewer.
 - **Files:** `src/world/{WorldRoads,WorldPanel}.js`, `src/world/scenery/source-open.js`, `packages/world-plan/src/open/tiles.js` (junctions; bump `OPEN_VERSION`), `src/api/PromptDriveApi.js`, `tools/world-viewer/`, `scripts/build-main.js` (odometer, saved pose). **Depends on:** WP20.
 - **Acceptance:** an automated driver that turns at every junction stays on a street on at least 99% of frames over 10 km. `world.position()` agrees with `owLocate` within 5 cm. A reload restores the saved pose within 1 m. The odometer matches the metres driven within 1%. `health()` reports `engine:'error'` for a pack that fails its check. Rural pin and map world unchanged.
+- **As built:** junction pads pave every vertex where streets meet: each street's cross-section at its setback, and between neighbours a kerb return (6 m, or 3 m with a service street), a sharp corner, the outside of a bend or a straight side. Ribbons are trimmed to their pads (Y.2). Ingolstadt has 1,573 pads. Sidewalks 2 m wide line the walk-class streets where a building stands within 40 m, and go round the kerb returns: 3,649 sidewalks, 153.6 km. `owGround` answers 3 on a sidewalk, and the ground seam raises the car 10 cm there (Y.3). Every marked street now has its OSM lanes, the asymmetric ones included (68; Y.4). The facade adds an odometer, a pose saved per pack and restored at the next load, and a wrong-way warning on one-way streets. The engine's HUD distance and its own U-turn warning follow them (Y.5). The API answers on the network (`world.position()`, `world.road()`, `toLocal` / `toWgs84`, telemetry `road`, `info().open`, `health()` on a failed pack). The metrics log no node index. The panel lists the pinned packs and can forget the saved position. The world viewer picks an open world's start on the map (Y.6). Over 10.1 km an automated driver turning at 53 junctions stayed on a street on 99.3% of frames, `world.position()` matched `owLocate` exactly, a reload restored the pose exactly and the odometer was within 0.003% (Y.7). Three bugs were found and fixed: the engine's second start-up placement moved a saved pose to its lane's centre, the wrong-way warning came on in junction pads, and the failure overlay named a map world (Y.8). `source-open.js` did not change (Y.9).
 
 ### WP22 — Edges and collisions — **M**
 
@@ -2771,3 +2772,245 @@ The Ingolstadt pack has 10 water zones: the Danube (0.25 km² inside the town bo
 - **Driver input:** synthetic keys steer too slowly. The keyboard path is a first-order lag (`inputs.steer = steer·(1−a) + steerInput·maxSteer·a`), slow at speed, and a plain driver on it swung up to 37 m off its line. The driver therefore set `PromptDriveBridge.inputOverride` with a lead compensator on the measured steer (`E.steer`, + to the left, at most 0.68 rad). A synthetic `KeyR` stalled the pump, so the drive ran without resets. WP24's autopilot should steer through the engine's autopilot target, not keys.
 - **Counters:** draw calls and triangles were counted by wrapping the WebGL draw calls.
 - **Cleanup:** afterwards `localStorage` was restored to its 37 baseline keys, removing `pd-world-config`, `has-autodrive`, `no_prompt_fps` and the map's progress key, and restoring the seed and camera mode.
+
+## Appendix Y — WP21 results (open core)
+
+WP20 showed that the car can drive every street of a pack. WP21 makes that a
+complete drive: paved junctions, sidewalks, lane markings by OpenStreetMap
+lanes, an odometer and a saved pose, a wrong-way warning, the API on the
+network, a pack choice in the panel and a start picked in the world viewer.
+
+### Y.1 Summary
+
+**WP21 is done.** The open world is now a complete drive. Junctions are paved. Sidewalks run where buildings stand. Every marked street carries its OpenStreetMap lanes. The odometer counts the metres driven, a reload resumes where the car was, and one-way streets warn a driver going the wrong way. The API, the metrics, the panel and the world viewer work on the network instead of the dummy road.
+
+- **On a street.** Over 10.11 km, an automated driver turning at 53 junctions stayed on a carriageway or junction pad on 99.3% of frames (target 99%). The car was on road grip on 99.6%. On the 97.3% of frames within 1 m of its path, it was on a street on 99.9%. Most misses were where Esplanade narrows, at two U-turns in dead ends and at a few kerbs of 3 m streets (Y.10).
+- **Position.** `world.position()` agreed with `owLocate` on all 4,510 samples: same edge, lateral offset equal to the millimetre (target 5 cm).
+- **Saved pose.** A reload restored the saved pose exactly (0 m, 0 rad; target 1 m), after one fix (Y.8).
+- **Odometer.** 10,109.3 m against 10,109 m driven (0.003%; target 1%).
+- **Failed pack.** `health()` reports `engine: 'error'` with *Open world not loaded*.
+- **Regression gates.** The rural pin and the Ingolstadt map world are unchanged, and the test suites pass (Y.7).
+
+### Y.2 Junction pads
+
+`owJunctions` (`packages/world-plan/src/open/tiles.js`) paves every vertex
+where two or more streets end. Two streets that run on straight (at least
+160° apart) at half-widths within 0.5 m of each other share no pad: their
+ribbons simply meet (a *join*).
+
+- **Ends.** Each street end at the vertex is taken as straight from the
+  vertex: first aimed at its point 6 m along (or half its length), then at
+  its point at the setback that gives, and the corners are fitted again. The
+  ends are sorted counter-clockwise.
+- **Corners** between neighbouring ends:
+
+| Kind | When | Outline |
+| --- | --- | --- |
+| `arc` | The street edges meet ahead of the vertex | A kerb return: radius 6 m, 3 m with a service street, its tangent at most 12 m along either street; smaller where a street is short |
+| `sharp` | The return would be under 1 m | The edges' meeting point |
+| `reflex` | The outside of a bend (more than 180° between the ends) | The two cross-sections' outer points, joined behind the vertex |
+| `chord` | A straight side (within 5° of 180°), a taper, or a meeting point too far away | A straight line |
+| `fork` | Two ends within 5°, or within 30° with a far meeting point | None: the outline skips from one end to the other |
+
+- **Setback.** Each end reaches as far along its street as its two corners
+  need, at least 1 m, at most 25 m or half the street.
+- **Outline.** Each end's cross-section at its setback, then the corner to
+  the next end. The pad is one plain piece (a fan from the vertex) in the
+  road material, without markings, 2.5 cm above the ribbons.
+- **Ribbons.** Each street's ribbon is trimmed to its pads. Its arc length
+  starts at the setback, so dashes run on, and its first and last
+  cross-sections are the pads', so ribbon and pad meet exactly.
+
+Ingolstadt has 1,573 pads and 71 joins:
+
+- **Ends per pad:** 2 (bends) 92, 3: 1,265, 4: 202, 5: 11, 6: 3.
+- **Corners:** 3,143 kerb returns (1,174 at 6 m, 1,635 at 3 m, 334 smaller),
+  203 sharp, 118 outsides of bends, 1,337 straight sides and 59 forks.
+- **Setbacks:** p50 5.9 m, p95 16.1 m, at most 25 m. 144 short streets lie
+  wholly inside their pads.
+- **Outlines:** 98.5% are simple polygons. The 24 others are short streets
+  and forks; the fan from the vertex still paves them.
+- **Fit:** before `owTile` joins them, ribbon ends and pad cross-sections
+  differ by p99 0.16 m.
+
+### Y.3 Sidewalks and kerbs
+
+- **Where.** Streets of the walk classes (`MK_STREET_WALKS`: primary to
+  residential and living streets, links included) get a 2 m sidewalk
+  (`MK_LIMITS.sideWalk`) on each side where a building's centroid stands
+  within 40 m on that side.
+- **Shape.** A sidewalk runs along its street from one kerb return to the
+  next, or from the pad's setback where the corner is not a return. It goes
+  round each kerb return (from the return out 2 m), along a straight side and
+  round the outside of a bend. Sections on another carriageway (its
+  half-width plus 0.3 m) or on a pad are cut, and pieces under 2 m dropped.
+- **Count.** 3,649 sidewalks, 153.6 km: 2,211 along streets, 926 round kerb
+  returns, 466 straight sides and 46 outsides of bends.
+- **Kerb.** 10 cm (`MK_LIMITS.sideKerb`), drawn by `mkWalkArrays` as in map
+  worlds. `owGround` answers 3 on a sidewalk; a carriageway or a pad wins
+  over it, and it wins over the verge band. The *open ground* patch then
+  raises the contact height by `_openKerb` (0.1 m), with road grip.
+
+### Y.4 Lane markings
+
+`owDividerRatio(s)` is −1 on a one-way street, else `(lanesB − lanesF) /
+total`. `mkStreetArrays` reads it as `st.dratio`, and the road shader then
+puts `lanesB` lanes on the oncoming side. Map worlds pass no `dratio` and
+draw as before. Every street of a marked class is now marked, 750 of the
+2,800: 393 one-way, 68 asymmetric (such as two lanes one way and one the
+other) and the rest symmetric. WP20 marked only one-way and symmetric
+streets.
+
+### Y.5 Odometer, saved pose, wrong way
+
+- **Odometer.** The facade adds up how far the car moves each frame (a jump
+  of 20 m or more, a Reset, is not driven), on top of the saved metres. The
+  patch *WorldRoads open odometer and wrong way* writes it to the HUD
+  distance (`Bh.dist`) every frame, instead of the dummy road's node count.
+- **Saved pose.** `localStorage['pd-open-pose:<pack>']` holds `{ v: 1, x,
+  z, h, metres }`. It is written at most every 2 s while the car is within
+  25 m of a street, and when the page hides. At boot the start is
+  `&openStart=` if given, else the saved pose if a street is within 25 m of
+  it, else the pack's start; `open().start.source` says which (`query`,
+  `saved`, `pack`). `openForget()` removes the key and stops saving for the
+  page; the panel's *Forget position* calls it.
+- **Wrong way.** On a one-way street, the warning comes on when the heading
+  is more than 2 rad from the legal direction at over 2 m/s on the street's
+  own carriageway, between its pads, and goes off within 1.4 rad (the
+  engine's own thresholds on its road). It never comes on in a junction pad
+  (Y.8). The patch shows the engine's U-turn sign and sends its
+  `wrongWay` update; the facade emits `wrongWay` with the edge.
+
+### Y.6 API, metrics, panel, viewer
+
+- **API** (`src/api/PromptDriveApi.js`):
+  - `world.position()`: `node`, `t`, `s` null; `edge`, `lateral`, `street`,
+    `ground`, `odometer`, `wrongWay`, `inside` and the WGS84 position, from
+    `WorldRoads.locate`, the same lookup the facade runs each frame.
+  - `world.road()`: the car's street. `road({ x, z, heading })`: the street
+    at any point. A node number answers `bad_value`.
+  - `toLocal` / `toWgs84` on the pack's projection; `not_ready` while it
+    loads, `no_geo` after a failure.
+  - Telemetry `road`: the street under the car (edge, name, limit, class,
+    direction, lane, lateral, ground, odometer).
+  - `world.info().open`; `health()` reports a failed pack (`engine:
+    'error'`, *Open world not loaded*), and `worldError` fires at boot if
+    the check failed before the API loaded.
+- **Metrics.** The lane offset comes from `_openLane` (WP20); the node index
+  is now `null` rather than the dummy road's.
+- **Panel.** A *Pack* row lists every pinned pack, the header line shows the
+  load state, and *Forget position* drops the saved pose.
+- **World viewer.** On a pack the build pins as an open world, an *Open
+  world* group: *Pick start on map* (key O) snaps a click to the nearest
+  street's lane in its legal direction (`owSnapPose`), *Other way* turns it
+  round, and *Drive the open world* opens `./?world=open:<pack>` with
+  `&openStart=x,z,h`. Without a start the game resumes where it was. The
+  live car is drawn on an open world too.
+
+### Y.7 Acceptance
+
+**Measurement setup.** Run 6: the automated driver (v6, Y.11) drove 10.11 km in 2,239 s and 135,310 frames from the pack's start, with the odometer at 0. It turned at 53 junctions, filleting 62 corners, made 2 U-turns at dead ends and was never stuck. Its cross-track error was p50 0.10 m, p95 0.68 m and at most 8.9 m.
+
+| Check | Target | Result | Verdict |
+| --- | --- | --- | --- |
+| On a street | ≥ 99% of frames over 10 km, turning at every junction | 99.3% on a carriageway or pad; on road grip 99.6%. Within 1 m of its path (97.3% of frames): 99.9% on a street, 100% on road grip. Misses: Esplanade's narrowing near 1.2 km, the two U-turns, a few kerb touches on 3 m streets (Y.10) | Pass |
+| Position | `world.position()` within 5 cm of `owLocate` | 4,510 samples: lateral difference at most 0.000 m, 0 edge mismatches, 0 disagreements on whether a street is in reach | Pass |
+| Saved pose | A reload restores it within 1 m | A pose 1.8 m off its lane's centre came back exactly (0 m, 0 rad), after the fix in Y.8. After run 6, a reload resumed at the same pose and heading, with the odometer at 10,109.6 m and `start.source` `'saved'` | Pass |
+| Odometer | Within 1% of the metres driven | 10,109.3 m against 10,109 m (0.003%) | Pass |
+| Wrong way | Warning on one-ways | Driving against Kupferstraße on its ribbon at 4.2 m/s: `car.wrongWay` and the engine's `ego.wrongWay` true, the HUD's U-turn sign, the facade's `wrongWay` event with the edge and the API's `wrongWay` event. Run 6 also warned on 119 frames in junction pads, wrongly: fixed (Y.8) | Pass after one fix |
+| Failed pack | `health()` reports `engine: 'error'` | With `areas.json` answering 404: `engine: 'error'`, *Open world not loaded*, `world.kind` `'load'`, code `fetch_failed`, file `areas.json`. `open().state` `'failed'`, `toLocal` → `no_geo`, and the overlay names the open world | Pass |
+| Rural pin | `content.map.check('synth-town-01', '2026.11')` passes | Seed `b4e6eba7` (set by `content.map.apply`), no world: `{ ok: true }` | Pass |
+| Map world | The Ingolstadt map world is unchanged | `content.map.check('ingolstadt-01', '2026.12')` → `{ ok: true }`. `state().violations` 0, and `state().map` as pinned: 768 of 774 buildings, 402 street pieces, 354 walks, 66 mouths, 78 corners (24 returned, 54 square, 13 of them paved). `world:check` rebuilds the chain byte for byte | Pass |
+| Test suites | Pass | `test:world` 321 pass (WP20: 310), `test:content` 47, `test:build` 6. `world:check`: 2 worlds and 2 maps rebuilt, all identical | Pass |
+
+**Cost, for comparison with X.5** (WP21 sets no target): CPU per frame p50 4.3, p95 7.3, p99 13.3 ms. Draw calls at most 154, triangles at most 216k. Heap 149 → 187 MB (+38 MB over 10 km, peak 227). The layer's slowest frame took 70 ms (X.5: 37.8 ms; Y.10). 430 long tasks over 50 ms, from the hidden page (X.9). The car entered 53 tiles, none unbuilt; the nearest had been finished 930 m ahead.
+
+### Y.8 Found and fixed
+
+- **The saved pose moved to its lane's centre.** The engine places the car
+  twice while it starts, the second time where the first put it. The second
+  placement was taken as a Reset and snapped to the nearest lane: a saved
+  pose 1.8 m off its lane's centre came back 1.8 m away, turned 0.32 rad.
+  A placement within 1 m of the start pose before the car has driven 1 m now
+  keeps the start pose; a reload then restored the pose exactly (0 m,
+  0 rad). The same applied to `&openStart=`.
+- **Wrong way in junction pads.** In a pad the lookup answers the street of
+  the highest class rank; the street the car came from or turns into wins
+  only a tie. A car turning in a pad near the mouth of a one-way street of
+  higher rank was therefore found on that street, heading against it, and
+  warned: run 6 warned on 119 frames, all in pads. The warning now comes on
+  only on the street's own ribbon (`openOnRibbon`), and once on it still
+  goes off only within 1.4 rad. A replay in Node of 1,911 legal turns
+  through every pad with a one-way end (each street's lane for 30 m either
+  side, a smoothed corner, the facade's lookup and rule) warned in 239 turns
+  and on 7,146 frames before, and in 2 turns and on 82 frames after: both
+  hairpins at the fork of Von-der-Tann-Straße's two carriageways, where the
+  replayed path runs onto the other carriageway against its direction. A
+  facade test covers a pad and the ribbon behind it, and in the browser the
+  warning still came on along Kupferstraße.
+- **The failure overlay named a map world.** A failed open-world pack
+  showed *This map world could not be loaded*; it now names the open world.
+- **A missing listener set.** The facade emitted `wrongWay` without a
+  listener set for it, which would have thrown in the frame update; the
+  facade tests caught it.
+
+### Y.9 Changes from the plan
+
+- `source-open.js` did not change. Pads and sidewalks are records in a
+  tile's street list, which the layer already draws: pads as plain pieces,
+  sidewalks with `mkWalkArrays` and the record's kerb height.
+- The kerb height is a raised contact height on the sidewalk. There is no
+  kerb face in the physics: the wheel steps up 10 cm at once.
+- No new telemetry field for wrong way: the engine's own `ego.wrongWay` and
+  its `wrongWay` event now work in open worlds.
+
+### Y.10 Not verified, known limits
+
+**Not verified:**
+
+- Nobody drove the open world by hand.
+- Night, weather and the other skins were not checked.
+- The layer's slowest frame grew from 37.8 ms (X.5) to 70 ms. Tiles now
+  carry pads and sidewalks, but the slow item was not identified.
+
+**Known limits:**
+
+- Junctions have no stop lines or crossings, and pads have no markings.
+- In a pad, `world.position()`, telemetry `road` and the facade's
+  `edge` name the street of the highest class rank, not always the one
+  the car is turning into, until the car reaches a ribbon.
+- Where a street narrows at a vertex without a lane shift in OSM, the pad
+  tapers over a few metres (Esplanade: 12 m to 6 m in 5.7 m). A car keeping
+  the wide street's outer lane leaves the carriageway there; run 6 did.
+- Dead ends have no turning area. On streets 5.6 m wide or less a U-turn
+  crosses the verge or the sidewalk.
+- Many residential carriageways are 3 m wide (OSM gives one lane and no
+  width), narrower than a car and its margin; the driver touched their
+  kerbs a few times at 4 m/s.
+- Sidewalks follow building proximity, not OSM sidewalk tags; footways are
+  not drawn.
+- The 24 non-simple pad outlines are paved by their fans, which may overlap
+  a neighbouring ribbon.
+- WP22-WP26 remain: solid buildings and a town edge, water and bridges, the
+  autopilot, traffic and content, scale.
+
+### Y.11 Harness notes
+
+- **Page.** The same pumped page as X.9 (`zz-test.html`, opened as `/zz-test?…`, deleted afterwards) ran every drive, with the Browser pane hidden.
+- **Measure.** *On a street* means `owGround` code 0 (a carriageway or a junction pad) at the car's position on every frame. A sidewalk (code 3) or the verge band (code 1) counts as off.
+- **Driver.** WP20's driver, steering through `PromptDriveBridge.inputOverride`, was revised five times between runs. Each revision fixed the driver, not the world:
+
+| Version | Change | Why |
+| --- | --- | --- |
+| v2 | Turns of at most 100° where the junction offers one. Prefers edges that lead on. Slower, on a shorter look-ahead, in sharp corners | Run 1 (WP20's driver) left the street in hairpin turns and U-turns |
+| v3 | Target speed: the slowest corner speed within 60 m (1.3 m/s² lateral), each reachable braking at 1.5 m/s² | Run 2 braked too late into sharp corners |
+| v4 | Projects the car only onto the next 8 m of its path. An edge counts as leading on only if a walk of three edges continues from it without turning back | Run 3 (4.8 km, 97.4% on a street) lost most of its misses to loops. After a U-turn planned at a dead end, the return leg ran a lane's width from the outbound one. The car's projection jumped onto it, and the car turned round at full lock across open ground: twice at the junction of Mauthstraße and Hallstraße |
+| v5 | At most 4 m/s on carriageways narrower than 4.4 m. Corners at 1.0 m/s² lateral. A floor of 2 m/s | Run 4 (4.8 km, 97.9%) mounted the kerb on the outside of turns into 3 m one-way streets at 4-7 m/s: 35 of its 62 sampled misses were on their sidewalks. Within 1 m of its path it was on a street on 99.7% of frames |
+| v6 | Junction fillets: where the path turns by 17-150°, the corner becomes a quadratic Bézier from t before it to t after it, t = 6 m · tan(turn / 2) (the kerb return's radius), at most 8 m and half of either edge. U-turns keep their corner | Run 5 (3.7 km, 98.7%) still left the street turning into 3 m streets, slower or not. Its path turned at the junction's centre point, so a left turn into a narrow street, such as Münzbergstraße, carried the car a turning radius past it, onto the far sidewalk. Within 1 m of its path it was on a street on 99.8% of frames |
+
+- **Runs 1-5** were stopped once their misses were understood. Run 6 is the acceptance run. Runs 3-5 already passed the position check (1,692, 1,767 and 1,624 samples, lateral difference 0, no mismatch) and the odometer check (4,820.8 m against 4,821 m; 4,817.1 against 4,817; 3,710.5 against 3,710).
+- **Position check.** Every 30 frames, `PromptDrive.world.position()` was compared with `owLocate` on an index built in the page from the decoded pack.
+- **Tiles ahead.** Each time the car entered a tile, the log recorded whether the tile was built and how far ahead of the car it had been finished.
+- **The pane closed once** during run 4. The run was restarted from the pack's start with the saved pose removed.
+- **Spot checks** after the drive started from a pose given by `&openStart=`: the reload, the wrong-way warning on a one-way street's ribbon, a four-way pad and an asymmetric street. The failed pack was a fetch stub in the page that answered 404 for `areas.json` (`&failpack=1`).
+- **Cleanup.** Afterwards `localStorage` was restored to its 35 baseline keys, removing `pd-open-pose:*`, `pd-world-config`, the rural progress key and the other keys the drives added, and restoring the seed.

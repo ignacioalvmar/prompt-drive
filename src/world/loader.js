@@ -429,8 +429,8 @@ function ldEl(tag, style, text) {
 }
 
 /**
- * Cover the page with a blocking notice: the map world did not load and the
- * engine will not build a road. `info` = { spec, code, file, message };
+ * Cover the page with a blocking notice: the map or open world did not load
+ * and the engine will not build a road. `info` = { spec, code, file, message };
  * `actions` = { retry(), rural() }. Returns the element, or null without a
  * document.
  */
@@ -445,9 +445,12 @@ function ldShowOverlay(info, actions) {
   root.setAttribute('aria-modal', 'true');
   root.setAttribute('aria-labelledby', LD_OVERLAY_ID + '-title');
   const box = ldEl('div', 'max-width:560px;width:100%;background:#22262d;border:1px solid #3a404a;border-radius:10px;padding:22px 24px;box-shadow:0 10px 40px rgba(0,0,0,0.5)');
-  const title = ldEl('div', 'font-size:19px;font-weight:600;margin-bottom:8px', 'This map world could not be loaded');
+  const open = /^open:/.test(String(info.spec));
+  const title = ldEl('div', 'font-size:19px;font-weight:600;margin-bottom:8px', open ? 'This open world could not be loaded' : 'This map world could not be loaded');
   title.id = LD_OVERLAY_ID + '-title';
-  const what = ldEl('div', 'margin-bottom:12px;color:#c9ced6', 'Prompt Drive drives a map world only on the exact files this build pins, so it stopped before building any road.');
+  const what = ldEl('div', 'margin-bottom:12px;color:#c9ced6', open
+    ? 'Prompt Drive drives an open world only on the exact pack this build pins, so it stopped before building any street.'
+    : 'Prompt Drive drives a map world only on the exact files this build pins, so it stopped before building any road.');
   const spec = ldEl('div', 'font:13px/1.4 ui-monospace,SFMono-Regular,Consolas,monospace;background:#16191e;border-radius:6px;padding:10px 12px;margin-bottom:16px;white-space:pre-wrap;word-break:break-word');
   spec.textContent = info.spec + '\n' + info.code + (info.file ? ' (' + info.file + ')' : '') + ': ' + info.message;
   const btns = ldEl('div', 'display:flex;gap:10px;flex-wrap:wrap');

@@ -13,6 +13,7 @@ const vm = require('node:vm');
 
 const repo = path.join(__dirname, '..', '..');
 const WORLD = fs.readFileSync(path.join(repo, 'static/js/world.js'), 'utf8');
+const API = fs.readFileSync(path.join(repo, 'static/js/api.js'), 'utf8');
 
 const PACK = 'ingolstadt-01@2026.12';
 const SPEC = 'open:' + PACK;
@@ -60,12 +61,13 @@ function makeStorage() {
   };
 }
 
-/** Load world.js as a page would. opts: search, fetch (false: none), storage. */
+/** Load world.js as a page would (and api.js after it with opts.api). opts: search, fetch (false: none), storage, api. */
 function load(opts) {
   const o = opts || {};
   const search = o.search == null ? '?world=' + SPEC : o.search;
   const warnings = [];
   const errors = [];
+  const listeners = [];
   const location = { search, href: 'http://localhost:3000/' + search, origin: 'http://localhost:3000', reload() {} };
   const sandbox = {
     console: { log() {}, warn: (m) => warnings.push(String(m)), error: (m) => errors.push(String(m)) },
@@ -76,7 +78,7 @@ function load(opts) {
     history: { state: null, replaceState: (_s, _t, url) => { location.href = String(url); location.search = new URL(location.href).search; } },
     setInterval: () => 0,
     setTimeout: () => 0,
-    addEventListener() {},
+    addEventListener: (type, fn) => listeners.push([type, fn]),
   };
   if (o.fetch !== false) sandbox.fetch = o.fetch || repoFetch();
   sandbox.window = sandbox;
@@ -84,8 +86,15 @@ function load(opts) {
   vm.createContext(sandbox);
   vm.runInContext(WORLD, sandbox);
   const events = [];
-  for (const type of ['load', 'loadError', 'edge']) sandbox.WorldRoads.on(type, (e) => events.push([type, host(e)]));
-  return { WR: sandbox.WorldRoads, events, warnings, errors, storage: sandbox.localStorage };
+  for (const type of ['load', 'loadError', 'edge', 'wrongWay']) sandbox.WorldRoads.on(type, (e) => events.push([type, host(e)]));
+  const fire = (type) => listeners.filter((l) => l[0] === type).forEach((l) => l[1]());
+  let apiEvents = null;
+  if (o.api) {
+    vm.runInContext(API, sandbox);
+    apiEvents = [];
+    sandbox.PromptDriveBridge.on('any', (event, payload) => apiEvents.push([event, host(payload)]));
+  }
+  return { WR: sandbox.WorldRoads, PD: sandbox.PromptDrive, bridge: sandbox.PromptDriveBridge, events, apiEvents, warnings, errors, storage: sandbox.localStorage, fire };
 }
 
 const host = (x) => (x === undefined ? undefined : JSON.parse(JSON.stringify(x)));
@@ -181,6 +190,278 @@ test('openStart sets the start pose for one load and is never stored', async () 
   assert.ok(bad.warnings.some((w) => /openStart/.test(w)));
 });
 
+/** The pack's open index, built in Node from the committed files (the bundle builds the same one). */
+let packIndexMemo = null;
+async function packIndex() {
+  if (packIndexMemo) return packIndexMemo;
+  const T = await import('../../packages/world-plan/src/open/tiles.js');
+  const { decodeWorldPack } = await import('../../packages/world-plan/src/pack/pack.js');
+  const files = {};
+  for (const f of fs.readdirSync(path.join(repo, WORLD_DIR))) if (!f.startsWith('source')) files[f] = read(WORLD_DIR + f);
+  const res = decodeWorldPack(files);
+  assert.ok(res.ok, 'the committed pack decodes');
+  packIndexMemo = T.owIndex(res.world);
+  return packIndexMemo;
+}
+
+/** Street s's own carriageway, past its junction pads: [from, to] metres along it. */
+function ribbonSpan(s) {
+  return [s.padStart ? s.padStart.cut : 0, s.length - (s.padEnd ? s.padEnd.cut : 0)];
+}
+
+/** Attach a stand-in engine whose car stands at pose p; returns step(x, z, h, v): move it and run one frame. */
+function drive(WR, p) {
+  const ego = { position: { x: p.x, y: 0, z: p.z }, heading: p.h, speed: 0 };
+  WR._engineAttach({ roadState: { vehicleIndex: 0 }, ego });
+  const step = (x, z, h, v) => {
+    Object.assign(ego.position, { x, z });
+    ego.heading = h;
+    ego.speed = v;
+    WR._engineUpdate(0.016);
+  };
+  step(p.x, p.z, p.h, 0);
+  return step;
+}
+
+const POSE_KEY = 'pd-open-pose:' + PACK;
+
+test('the odometer runs from the saved pose, which a reload starts at', async () => {
+  const storage = makeStorage();
+  const page = load({ storage });
+  const { WR } = page;
+  const o = await settle(WR);
+  assert.equal(o.start.source, 'pack');
+  assert.equal(o.saved, null);
+  assert.equal(WR._openKerb, 0.1, 'a sidewalk stands 10 cm above the ground');
+  assert.equal(WR._openNode(), null, 'no car yet');
+  const s = o.start;
+  const step = drive(WR, s);
+  // Saved as soon as the car is on the network.
+  const first = JSON.parse(storage.getItem(POSE_KEY));
+  assert.deepEqual([first.v, first.x, first.z, first.metres], [1, s.x, s.z, 0]);
+  // 30 m along the start heading, a metre a frame.
+  for (let k = 1; k <= 30; k++) step(s.x + Math.sin(s.h) * k, s.z + Math.cos(s.h) * k, s.h, 10);
+  const node = host(WR._openNode());
+  assert.ok(Math.abs(node.dist - 30) < 1e-6, String(node.dist));
+  assert.equal(node.wrongWay, false);
+  assert.equal(host(WR.open()).car.odometer, 30);
+  // A reset's jump is not driven.
+  step(s.x + 500, s.z, s.h, 0);
+  assert.ok(Math.abs(WR._openNode().dist - 30) < 1e-6);
+  step(s.x + Math.sin(s.h) * 30, s.z + Math.cos(s.h) * 30, s.h, 0);
+  // Saves are throttled; the page hiding saves at once.
+  assert.equal(JSON.parse(storage.getItem(POSE_KEY)).metres, 0);
+  page.fire('pagehide');
+  const saved = JSON.parse(storage.getItem(POSE_KEY));
+  assert.equal(saved.metres, 30);
+  assert.ok(Math.hypot(saved.x - (s.x + Math.sin(s.h) * 30), saved.z - (s.z + Math.cos(s.h) * 30)) < 0.01);
+
+  // A reload starts where the car was, and the odometer runs on.
+  const again = load({ storage });
+  const o2 = await settle(again.WR);
+  assert.equal(o2.start.source, 'saved');
+  assert.deepEqual([o2.start.x, o2.start.z], [saved.x, saved.z]);
+  assert.deepEqual(o2.saved, { x: saved.x, z: saved.z, h: saved.h, metres: 30 });
+  const p = host(again.WR._openPose(0, 0, 0));
+  assert.ok(Math.hypot(p.x - saved.x, p.z - saved.z) < 1e-9, 'the car is placed at the saved pose');
+  // The engine places the car a second time while it starts, where the first put it: the saved pose stays,
+  // though it is off its lane's centre.
+  const p2 = host(again.WR._openPose(p.x + 0.2, p.z, p.h));
+  assert.deepEqual([p2.x, p2.z, p2.h], [p.x, p.z, p.h]);
+  assert.ok(Math.abs(host(again.WR.locate(p.x, p.z, p.h)).laneOffset) > 0.01, 'the saved pose is off the lane centre');
+  const step2 = drive(again.WR, p);
+  step2(p.x + Math.sin(p.h) * 5, p.z + Math.cos(p.h) * 5, p.h, 10);
+  assert.ok(Math.abs(again.WR._openNode().dist - 35) < 1e-6);
+  // &openStart= wins over the saved pose.
+  const q = load({ search: '?world=' + SPEC + '&openStart=305,516,1.104', storage });
+  assert.equal((await settle(q.WR)).start.source, 'query');
+  // A saved pose with no street near it falls back to the pack's start.
+  const far = makeStorage();
+  far.setItem(POSE_KEY, JSON.stringify({ v: 1, x: 5000, z: 5000, h: 0, metres: 12 }));
+  assert.equal((await settle(load({ storage: far }).WR)).start.source, 'pack');
+  // A malformed one is ignored.
+  const bad = makeStorage();
+  bad.setItem(POSE_KEY, '{"v":1,"x":"a"}');
+  assert.equal((await settle(load({ storage: bad }).WR)).saved, null);
+  // openForget drops it and stops saving for this page.
+  assert.equal(again.WR.openForget(), true);
+  assert.equal(storage.getItem(POSE_KEY), null);
+  step2(p.x + Math.sin(p.h) * 10, p.z + Math.cos(p.h) * 10, p.h, 10);
+  again.fire('pagehide');
+  assert.equal(storage.getItem(POSE_KEY), null, 'not saved again after openForget');
+  assert.equal(again.WR.openForget(), false);
+});
+
+test('locate names the street at any point; wrong way on a one-way street, with hysteresis', async () => {
+  const page = load();
+  const { WR } = page;
+  const o = await settle(WR);
+  const s = o.start;
+  const l = host(WR.locate(s.x, s.z, s.h));
+  assert.equal(l.dir, 'forward', 'the start pose drives its street the legal way');
+  assert.equal(l.ground, 0);
+  assert.equal(l.wrongWay, false);
+  assert.equal(WR.locate(5000, 5000, 0), null);
+  assert.equal(WR.locate('a', 0, 0), null);
+  // A one-way street: the first point of a 10 m grid on its centre line, on
+  // its own carriageway (2 m clear of its junction pads).
+  const ix = await packIndex();
+  let one = null;
+  for (let x = -1200; x <= 1200 && !one; x += 10) {
+    for (let z = -1200; z <= 1200 && !one; z += 10) {
+      const c = WR.locate(x, z, 0);
+      if (!c || c.legal === 0 || c.d >= 0.5 || c.cls === 'service' || WR._openGround(x, z) !== 0) continue;
+      const span = ribbonSpan(ix.streets[c.street]);
+      if (ix.streets[c.street].id === c.edge && c.along > span[0] + 2 && c.along < span[1] - 2) one = { x, z, c: host(c) };
+    }
+  }
+  assert.ok(one, 'Ingolstadt has one-way streets');
+  const legal = one.c.streetHeading + (one.c.legal < 0 ? Math.PI : 0);
+  assert.equal(host(WR.locate(one.x, one.z, legal)).wrongWay, false);
+  assert.equal(host(WR.locate(one.x, one.z, legal + Math.PI)).wrongWay, true);
+  const step = drive(WR, { x: one.x, z: one.z, h: legal });
+  step(one.x, one.z, legal, 5);
+  assert.equal(host(WR._openNode()).wrongWay, false);
+  // Turned round, but slower than 2 m/s: not yet.
+  step(one.x, one.z, legal + Math.PI, 1);
+  assert.equal(host(WR._openNode()).wrongWay, false);
+  step(one.x, one.z, legal + Math.PI, 5);
+  assert.equal(host(WR._openNode()).wrongWay, true);
+  assert.equal(host(WR.open()).car.wrongWay, true);
+  // Half-way round (1.5 rad) it stays on; within 1.4 rad of the legal way it goes off.
+  step(one.x, one.z, legal + 1.5, 5);
+  assert.equal(host(WR._openNode()).wrongWay, true);
+  step(one.x, one.z, legal + 1.2, 5);
+  assert.equal(host(WR._openNode()).wrongWay, false);
+  const ww = page.events.filter((e) => e[0] === 'wrongWay').map((e) => e[1].wrongWay);
+  assert.deepEqual(ww, [true, false]);
+  assert.equal(page.events.find((e) => e[0] === 'wrongWay')[1].edge, one.c.edge);
+});
+
+test('no wrong-way warning in a junction pad, where the highest-ranked street wins the lookup', async () => {
+  const page = load();
+  const { WR } = page;
+  await settle(WR);
+  const ix = await packIndex();
+  /** The point `along` metres along street s's centre line, and the street's heading there. */
+  const at = (s, along) => {
+    const p = s.pts;
+    let acc = 0;
+    for (let i = 0; i + 3 < p.length; i += 2) {
+      const l = Math.hypot(p[i + 2] - p[i], p[i + 3] - p[i + 1]);
+      if (acc + l >= along || i + 4 >= p.length) {
+        const u = l ? Math.min(1, (along - acc) / l) : 0;
+        return { x: p[i] + u * (p[i + 2] - p[i]), z: p[i + 1] + u * (p[i + 3] - p[i + 1]), h: Math.atan2(p[i + 2] - p[i], p[i + 3] - p[i + 1]) };
+      }
+      acc += l;
+    }
+    return null;
+  };
+  // A one-way street whose start lies in a pad at least 4 m deep, found on
+  // that street half-way into the pad, with a carriageway of its own.
+  let found = null;
+  for (const s of ix.streets) {
+    if (found) break;
+    const legal = s.lanesF > 0 && s.lanesB === 0 ? 1 : s.lanesB > 0 && s.lanesF === 0 ? -1 : 0;
+    if (!legal || !s.padStart || s.padStart.cut < 4 || s.cls === 'service') continue;
+    const span = ribbonSpan(s);
+    if (span[1] - span[0] < 20) continue;
+    const inPad = at(s, s.padStart.cut / 2);
+    const onRibbon = at(s, (span[0] + span[1]) / 2);
+    const c = host(WR.locate(inPad.x, inPad.z, inPad.h));
+    if (!c || c.edge !== s.id || c.ground !== 0) continue;
+    found = { s, legal, inPad, onRibbon };
+  }
+  assert.ok(found, 'Ingolstadt has a one-way street found in its own start pad');
+  const { s, legal, inPad, onRibbon } = found;
+  const against = (p) => p.h + (legal > 0 ? Math.PI : 0);
+  assert.equal(host(WR.locate(inPad.x, inPad.z, against(inPad))).wrongWay, true, 'the lookup alone says wrong way');
+  const step = drive(WR, { x: inPad.x, z: inPad.z, h: against(inPad) });
+  for (let k = 0; k < 5; k++) step(inPad.x, inPad.z, against(inPad), 8);
+  assert.equal(host(WR._openNode()).wrongWay, false, 'no warning in the pad');
+  assert.equal(host(WR.open()).car.street.edge, s.id, 'found on the one-way street');
+  // The same street warns on its own carriageway.
+  for (let k = 0; k < 5; k++) step(onRibbon.x, onRibbon.z, against(onRibbon), 8);
+  assert.equal(host(WR._openNode()).wrongWay, true);
+  assert.deepEqual(page.events.filter((e) => e[0] === 'wrongWay').map((e) => [e[1].wrongWay, e[1].edge]), [[true, s.id]]);
+});
+
+/** Engine handles for the API: the dummy road stands still, the car is at pose p. */
+function apiHandles(p) {
+  const dummy = { i: 0, p: { x: -25000, y: 0, z: 0 }, ps: [], ns: [], prev: null, next: null };
+  return {
+    roadState: { head: dummy, vehicleNode: dummy, vehicleIndex: 0, nodes: [dummy] },
+    ego: { position: { x: p.x, y: 50, z: p.z }, heading: p.h, speed: 12, steer: 0, onRoad: true, wrongWay: false, headlights: false },
+    autodrive: { value: false },
+    vehicleConfig: { value: { mode: 0, type: 'Roadster' } },
+    sceneConfig: { value: { sceneName: 'Hills', skin: 'default', weatherIndex: 4 } },
+    units: { Units: 1 },
+  };
+}
+
+test('PromptDrive.world on an open world: position, road, geography and telemetry follow the street', async () => {
+  const page = load({ api: true });
+  const PD = page.PD;
+  assert.equal(PD.world.toLocal(48.76, 11.42).error, 'not_ready', 'still loading');
+  const o = await settle(page.WR);
+  assert.equal(host(PD.world.info()).value.open.state, 'ready');
+  const s = o.start;
+  const h = apiHandles(s);
+  page.bridge.attach(h);
+  page.WR._engineAttach({ roadState: h.roadState, ego: h.ego });
+  page.WR._engineUpdate(0.016);
+  const want = host(page.WR.locate(s.x, s.z, s.h));
+  const pos = host(PD.world.position()).value;
+  assert.deepEqual([pos.world, pos.kind, pos.node, pos.t, pos.s], [SPEC, 'open', null, null, null]);
+  assert.equal(pos.edge, want.edge);
+  assert.equal(pos.lateral, want.lateral, 'the same owLocate the facade runs');
+  assert.ok(Math.abs(pos.lateral) < 5, 'in a lane of its street');
+  assert.equal(pos.street.name, want.name);
+  assert.equal(pos.street.dir, 'forward');
+  assert.equal(pos.ground, 0);
+  assert.equal(pos.wrongWay, false);
+  assert.equal(pos.odometer, 0);
+  const geo = page.WR.toWgs84(s.x, s.z);
+  assert.deepEqual([pos.lat, pos.lon], [geo.lat, geo.lon]);
+  // toLocal / toWgs84 on the pack's projection.
+  const l = host(PD.world.toLocal(geo.lat, geo.lon)).value;
+  assert.ok(Math.hypot(l.x - s.x, l.z - s.z) < 1e-6);
+  // road(): the car's street; road({ x, z, heading }) any point's; no nodes.
+  assert.equal(PD.world.road().value.edge, want.edge);
+  const r = host(PD.world.road({ x: s.x, z: s.z, heading: s.h })).value;
+  assert.equal(r.edge, want.edge);
+  assert.equal(r.ground, 0);
+  assert.equal(PD.world.road({ x: 5000, z: 5000 }).value, null, 'no street within reach');
+  assert.equal(PD.world.road(12).error, 'bad_value');
+  assert.equal(PD.world.road({ x: 'a', z: 0 }).error, 'bad_value');
+  // Telemetry: the street under the car.
+  const t = host(PD.telemetry.state()).road;
+  assert.deepEqual([t.node, t.hand, t.edge, t.name, t.dir, t.ground, t.odometer], [null, 'right', want.edge, want.name, 'forward', 0, 0]);
+  assert.equal(t.maxspeedKmh, want.vmaxKmh);
+  assert.deepEqual([t.lat, t.lon], [geo.lat, geo.lon]);
+  // 20 m on: the odometer.
+  h.ego.position = { x: s.x + Math.sin(s.h) * 20, y: 50, z: s.z + Math.cos(s.h) * 20 };
+  page.WR._engineUpdate(0.016);
+  assert.equal(host(PD.world.position()).value.odometer, 20);
+  assert.equal(host(PD.health()).value.engine, 'running');
+});
+
+test('PromptDrive reports an open world whose pack failed its check', async () => {
+  const page = load({ api: true, fetch: repoFetch({ 'areas.json': { status: 404 } }) });
+  const o = await settle(page.WR);
+  assert.equal(o.state, 'failed');
+  const errs = page.apiEvents.filter((e) => e[0] === 'worldError').map((e) => e[1]);
+  assert.equal(errs.length, 1);
+  assert.deepEqual([errs[0].kind, errs[0].code, errs[0].file], ['load', 'fetch_failed', 'areas.json']);
+  const h = host(page.PD.health()).value;
+  assert.equal(h.engine, 'error');
+  assert.equal(h.attached, false);
+  assert.equal(h.error.title, 'Open world not loaded');
+  assert.match(h.error.message, /^open:ingolstadt-01@2026\.12: fetch_failed \(areas\.json\)/);
+  assert.equal(page.PD.world.toLocal(48.77, 11.43).error, 'no_geo');
+  assert.equal(host(page.PD.world.info()).value.open.error.code, 'fetch_failed');
+});
+
 test('the rural road and map worlds are not open worlds', () => {
   for (const search of ['', '?world=rural', '?map=' + PACK, '?world=urban', '?world=highway']) {
     const { WR } = load({ search, fetch: () => new Promise(() => {}) });
@@ -189,6 +470,9 @@ test('the rural road and map worlds are not open worlds', () => {
     assert.equal(WR._openGround(0, 0), 2, search);
     assert.equal(WR._openPose(0, 0, 0), null, search);
     assert.equal(WR._openLane(), null, search);
+    assert.equal(WR._openNode(), null, search);
+    assert.equal(WR.locate(0, 0, 0), null, search);
+    assert.equal(WR.openForget(), false, search);
   }
 });
 

@@ -406,15 +406,16 @@ sim starts, except `position()`.
 | `world.set(spec)` | Stores the world for the next load → `{ ok, value, spec, appliesOn:'reload' }`. |
 | `world.reset()` | Stores the rural road for the next load. |
 | `world.apply()` | Same as `config.apply({ mode:'reload' })`: commits anything staged and reloads. |
-| `world.info()` | `active()` plus the active tables: `segments` (steer; `null` for the highway, the suburb and the city, which are generated), `laneTable`, `decoTable`, `terrainProfile`, `synth` (a synthetic world's generator, seed and progress, below; `null` otherwise), `map` (a map world's load state, below; `null` otherwise), `live`, `error`. |
-| `world.position()` | Where the car is along the road (below). `not_ready` until the car is on the road. |
-| `world.toLocal(lat, lon)` | Map worlds: WGS84 degrees → world metres `{ x, z }` (x east, z south; the height is the engine's terrain). Also takes `{ lat, lon }`. |
-| `world.toWgs84(x, z)` | Map worlds: world metres → `{ lat, lon }`. Also takes `{ x, z }`. |
-| `world.road(k?)` | Map worlds: the OpenStreetMap edge under road node `k` (default: the car's node) → `{ node, edge, dir, name, ref, cls, junctions }`, or `null` on the run-out after the route end. The lead-in before the start lies along the first street and reports its edge. `junctions` lists the OSM node ids of junctions the node crosses (or `null`). |
+| `world.info()` | `active()` plus the active tables: `segments` (steer; `null` for the highway, the suburb and the city, which are generated), `laneTable`, `decoTable`, `terrainProfile`, `synth` (a synthetic world's generator, seed and progress, below; `null` otherwise), `map` (a map world's load state, below; `null` otherwise), `open` (an open world's load state and where the car is, as `WorldRoads.open()` under *Open worlds*; `null` otherwise), `live`, `error`. |
+| `world.position()` | Where the car is along the road, or on an open world's network (below). `not_ready` until the car is on the road. |
+| `world.toLocal(lat, lon)` | Map and open worlds: WGS84 degrees → world metres `{ x, z }` (x east, z south; the height is the engine's terrain). Also takes `{ lat, lon }`. |
+| `world.toWgs84(x, z)` | Map and open worlds: world metres → `{ lat, lon }`. Also takes `{ x, z }`. |
+| `world.road(k?)` | Map worlds: the OpenStreetMap edge under road node `k` (default: the car's node) → `{ node, edge, dir, name, ref, cls, junctions }`, or `null` on the run-out after the route end. The lead-in before the start lies along the first street and reports its edge. `junctions` lists the OSM node ids of junctions the node crosses (or `null`). Open worlds have no road nodes: `road()` is the car's street and `road({ x, z, heading })` the street at any point (heading defaults to 0), both as `street` in `world.position()` with `ground`, or `null` more than 25 m from a street; a number answers `bad_value`. |
 
 The three geographic calls answer `not_ready` while a map world is still
-loading its corridor and `no_geo` on any other world, or when the map failed
-to load. A bad argument gives `bad_value`.
+loading its corridor or an open world its pack, and `no_geo` on any other
+world, or when the map or pack failed to load. A bad argument gives
+`bad_value`.
 
 **`world.info().map`** reports a map world's load:
 `{ state: 'loading' | 'ready' | 'failed', name, spec, hand, world: { id,
@@ -447,6 +448,31 @@ two-way road in left-hand traffic the autopilot's usual `lateral` is about
 −1.4 m; in a right-hand world it is about +1.4 m. Over a test drive `s` and
 `lateral` matched an independent projection onto the node polyline within
 0.005 node and 2 cm.
+
+On an **open world** there is no route coordinate: `node`, `t`, `s` and
+`routeEndNode` are `null`, and the street under the car comes from the
+same lookup the facade runs each frame (`WorldRoads.locate`):
+
+```js
+{
+  world: 'open:ingolstadt-01@2026.12', kind: 'open', hand: 'right',
+  node: null, t: null, s: null, routeEndNode: null, onRunout: false,
+  x, y, z, heading, onRoad,
+  lateral: 1.6,                 // m from the street's centre line, + = driver's right
+  edge: 'e816133986_0',         // the OSM edge under the car (null > 25 m from a street)
+  lat, lon,                     // the car's WGS84 position
+  street: { name, ref, cls, dir, along, lane, lanes, laneOffset, vmaxKmh, d, legal },
+  ground: 0,                    // 0 street or junction, 1 verge, 2 ground, 3 sidewalk
+  odometer: 1234.5,             // m driven, saved with the pose (see Open worlds)
+  wrongWay: false,              // against a one-way street, on its carriageway (not in a junction)
+  inside: true                  // in the town (the pack's box inset by 100 m)
+}
+```
+
+`dir` is `'forward'` or `'backward'` along the edge's geometry, `legal` the
+directions the street allows (1 forward only, −1 backward only, 0 both).
+Over a 10 km test drive `lateral` and `edge` matched an independent
+`owLocate` on the same pack exactly (worlds-plan Appendix Y).
 
 **Query parameters.** `?world=<spec>` and `?map=<mapId>@<version>` (short for
 `?world=map:…`) choose the world for one load and are persisted, like
@@ -546,7 +572,9 @@ they are applied live before the reload so they also persist.
                 // under the car, the traffic hand ('left' | 'right') and its speed limit (km/h)
                 // when a guided world's lane table sets one, else null. Map worlds also give
                 // the OpenStreetMap edge id and street name under the node, the OSM node id
-                // of a junction the node crosses, and the car's WGS84 lat / lon; null elsewhere
+                // of a junction the node crosses, and the car's WGS84 lat / lon; null elsewhere.
+                // Open worlds: node and junction null, plus cls, dir, lane, lateral, ground
+                // and odometer of the street under the car (see world.position())
   traffic       // { count, lead: { gap, speed, lane, id } | null } when traffic is active —
                 // the ego's lead vehicle (bumper gap in m, speed m/s), for THW/TTC measures
 }
@@ -1092,7 +1120,7 @@ PromptDrive.subscribe((event, payload) => { … }); // every event
 | `simError` | `{ title, message, at }` | API — the engine showed its "Critical Error" screen and stopped (see [`health()`](#engine-health--health)). Fired once. |
 | `worldReady` | `world.get().active` | World — the world's road is loaded and the car is on it (rural: when the engine attaches; guided: when the engine attaches to the world, again after a regeneration). |
 | `worldError` | `{ kind, code, message, … }` | World — `kind:'rejected'`: a `?world=` / `?map=` was refused at load (`code` as for `world.set`); `kind:'steer'`, `code:'bad_steer'`: the first unusable steer of this load (`world`, `node`, `detail`), the road continues straight; `kind:'load'`: a map world's files failed their check (`world`, `map`, `code`, `file`), and no road is built (see [Map worlds](#worlds--world)). |
-| `worldEdge` | `{ world, previous, node, edge, dir, name, ref, cls, junctions }` | World — map worlds: the car moved onto another OpenStreetMap edge (`previous` is the last edge id, `null` at the start). Fired first for the edge the car starts on; not fired on the run-out. |
+| `worldEdge` | `{ world, previous, node, edge, dir, name, ref, cls, junctions }` | World — map and open worlds: the car moved onto another OpenStreetMap edge (`previous` is the last edge id, `null` at the start). Fired first for the edge the car starts on; not fired on the run-out. On an open world `node` and `junctions` are `null`. |
 | `worldRouteEnd` | `{ world, node, routeEndNode }` | World — the car passed the last table node; the endless run-out follows. Fired once per load. |
 | `vehicleState` | `{ changed, snapshot }` | Vehicle — fired for each `vehicle.set`. |
 | `vehicleReset` | `{ snapshot }` | Vehicle — fired by `vehicle.reset`. |
@@ -1443,7 +1471,9 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   read), `open()` (an open world's load and where the car is, below;
   `null` otherwise), `roadAt(k)`, `toLocal(lat, lon)` and `toWgs84(x, z)` (map
   and open worlds; `null` when not loaded or for bad arguments),
-  `on('attach' | 'routeEnd' | 'reset' | 'steerError' | 'load' | 'loadError' | 'edge', fn)`,
+  `locate(x, z, h)` (an open world: the street at any point, as `car.street`
+  below, with `ground`; `null` elsewhere), `openForget()` (below),
+  `on('attach' | 'routeEnd' | 'reset' | 'steerError' | 'load' | 'loadError' | 'edge' | 'wrongWay', fn)`,
   and `scenery` (see *Kerbs and sidewalks*).
 - **Map worlds:** `map:<mapId>@<version>` names a route the build pins in
   `WORLD_MAPS` (`src/world/registry.js`) by the SHA-256 of its
@@ -1476,7 +1506,7 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   stored draft that cannot be read is logged and `map:draft` answers
   `no_draft`: a `?map=draft` is refused and the stored world kept, and a
   stored `map:draft` world whose draft is gone loads the native road.
-- **Open worlds (preview, worlds-plan WP20, Appendix X):** `open:<worldId>@<version>`
+- **Open worlds (worlds-plan WP20 and WP21, Appendices X and Y):** `open:<worldId>@<version>`
   drives every street of a world pack the build pins in `WORLD_OPEN_PACKS`
   (`src/world/registry.js`, by its pack id; `ingolstadt-01@2026.12` only),
   instead of one route. Config `{ kind: 'open', pack: 'ingolstadt-01@2026.12' }`.
@@ -1487,28 +1517,42 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   with the same error codes as a map world, and the engine waits for it. The
   engine's own road is an idle straight 25 km from the town, hidden. The
   scenery streams 250 m tiles of the pack round the car: streets (in the
-  road material, drivable with road grip), buildings and land use, water
-  painted blue. The car starts in the right-hand lane of the main street
-  nearest the pack's origin, or at `&openStart=x,z,heading` (heading:
-  forward = (sin h, cos h); never stored), and Reset puts it on the nearest
-  street. `open()` reports `{ state: 'loading' | 'ready' | 'failed', version,
+  road material, drivable with road grip, lane markings by their OSM lanes),
+  paved junctions with kerb returns, 2 m sidewalks with a 10 cm kerb where
+  buildings stand within 40 m, buildings and land use, water painted blue.
+  The car starts where it was last in this browser, odometer included
+  (saved per pack in `localStorage['pd-open-pose:<pack>']` every 2 s and
+  when the page hides), else in the right-hand lane of the main street
+  nearest the pack's origin; `&openStart=x,z,heading` (heading: forward =
+  (sin h, cos h); never stored) overrides both for one load.
+  `WorldRoads.openForget()` drops the saved pose (the next load starts at
+  the pack's start). Reset puts the car on the nearest street. The HUD
+  odometer and the engine's wrong-way warning (and its `wrongWay` event)
+  work on the network; the facade's `wrongWay` event reports each change
+  with the edge. `open()` reports `{ state: 'loading' | 'ready' | 'failed', version,
   name, spec, hand, world: { id, version, sha256 }, licence, osmBase, ms,
   indexMs, index: { streets, segments, streetKm, buildings, zones, water,
-  tiles, cells }, tile, town: { x0, z0, x1, z1 }, start: { x, z, h, street,
-  source: 'pack' | 'query' }, placed, car, locateMs, error }`. `car` (also
-  `live().open`) is `{ x, z, heading, speed, ground (0 street, 1 verge,
-  2 ground), onStreet, tile: [ix, iz], inside (the town: the pack's box
-  inset by 100 m), metres, street }`, and `street` is the edge under the car:
-  `{ street, edge, name, ref, cls, dir, wrongWay, along, lateral, lane,
-  lanes, laneOffset, laneHalf, vmaxKmh, d }` (`lateral` in metres to the
-  driver's right of the centre line, `lane` 1 the outer lane), or `null`
-  more than 25 m from any street. `roadAt(k)` names the car's street
+  tiles, cells, pads, joins, corners, walks, walkKinds, walkKm }, tile,
+  town: { x0, z0, x1, z1 }, start: { x, z, h, street, source: 'pack' |
+  'query' | 'saved' }, saved: { x, z, h, metres } | null, placed, car,
+  locateMs, error }`. `car` (also `live().open`) is `{ x, z, heading,
+  speed, ground (0 street or junction, 1 verge, 2 ground, 3 sidewalk),
+  onStreet, tile: [ix, iz], inside (the town: the pack's box inset by
+  100 m), metres (this load), odometer (with the saved metres), wrongWay,
+  street }`, and `street` is the edge under the car: `{ street, edge,
+  name, ref, cls, dir, wrongWay, along, lateral, lane, lanes, laneOffset,
+  laneHalf, vmaxKmh, d, streetHeading, legal }` (`lateral` in metres to the
+  driver's right of the centre line, `lane` 1 the outer lane, `wrongWay`
+  the heading alone; `car.wrongWay` also needs speed, comes on only on the
+  street's own carriageway, never in a junction pad, where the street of
+  the highest class wins the lookup, and holds through a turn), or `null` more than 25 m from any street. `roadAt(k)` names the car's street
   whatever `k`, and `edge` fires (the API's `worldEdge`, with `node: null`)
-  when it changes. **Not yet** (WP21-WP26): the autopilot (switching it on is
-  refused), traffic, the odometer and saved progress, `world.position()`,
-  `world.road()`, `world.toLocal` / `toWgs84` (they answer `no_geo`),
-  `health()` on a failed pack (the `worldError` event does fire), content
-  sessions, solid buildings and a town edge.
+  when it changes. `world.position()`, `world.road()`, `world.toLocal` /
+  `toWgs84`, telemetry `road` and `world.info().open` answer on the
+  network, and `health()` reports a failed pack (`engine: 'error'`, title
+  *Open world not loaded*). **Not yet** (WP22-WP26): the autopilot
+  (switching it on is refused), traffic, content sessions and the nav and
+  map apps, solid buildings and a town edge.
 - **Terrain:** a guided world brings its own ground. The highway, suburban
   and test kinds use the `gentle` profile: rolling ground
   about 30-70 m high, with no water, sea walls or bridges, and road grades
@@ -1805,8 +1849,8 @@ All mutating calls return `{ ok, … }`. Failures carry an `error` code:
 | `kind_unavailable` | `world.kind` names a kind this build does not ship (this build ships every kind). |
 | `unknown_kind`, `unknown_test` | Not a world kind / not a built-in test table. |
 | `bad_spec`, `bad_table`, `bad_lanes`, `bad_deco`, `bad_pose`, `bad_config` | A world spec or config that does not parse or validate; `message` says why (e.g. `world.spec` given with other `world.*` keys, or the highway given a table, lanes, decoration or pose, is `bad_config`). |
-| `not_ready` | `world.position()` before the car is on the road; `world.toLocal` / `toWgs84` / `road` while a map world is still loading its corridor (and `road()` without a node before the car is on the road). |
-| `no_geo` | `world.toLocal` / `world.toWgs84` / `world.road` in a world without a geographic reference (every world but a loaded map world). |
+| `not_ready` | `world.position()` before the car is on the road; `world.toLocal` / `toWgs84` / `road` while a map world is still loading its corridor or an open world its pack (and `road()` without a node before the car is on the road). |
+| `no_geo` | `world.toLocal` / `world.toWgs84` / `world.road` in a world without a geographic reference (every world but a loaded map or open world). |
 | `disabled` | The feature is turned off — e.g. a `console.*` action while `vehicle.showConsole` is `false`. |
 | `unsupported_apply_mode` | `config.apply` was called with an unknown `mode`. |
 | `unknown_op` | (WebSocket transport) the requested `op` is not a facade method. |

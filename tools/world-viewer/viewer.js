@@ -8,14 +8,17 @@
  * a route with the car on a chosen node: a pinned map by name, a draft as
  * `?map=draft` from this browser's storage (chain/draft.js). A simulation tab
  * on the same origin reports the car over the API's BroadcastChannel; the
- * viewer draws it when that tab runs the same pack.
+ * viewer draws it when that tab runs the same pack. A pack this build pins as
+ * an open world (WORLD_OPEN_PACKS) can be opened as one, on a start picked on
+ * the map (open/tiles.js owSnapPose, as the game snaps the car on Reset).
  *
  * Plain ES modules served as they are (no bundle): the viewer imports the
  * world-plan package and src/world/registry.js directly.
  */
 import { decodeWorldPack } from '../../packages/world-plan/src/pack/pack.js';
 import { WORLD_DRAFT_KEY, encodeWorldDraft, decodeWorldDraft } from '../../packages/world-plan/src/chain/draft.js';
-import { WORLD_MAPS, setWorldDraftPin, worldSuffix } from '../../src/world/registry.js';
+import { WORLD_MAPS, WORLD_OPEN_PACKS, setWorldDraftPin, worldSuffix } from '../../src/world/registry.js';
+import { owIndex, owSnapPose } from '../../packages/world-plan/src/open/tiles.js';
 import * as S from './scene.js';
 
 const $ = (id) => document.getElementById(id);
@@ -53,7 +56,7 @@ const state = {
   selected: null,
   pinned: [], // { name, pin, route, corridor, road, geom, color, stale, error }
   wp: { start: null, stops: [], end: null }, // { x, z }
-  placing: null, // 'start' | 'stop' | 'end' | 'car'
+  placing: null, // 'start' | 'stop' | 'end' | 'car' | 'open'
   build: null, // buildDraftChain result
   buildMs: null,
   draftRoad: null,
@@ -62,6 +65,8 @@ const state = {
   startNode: null,
   storedDraft: null,
   live: { car: null, prev: null, worldSha: null, mapName: null, last: 0, infoAt: 0 },
+  // The open world on this pack, if this build pins one: { name, pin, index, pose }.
+  open: null,
 };
 
 // ---------------------------------------------------------------- canvas
@@ -325,6 +330,7 @@ function draw() {
   setScreenTransform();
   drawWaypoints();
   drawStartCar();
+  drawOpenStart();
   if (L.live) drawLiveCar();
   updateScale();
 }
@@ -446,6 +452,17 @@ function drawStartCar() {
   carShape(x, y, Math.cos(n.a), Math.sin(n.a), '#111', 12);
 }
 
+function drawOpenStart() {
+  const p = state.open && state.open.pose;
+  if (!p) return;
+  const [x, y] = toScreen(p.x, p.z);
+  ctx.fillStyle = 'rgba(30,158,72,0.3)';
+  ctx.beginPath();
+  ctx.arc(x, y, 17, 0, Math.PI * 2);
+  ctx.fill();
+  carShape(x, y, Math.sin(p.h), Math.cos(p.h), '#1e9e48', 12);
+}
+
 function drawLiveCar() {
   const car = state.live.car;
   if (!car || !state.pack || state.live.worldSha !== state.pack.sha256) return;
@@ -553,6 +570,7 @@ async function loadPack(name) {
   $('map-id').value = id + '-draft';
   $('map-ver').value = version;
   await loadPinned();
+  refreshOpen();
   restoreDraft();
   fitBounds(state.scene.bounds);
   refreshDrive();
@@ -963,6 +981,79 @@ function drive() {
   window.open(url, '_blank', 'noopener');
 }
 
+// ---------------------------------------------------------------- open world
+
+/** Show the open-world group when this build pins the loaded pack as one. */
+function refreshOpen() {
+  const hit = state.pack ? Object.entries(WORLD_OPEN_PACKS).find(([, p]) => p.worldSha256 === state.pack.sha256) : null;
+  state.open = hit ? { name: hit[0], pin: hit[1], index: null, pose: null } : null;
+  if (state.placing === 'open') setPlacing(null);
+  $('open-group').style.display = hit ? '' : 'none';
+  if (hit) $('open-spec').textContent = 'open:' + hit[0];
+  $('open-link').textContent = '';
+  showOpenLabel();
+}
+
+/** The pack's open-world index, built on first use (a few hundred ms). */
+function openIndex() {
+  const o = state.open;
+  if (!o) return null;
+  if (!o.index) {
+    const t0 = performance.now();
+    o.index = owIndex(state.pack.world);
+    o.indexMs = Math.round(performance.now() - t0);
+  }
+  return o.index;
+}
+
+const openHand = () => (state.open && state.open.pin.hand === 'right' ? -1 : 1);
+
+/** The car on the street nearest (x, z), in its lane, the legal way nearest heading h. */
+function placeOpen(x, z, h) {
+  const ix = openIndex();
+  if (!ix) return;
+  const p = owSnapPose(ix, x, z, h, openHand());
+  if (!p) return;
+  const s = ix.streets.find((t) => t.id === p.street);
+  state.open.pose = { x: p.x, z: p.z, h: p.h, name: s ? s.name || s.ref || s.cls : null, oneway: s ? s.lanesF === 0 || s.lanesB === 0 : false };
+  showOpenLabel();
+  redraw();
+}
+
+function showOpenLabel() {
+  const o = state.open;
+  if (!o) return;
+  const p = o.pose;
+  const r = (v, k) => Math.round(v * k) / k;
+  $('open-label').innerHTML = p
+    ? 'Starts at x ' + r(p.x, 100) + ', z ' + r(p.z, 100) + ', heading ' + r(p.h, 1000) + ' rad' + (p.name ? ' · ' + esc(p.name) : '') + (p.oneway ? ' (one-way)' : '')
+    : 'No start picked: the game resumes where the car was, or starts at the pack\'s start.';
+  $('open-flip').disabled = !p;
+  $('open-clear').disabled = !p;
+}
+
+function driveOpen() {
+  const o = state.open;
+  if (!o) return;
+  const q = new URLSearchParams();
+  q.set('world', 'open:' + o.name);
+  const r = (v, k) => Math.round(v * k) / k;
+  if (o.pose) q.set('openStart', [r(o.pose.x, 100), r(o.pose.z, 100), r(o.pose.h, 1000)].join(','));
+  if ($('autostart').checked) q.set('autostart', '1');
+  // As drive(): the directory, not index.html, keeps the query under `npx serve`.
+  const url = './?' + q.toString();
+  const link = $('open-link');
+  link.className = 'status';
+  link.textContent = 'Opened ';
+  const a = document.createElement('a');
+  a.href = url;
+  a.target = '_blank';
+  a.rel = 'noopener';
+  a.textContent = new URL(url, location.href).href;
+  link.append(a, ' (if no tab opened, use this link).');
+  window.open(url, '_blank', 'noopener');
+}
+
 // ---------------------------------------------------------------- inspect
 
 function osmLink(kind, id) {
@@ -1040,13 +1131,14 @@ function tipText(it) {
 // the destination by itself); Esc cancels.
 function setPlacing(mode) {
   state.placing = mode;
-  for (const [id, m] of [['mode-start', 'start'], ['mode-stop', 'stop'], ['mode-end', 'end'], ['mode-car', 'car']]) $(id).classList.toggle('active', state.placing === m);
+  for (const [id, m] of [['mode-start', 'start'], ['mode-stop', 'stop'], ['mode-end', 'end'], ['mode-car', 'car'], ['mode-open', 'open']]) $(id).classList.toggle('active', state.placing === m);
   canvas.classList.toggle('placing', !!state.placing);
   const help = {
     start: 'Click the map where the route starts',
     stop: 'Click the map to add a stop (Esc when done)',
     end: 'Click the map where the route ends',
     car: 'Click the route where the car should start',
+    open: 'Click a street where the car should start in the open world',
   };
   $('help').textContent = state.placing ? help[state.placing] + ' · Esc cancels' : '';
 }
@@ -1124,6 +1216,12 @@ window.addEventListener('mouseup', (ev) => {
   }
   const r = canvas.getBoundingClientRect();
   const [x, z] = toWorld(ev.clientX - r.left, ev.clientY - r.top);
+  if (state.placing === 'open') {
+    // Facing the way it faced before, or north (-z) the first time.
+    placeOpen(x, z, state.open && state.open.pose ? state.open.pose.h : Math.PI);
+    setPlacing(null);
+    return;
+  }
   if (state.placing === 'car') {
     const road = driveRoad();
     if (road) {
@@ -1193,6 +1291,7 @@ window.addEventListener('keydown', (ev) => {
   else if (k === 'a') setPlacing('stop');
   else if (k === 'd') setPlacing('end');
   else if (k === 'c') setPlacing('car');
+  else if (k === 'o' && state.open) setPlacing('open');
   else if (k === 'f' && state.scene) fitBounds(state.scene.bounds);
 });
 
@@ -1220,8 +1319,9 @@ function liveChannel() {
     const res = await ask('world.info');
     const info = res && res.ok ? res.value : null;
     const m = info && info.map;
-    state.live.worldSha = m && m.world ? m.world.sha256 : null;
-    state.live.mapName = m ? (m.draft ? 'draft ' + m.name : m.name) : info ? info.id : null;
+    const o = info && info.open;
+    state.live.worldSha = m && m.world ? m.world.sha256 : o && o.world ? o.world.sha256 : null;
+    state.live.mapName = m ? (m.draft ? 'draft ' + m.name : m.name) : o ? 'open ' + o.name : info ? info.id : null;
     showLive();
   };
   bc.onmessage = (e) => {
@@ -1361,6 +1461,18 @@ function initControls() {
     redraw();
   };
   $('drive').onclick = drive;
+  $('mode-open').onclick = () => setPlacing('open');
+  $('open-flip').onclick = () => {
+    const p = state.open && state.open.pose;
+    if (p) placeOpen(p.x, p.z, p.h + Math.PI);
+  };
+  $('open-clear').onclick = () => {
+    if (!state.open) return;
+    state.open.pose = null;
+    showOpenLabel();
+    redraw();
+  };
+  $('drive-open').onclick = driveOpen;
   $('draft-remove').onclick = () => {
     try {
       localStorage.removeItem(WORLD_DRAFT_KEY);

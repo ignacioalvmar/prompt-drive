@@ -484,7 +484,8 @@ export function mkStreetArrays(road, st, heightAt, opts) {
   let lp = MK_PLAIN;
   if (st.marked) {
     const total = Math.max(1, st.lanes);
-    lp = [st.hw, total, st.oneway ? -1 : 0];
+    // An open world's street sets its own divider (tiles.js owDividerRatio).
+    lp = [st.hw, total, typeof st.dratio === 'number' ? st.dratio : st.oneway ? -1 : 0];
   }
   for (const p of st.pieces) {
     const marked = st.marked && !p.corner;

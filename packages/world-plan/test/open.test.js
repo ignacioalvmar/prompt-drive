@@ -1,6 +1,7 @@
-// Open worlds (worlds-plan.md WP20, Appendix X): the pack index, its tiles,
-// the ground and street queries and the tile wish list (open/tiles.js), on
-// the committed packs.
+// Open worlds (worlds-plan.md WP20-WP21, Appendices X and Y): the pack
+// index, its tiles, junction pads, sidewalks, the ground and street queries
+// and the tile wish list (open/tiles.js), on the committed packs and on small
+// synthetic networks.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -10,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   OPEN_VERSION, OW_LIMITS, owIndex, owTile, owTileId, owTileOf, owGround, owNearest, owLocate, owLanes, owStartPose, owSnapPose, owInside,
-  owWanted, owHalfWidth,
+  owWanted, owHalfWidth, owDividerRatio,
 } from '../src/open/tiles.js';
 import { decodeWorldPack } from '../src/pack/pack.js';
 
@@ -30,6 +31,13 @@ const TOWN = loadPack('worlds/fixture-town/2026.12');
 const IX = owIndex(INGOLSTADT);
 const FX = owIndex(TOWN);
 
+// Ingolstadt's index counts (bump OPEN_VERSION when they change).
+const STATS_PIN = {
+  streets: 2800, segments: 8139, streetKm: 165.678, buildings: 5828, zones: 418, water: 10, tiles: 322, cells: 55025,
+  pads: 1573, joins: 71, corners: { arc: 3143, sharp: 203, reflex: 118, chord: 1337, fork: 59 },
+  walks: 3649, walkKinds: { street: 2211, arc: 926, chord: 466, reflex: 46 }, walkKm: 153.605,
+};
+
 // A seeded PRNG for sample points (mulberry32).
 function rng(seed) {
   let s = seed >>> 0;
@@ -41,29 +49,74 @@ function rng(seed) {
   };
 }
 
-/** owGround by brute force over every street segment. */
+/** Distance from (x, z) to segment j of flat polyline p. */
+function segDist(p, j, x, z) {
+  const dx = p[j + 2] - p[j];
+  const dz = p[j + 3] - p[j + 1];
+  const l2 = dx * dx + dz * dz;
+  let u = l2 > 0 ? ((x - p[j]) * dx + (z - p[j + 1]) * dz) / l2 : 0;
+  u = Math.max(0, Math.min(1, u));
+  return Math.hypot(x - p[j] - u * dx, z - p[j + 1] - u * dz);
+}
+
+/** Even-odd point in polygon. */
+function inPoly(loop, x, z) {
+  let inside = false;
+  const n = loop.length >> 1;
+  for (let i = 0, j = n - 1; i < n; j = i++) {
+    const [xi, zi, xj, zj] = [loop[2 * i], loop[2 * i + 1], loop[2 * j], loop[2 * j + 1]];
+    if (zi > z !== zj > z && x < ((xj - xi) * (z - zi)) / (zj - zi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
+/** owGround by brute force over every street segment, pad and sidewalk. */
 function groundBrute(index, x, z) {
   let code = 2;
   for (const s of index.streets) {
-    const p = s.pts;
-    for (let j = 0; j + 3 < p.length; j += 2) {
-      const dx = p[j + 2] - p[j];
-      const dz = p[j + 3] - p[j + 1];
-      const l2 = dx * dx + dz * dz;
-      let u = l2 > 0 ? ((x - p[j]) * dx + (z - p[j + 1]) * dz) / l2 : 0;
-      u = Math.max(0, Math.min(1, u));
-      const d = Math.hypot(x - p[j] - u * dx, z - p[j + 1] - u * dz);
+    for (let j = 0; j + 3 < s.pts.length; j += 2) {
+      const d = segDist(s.pts, j, x, z);
       if (d < s.hw) return 0;
       if (d < s.hw + OW_LIMITS.band) code = 1;
     }
   }
+  for (const pad of index.pads) if (inPoly(pad.loop, x, z)) return 0;
+  for (const w of index.walks) {
+    for (let j = 0; j + 3 < w.centre.length; j += 2) if (segDist(w.centre, j, x, z) < OW_LIMITS.walk / 2) return 3;
+  }
   return code;
 }
 
+/** A synthetic pack: edges { geom (m), from, to, ... } and building squares { x, z, r }. */
+function synthWorld(edges, buildings) {
+  const network = {
+    edges: edges.map((e, i) => ({
+      id: 's' + i, cls: 'residential', lanesF: 1, lanesB: 1, laneW: 30, oneway: false, routable: true, ...e,
+      geom: e.geom.map((v) => Math.round(v * 10)),
+    })),
+  };
+  const areas = {
+    buildings: (buildings || []).map((b, i) => ({
+      id: 'b' + i, kind: 'house', tri: [],
+      outer: [b.x - b.r, b.z - b.r, b.x + b.r, b.z - b.r, b.x + b.r, b.z + b.r, b.x - b.r, b.z + b.r].map((v) => Math.round(v * 10)),
+    })),
+    zones: [],
+  };
+  return { network, areas };
+}
+
+// A cross of four residential streets (half-width 3 m) at the origin, with
+// houses in its four quadrants, and the same cross bare.
+const ARMS = [[100, 0], [0, 100], [-100, 0], [0, -100]];
+const CROSS_EDGES = ARMS.map(([x, z], i) => ({ geom: [0, 0, x, z], from: 1, to: 10 + i }));
+const HOUSES = [[25, 25], [-25, 25], [-25, -25], [25, -25]].map(([x, z]) => ({ x, z, r: 5 }));
+const CROSS = owIndex(synthWorld(CROSS_EDGES, HOUSES));
+const BARE = owIndex(synthWorld(CROSS_EDGES));
+
 test('the Ingolstadt pack indexes to pinned counts (bump OPEN_VERSION when they change)', () => {
-  assert.equal(OPEN_VERSION, 1);
+  assert.equal(OPEN_VERSION, 2);
   assert.equal(IX.version, OPEN_VERSION);
-  assert.deepEqual(IX.stats, { streets: 2800, segments: 8139, streetKm: 165.678, buildings: 5828, zones: 418, water: 10, tiles: 322, cells: 55025 });
+  assert.deepEqual(IX.stats, STATS_PIN);
   const again = owIndex(INGOLSTADT);
   assert.deepEqual(again.stats, IX.stats, 'a pure function of the pack');
   // Tunnels are not streets on the ground.
@@ -110,6 +163,12 @@ for (const [name, index] of [['Ingolstadt', IX], ['the fixture town', FX]]) {
     assert.equal(seen.size, index.buildings.length);
     for (const s of index.streets) {
       const list = (runs.get(s.i) || []).slice().sort((p, q) => p.a - q.a);
+      if (!s.rs) {
+        // A street shorter than its two pads' setbacks: paved by them alone.
+        assert.ok(s.padStart && s.padEnd && s.padStart.cut + s.padEnd.cut > s.length - 0.05, s.id);
+        assert.equal(list.length, 0, s.id);
+        continue;
+      }
       assert.equal(list.length > 0, true, s.id);
       assert.equal(list[0].a, 0, s.id);
       for (let k = 1; k < list.length; k++) assert.equal(list[k].a, list[k - 1].b, s.id + ': runs meet, never overlap');
@@ -130,7 +189,9 @@ test('street pieces of neighbouring tiles meet edge to edge', () => {
   let seams = 0;
   for (const [id, rec] of IX.tiles) {
     const tile = tileOf(id);
-    assert.equal(tile.streets.length, rec.runs.length);
+    assert.equal(tile.streets.filter((s) => s.street >= 0).length, rec.runs.length);
+    assert.equal(tile.streets.filter((s) => s.cls === 'pad').length, rec.pads.length ? 1 : 0);
+    assert.equal(tile.streets.filter((s) => s.cls === 'walk').length, rec.walks.length ? 1 : 0);
     for (let r = 0; r < rec.runs.length; r++) {
       const run = rec.runs[r];
       const piece = tile.streets[r].pieces[0];
@@ -151,15 +212,17 @@ test('street pieces of neighbouring tiles meet edge to edge', () => {
   assert.equal(seams > 500, true, 'the town has many tile crossings: ' + seams);
   // Classes lift the more important street on top.
   const t = tileOf(owTileId(0, 0));
-  const lifts = new Set(t.streets.map((s) => s.lift));
+  const lifts = new Set(t.streets.filter((s) => s.street >= 0).map((s) => s.lift));
   assert.equal(lifts.size > 1, true);
-  for (const s of t.streets) assert.ok(s.lift >= 0 && s.lift < 0.1);
+  for (const s of t.streets) assert.ok(s.lift >= 0 && s.lift <= OW_LIMITS.padLift);
+  // Junction pads lie above every ribbon.
+  for (const s of t.streets) if (s.street >= 0) assert.ok(s.lift < OW_LIMITS.padLift);
 });
 
 test('the ground under the wheels: the grid agrees with every segment checked by brute force', () => {
   const R = rng(2026);
   const b = IX.box;
-  let counts = [0, 0, 0];
+  let counts = [0, 0, 0, 0];
   for (let i = 0; i < 1500; i++) {
     const x = b.x0 + R() * (b.x1 - b.x0);
     const z = b.z0 + R() * (b.z1 - b.z0);
@@ -182,6 +245,23 @@ test('the ground under the wheels: the grid agrees with every segment checked by
     assert.equal(g, groundBrute(IX, x, z), s.id + ' ' + off);
     if (i % 4 === 0) assert.equal(g, 0, 'a centre line is carriageway');
     counts[g] += 1;
+  }
+  // Points near sidewalks and in pads.
+  for (let i = 0; i < 400; i++) {
+    const w = IX.walks[Math.floor(R() * IX.walks.length)];
+    const j = 2 * Math.floor(R() * ((w.centre.length >> 1) - 1));
+    const u = R();
+    const x = w.centre[j] + u * (w.centre[j + 2] - w.centre[j]) + (R() - 0.5) * 3;
+    const z = w.centre[j + 1] + u * (w.centre[j + 3] - w.centre[j + 1]) + (R() - 0.5) * 3;
+    const g = owGround(IX, x, z);
+    assert.equal(g, groundBrute(IX, x, z), w.i + ' ' + x + ',' + z);
+    counts[g] += 1;
+  }
+  for (let i = 0; i < 300; i++) {
+    const pad = IX.pads[Math.floor(R() * IX.pads.length)];
+    const x = pad.x + (R() - 0.5) * 30;
+    const z = pad.z + (R() - 0.5) * 30;
+    assert.equal(owGround(IX, x, z), groundBrute(IX, x, z), pad.v + ' ' + x + ',' + z);
   }
   assert.ok(counts.every((c) => c > 50), JSON.stringify(counts));
   assert.equal(owGround(IX, -25000, 0), 2, 'the dummy road is far from every street');
@@ -287,4 +367,173 @@ test("a tile's content: buildings planned like the map scenery's, the river amon
   // A tile the pack does not reach is empty.
   const empty = owTile(IX, 100, 100);
   assert.deepEqual([empty.streets.length, empty.buildings.length, empty.zones.length], [0, 0, 0]);
+});
+
+test('a cross of four streets: one pad, a 6 m kerb return in every corner, ribbons from its edge', () => {
+  for (const index of [CROSS, BARE]) {
+    assert.equal(index.pads.length, 1);
+    const pad = index.pads[0];
+    assert.deepEqual(pad.corners.map((c) => c.kind), ['arc', 'arc', 'arc', 'arc']);
+    for (const c of pad.corners) assert.ok(Math.abs(c.arc.R - OW_LIMITS.returnR) < 1e-9);
+    // Each street reaches the corner's tangent point: 3 m (the other street's
+    // half-width) and the 6 m radius.
+    for (const e of pad.ends) assert.ok(Math.abs(e.set - 9) < 1e-6, e.s.id + ' ' + e.set);
+    // The east street's ribbon starts on the pad's cross-section at x = 9.
+    const t = owTile(index, 0, 0);
+    const east = t.streets.find((s) => s.street === 0);
+    const p = east.pieces[0];
+    assert.deepEqual([p.left[0], p.left[1], p.right[0], p.right[1]].map((v) => Math.round(v * 1e6) / 1e6), [9, -3, 9, 3]);
+    assert.ok(Math.abs(p.left[2] - 9) < 1e-9, 'v runs on from the street start');
+    // The pad: a fan from the vertex, plain, above the ribbons.
+    const padRec = t.streets.find((s) => s.cls === 'pad');
+    assert.equal(padRec.pieces.length, 1);
+    assert.equal(padRec.pieces[0].corner, true);
+    assert.equal(padRec.marked, false);
+    assert.equal(padRec.lift, OW_LIMITS.padLift);
+    // In the rounded corner but off both carriageways: the pad.
+    assert.equal(owGround(index, 4, 4), 0);
+    assert.equal(owGround(index, -4, -4), 0);
+    assert.equal(owGround(index, 0, 0), 0);
+  }
+  assert.equal(owGround(BARE, 6.5, 6.5), 2, 'inside the return: ground');
+});
+
+test('sidewalks: beside streets near houses, round the kerb returns, a kerb above the ground', () => {
+  assert.equal(BARE.walks.length, 0, 'no houses, no sidewalks');
+  const kinds = {};
+  for (const w of CROSS.walks) kinds[w.kind] = (kinds[w.kind] || 0) + 1;
+  assert.deepEqual(kinds, { street: 8, arc: 4 });
+  // Beside a street: its edge (3 m) out to 5 m.
+  assert.equal(owGround(CROSS, 30, 4), 3);
+  assert.equal(owGround(CROSS, 30, -4.9), 3);
+  assert.equal(owGround(CROSS, 30, 3.2), 3, 'the sidewalk covers the verge band');
+  assert.equal(owGround(CROSS, 30, 5.5), 2);
+  // Round the corner: between the 6 m return and 4 m from its centre.
+  const o = 9 - 5 / Math.SQRT2;
+  assert.equal(owGround(CROSS, o, o), 3);
+  // The street's walk ends where the kerb return begins (along 9 m).
+  const sw = CROSS.walks.find((w) => w.kind === 'street' && w.street === 0 && w.side === 1);
+  assert.ok(Math.abs(sw.left[0] - 9) < 1e-6 && Math.abs(sw.left[1] - 3) < 1e-6, sw.left.slice(0, 2).join(','));
+  // In the tile: one walk record with the kerb height.
+  let n = 0;
+  for (const [ix, iz] of [[0, 0], [-1, 0], [-1, -1], [0, -1]]) {
+    const walks = owTile(CROSS, ix, iz).streets.find((s) => s.cls === 'walk');
+    assert.equal(walks.kerb, OW_LIMITS.kerb);
+    for (const w of walks.walks) assert.equal(w.left.length, w.right.length);
+    n += walks.walks.length;
+  }
+  assert.equal(n, 12, 'each quadrant: two sidewalks and a return');
+});
+
+test('a T junction: kerb returns into the side street, a straight sidewalk across from its mouth', () => {
+  const edges = [
+    { geom: [-100, 0, 0, 0], from: 2, to: 1 },
+    { geom: [0, 0, 100, 0], from: 1, to: 3 },
+    { geom: [0, 0, 0, 100], from: 1, to: 4 },
+  ];
+  const houses = [[25, 25], [-25, 25], [0, -25]].map(([x, z]) => ({ x, z, r: 5 }));
+  const index = owIndex(synthWorld(edges, houses));
+  assert.equal(index.pads.length, 1);
+  const kinds = index.pads[0].corners.map((c) => c.kind).sort();
+  assert.deepEqual(kinds, ['arc', 'arc', 'chord']);
+  const straight = index.pads[0].corners.find((c) => c.kind === 'chord');
+  assert.equal(straight.straight, true);
+  const wk = {};
+  for (const w of index.walks) wk[w.kind] = (wk[w.kind] || 0) + 1;
+  assert.deepEqual(wk, { street: 6, arc: 2, chord: 1 });
+  // The far side of the main street is paved on across from the mouth.
+  assert.equal(owGround(index, 0, -4), 3);
+  assert.equal(owGround(index, 0, 4.5), 0, 'the mouth is the pad');
+});
+
+test('two streets running on straight at one width share no pad', () => {
+  const edges = [
+    { geom: [-100, 0, 0, 0], from: 2, to: 1 },
+    { geom: [0, 0, 100, 10], from: 1, to: 3 },
+  ];
+  const index = owIndex(synthWorld(edges));
+  assert.equal(index.pads.length, 0);
+  assert.equal(index.stats.joins, 1);
+  assert.equal(index.streets[0].cum[0], 0, 'untrimmed');
+  assert.ok(Math.abs(index.streets[0].cum[index.streets[0].cum.length - 1] - 100) < 1e-9);
+  // A bend sharper than 20 degrees gets one: a kerb return inside, the
+  // outside of the bend squared off.
+  const bend = owIndex(synthWorld([{ geom: [-100, 0, 0, 0], from: 2, to: 1 }, { geom: [0, 0, 70, 70], from: 1, to: 3 }]));
+  assert.equal(bend.pads.length, 1);
+  assert.deepEqual(bend.pads[0].corners.map((c) => c.kind).sort(), ['arc', 'reflex']);
+});
+
+test('lane markings by OSM lanes: the divider ratio the road shader reads', () => {
+  assert.equal(owDividerRatio({ lanesF: 1, lanesB: 1 }), 0);
+  assert.equal(owDividerRatio({ lanesF: 2, lanesB: 1 }), -1 / 3);
+  assert.equal(owDividerRatio({ lanesF: 1, lanesB: 3 }), 0.5);
+  assert.equal(owDividerRatio({ lanesF: 2, lanesB: 0 }), -1);
+  assert.equal(owDividerRatio({ lanesF: 0, lanesB: 2 }), -1);
+  // The shader puts total * (1 + dratio) / 2 lanes on the oncoming side.
+  for (const [f, b] of [[1, 1], [2, 1], [1, 2], [3, 2]]) {
+    const total = f + b;
+    assert.ok(Math.abs((total * (1 + owDividerRatio({ lanesF: f, lanesB: b }))) / 2 - b) < 1e-9, f + '/' + b);
+  }
+  // Every street of a marked class is marked, asymmetric ones included.
+  let asym = 0;
+  for (const [id] of IX.tiles) {
+    const { ix, iz } = owTileOf(id);
+    for (const st of owTile(IX, ix, iz).streets) {
+      if (st.street < 0) continue;
+      const s = IX.streets[st.street];
+      assert.equal(st.marked, s.marked);
+      assert.equal(st.dratio, owDividerRatio(s));
+      if (st.marked && st.dratio !== 0 && st.dratio !== -1) asym += 1;
+    }
+  }
+  assert.ok(asym > 20, 'asymmetric marked streets: ' + asym);
+});
+
+test("Ingolstadt's junctions: a pad at every junction, outlines simple, ribbons ending on them", () => {
+  const degree = new Map();
+  for (const s of IX.streets) for (const v of [s.from, s.to]) degree.set(v, (degree.get(v) || 0) + 1);
+  const padded = new Set(IX.pads.map((p) => p.v));
+  for (const [v, d] of degree) if (d >= 3) assert.ok(padded.has(v), 'vertex ' + v);
+  const cross = (a, b, c, d) => {
+    const o = (p, q, r) => Math.sign((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]));
+    return o(a, b, c) * o(a, b, d) < 0 && o(c, d, a) * o(c, d, b) < 0;
+  };
+  let simple = 0;
+  for (const pad of IX.pads) {
+    const m = pad.loop.length >> 1;
+    const P = [];
+    for (let k = 0; k < m; k++) P.push([pad.loop[2 * k], pad.loop[2 * k + 1]]);
+    let x = false;
+    for (let i = 0; i < m && !x; i++) {
+      for (let j = i + 2; j < m; j++) {
+        if (i === 0 && j === m - 1) continue;
+        if (cross(P[i], P[(i + 1) % m], P[j], P[(j + 1) % m])) {
+          x = true;
+          break;
+        }
+      }
+    }
+    if (!x) simple += 1;
+    // Within the pads' reach of its vertex, which is paved.
+    for (let k = 0; k < m; k++) assert.ok(Math.hypot(P[k][0] - pad.x, P[k][1] - pad.z) < OW_LIMITS.padMax + 10, String(pad.v));
+    assert.equal(owGround(IX, pad.x, pad.z), 0);
+    for (const e of pad.ends) {
+      assert.ok(e.set >= Math.min(OW_LIMITS.padMin, e.smax) - 1e-9 && e.set <= OW_LIMITS.padMax + 1e-9);
+      assert.equal(e.atStart ? e.s.padStart : e.s.padEnd, e);
+    }
+  }
+  assert.ok(simple / IX.pads.length > 0.97, simple + ' of ' + IX.pads.length);
+  // A trimmed ribbon starts by its pad's cross-section (where the fit has
+  // settled, on it), its v at the cut; owTile joins the two.
+  let near = 0;
+  let ends = 0;
+  for (const s of IX.streets) {
+    if (!s.rs || !s.padStart) continue;
+    const d = Math.hypot(s.rs[0] - (s.padStart.ax + s.padStart.bx) / 2, s.rs[1] - (s.padStart.az + s.padStart.bz) / 2);
+    assert.ok(d < 2.5, s.id + ' ' + d);
+    if (d < 0.25) near += 1;
+    ends += 1;
+    assert.ok(Math.abs(s.cum[0] - s.padStart.cut) < 1e-9);
+  }
+  assert.ok(near / ends > 0.98, near + ' of ' + ends);
 });

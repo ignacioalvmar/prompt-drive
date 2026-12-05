@@ -48,6 +48,7 @@ const WP_CSS = `
 #${WP_CONTENT_ID} .pd-wbtns button:hover{border-color:#3ec6b5}
 #${WP_CONTENT_ID} .pd-wbtns button.apply{background:#1d3a36;border-color:#3ec6b5;color:#eafffb}
 #${WP_CONTENT_ID} .pd-wbtns button:disabled{opacity:.5;cursor:default}
+#${WP_CONTENT_ID} .pd-wbtns button.hidden{display:none}
 #${WP_CONTENT_ID} .pd-note{font-size:11px;color:#8aa0a0;margin-top:10px;line-height:1.4}
 #${WP_CONTENT_ID} .pd-note b{color:#cfe9e6}
 #${WP_CONTENT_ID} .pd-werr{font-size:11px;color:#ff9a8a;margin-top:6px;line-height:1.4}
@@ -156,8 +157,17 @@ class WorldPanel {
       this.mapSel.appendChild(o);
     }
     this.mapRow.appendChild(this.mapSel);
-    // The pack an open world drives (WP20 spike: the first one this build pins).
-    this.openSpec = list.open && list.open.length ? list.open[0].spec : null;
+    // Packs an open world may drive (WP20, WP21).
+    this.openRow = wpEl('label', 'pd-wrow');
+    this.openRow.appendChild(wpEl('span', null, 'Pack'));
+    this.openSel = wpEl('select');
+    for (const p of list.open || []) {
+      const o = wpEl('option', null, p.pack);
+      o.value = p.spec;
+      o.title = p.label;
+      this.openSel.appendChild(o);
+    }
+    this.openRow.appendChild(this.openSel);
 
     this.specRow = wpEl('label', 'pd-wrow');
     this.specIn = wpEl('input');
@@ -179,18 +189,19 @@ class WorldPanel {
     this.handRow.appendChild(this.handSel);
 
     this.err = wpEl('div', 'pd-werr');
-    this.content.append(this.kindRow, this.testRow, this.mapRow, this.specRow, this.handRow, this.err);
+    this.content.append(this.kindRow, this.testRow, this.mapRow, this.openRow, this.specRow, this.handRow, this.err);
 
     const stop = (fn) => (e) => {
       e.stopPropagation();
       fn();
     };
-    for (const ctl of [this.kindSel, this.testSel, this.mapSel, this.specIn, this.handSel]) {
+    for (const ctl of [this.kindSel, this.testSel, this.mapSel, this.openSel, this.specIn, this.handSel]) {
       ctl.addEventListener('click', (e) => e.stopPropagation());
     }
     this.kindSel.addEventListener('change', () => this._render());
     this.testSel.addEventListener('change', () => this._render());
     this.mapSel.addEventListener('change', () => this._render());
+    this.openSel.addEventListener('change', () => this._render());
     this.specIn.addEventListener('input', () => this._render());
     this.handSel.addEventListener('change', () => this._render());
 
@@ -199,7 +210,11 @@ class WorldPanel {
     this.loadBtn.addEventListener('click', stop(() => this._load()));
     this.ruralBtn = wpEl('button', null, 'Back to rural');
     this.ruralBtn.addEventListener('click', stop(() => this._rural()));
-    btns.append(this.loadBtn, this.ruralBtn);
+    // An open world resumes where the car was: this starts the next load at the pack's start.
+    this.forgetBtn = wpEl('button', null, 'Forget position');
+    this.forgetBtn.title = "Start the next load at the pack's start, with the odometer at 0";
+    this.forgetBtn.addEventListener('click', stop(() => this._forget()));
+    btns.append(this.loadBtn, this.ruralBtn, this.forgetBtn);
     this.content.appendChild(btns);
 
     this.note = wpEl('div', 'pd-note');
@@ -219,6 +234,7 @@ class WorldPanel {
       if (!builtin) this.specIn.value = spec;
     }
     if (cfg.kind === 'map') this.mapSel.value = spec;
+    if (cfg.kind === 'open') this.openSel.value = spec;
   }
 
   /** The world the form describes: a spec string, or null with no input yet. */
@@ -226,7 +242,7 @@ class WorldPanel {
     const kind = this.kindSel.value;
     const hand = this._handShown() && this.handSel.value === 'right' ? ';hand:right' : '';
     if (kind === 'map') return this.mapSel.value || null;
-    if (kind === 'open') return this.openSpec;
+    if (kind === 'open') return this.openSel.value || null;
     if (kind !== 'test') return kind + hand;
     if (this.testSel.value !== WP_CUSTOM) return this.testSel.value + hand;
     const text = this.specIn.value.trim();
@@ -252,6 +268,13 @@ class WorldPanel {
       return;
     }
     this._reload();
+  }
+
+  _forget() {
+    if (this.busy || !this.wr.openForget) return;
+    this.wr.openForget();
+    this.forgot = true;
+    this._render();
   }
 
   _rural() {
@@ -284,7 +307,10 @@ class WorldPanel {
     const bootErr = this.wr.error();
     const synth = this.wr.synth ? this.wr.synth() : null;
     const map = this.wr.map ? this.wr.map() : null;
+    const open = this.wr.open ? this.wr.open() : null;
     const extras = [
+      open && open.state === 'loading' ? 'loading its pack' : null,
+      open && open.state === 'failed' ? 'NOT LOADED: ' + open.error.code + (open.error.file ? ' (' + open.error.file + ')' : '') : null,
       map && map.state === 'loading' ? 'loading its corridor' : null,
       map && map.state === 'failed' ? 'NOT LOADED: ' + map.error.code + (map.error.file ? ' (' + map.error.file + ')' : '') : null,
       synth ? 'laid out from seed ' + synth.seed : null,
@@ -302,6 +328,8 @@ class WorldPanel {
     const isCustom = isTest && this.testSel.value === WP_CUSTOM;
     this.testRow.classList.toggle('hidden', !isTest);
     this.mapRow.classList.toggle('hidden', kind !== 'map');
+    this.openRow.classList.toggle('hidden', kind !== 'open');
+    this.forgetBtn.classList.toggle('hidden', !open || open.state !== 'ready' || !!this.forgot);
     this.specRow.classList.toggle('hidden', !isCustom);
     this.handRow.classList.toggle('hidden', !this._handShown());
 
@@ -323,10 +351,12 @@ class WorldPanel {
       notes.push('A map world follows a pinned route through OpenStreetMap data (map data © OpenStreetMap contributors, ODbL). ' +
         'It loads only when its files match this build exactly; the seed shapes the ground, not the route. Traffic keeps to the side the map drives on.');
     }
-    if (kind === 'open') {
+    if (kind === 'open' || open) {
       notes.push('An open world drives every street of an OpenStreetMap pack (map data © OpenStreetMap contributors, ODbL): ' +
-        'turn wherever you like. It is a first spike (worlds-plan WP20): no autopilot, traffic or odometer yet.');
+        'turn wherever you like. A reload resumes where the car was, odometer included; <b>Forget position</b> starts the next load at the pack\'s start. ' +
+        'No autopilot or traffic yet, and buildings are not solid.');
     }
+    if (this.forgot) notes.push('Position forgotten: the next load starts at the pack\'s start.');
     notes.push(
       'A world is read when the page loads: <b>Load world</b> stores it and reloads. ' +
         'Seed, season and weather stay in the scene menu; a guided world takes its terrain from the seed ' +
