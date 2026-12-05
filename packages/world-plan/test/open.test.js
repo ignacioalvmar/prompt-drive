@@ -1,5 +1,5 @@
-// Open worlds (worlds-plan.md WP20-WP22, Appendices X, Y and Z): the pack
-// index, its tiles, junction pads, sidewalks, walls, the ground and street
+// Open worlds (worlds-plan.md WP20-WP23, Appendices X-AA): the pack index,
+// its tiles, junction pads, sidewalks, walls, water and bridges, the ground and street
 // queries and the tile wish list (open/tiles.js), on the committed packs and
 // on small synthetic networks.
 
@@ -10,10 +10,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
-  OPEN_VERSION, OW_LIMITS, OW_EDGE_WALL, owWall, owIndex, owTile, owTileId, owTileOf, owGround, owNearest, owLocate, owLanes, owStartPose, owSnapPose, owInside,
+  OPEN_VERSION, OW_LIMITS, OW_EDGE_WALL, OW_WATER_WALL, OW_THIN_WALL, owWall, owIndex, owTile, owTileId, owTileOf, owGround, owNearest, owLocate, owLanes, owStartPose, owSnapPose, owInside,
   owWanted, owHalfWidth, owDividerRatio,
 } from '../src/open/tiles.js';
 import { decodeWorldPack } from '../src/pack/pack.js';
+import { mkArrays, mkWaterWorksArrays } from '../src/mapkit/mesh.js';
 
 const REPO = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const RIGHT = -1;
@@ -33,10 +34,11 @@ const FX = owIndex(TOWN);
 
 // Ingolstadt's index counts (bump OPEN_VERSION when they change).
 const STATS_PIN = {
-  streets: 2800, segments: 8139, streetKm: 165.678, buildings: 5828, zones: 418, water: 10, tiles: 322, cells: 55025,
-  pads: 1573, joins: 71, corners: { arc: 3143, sharp: 203, reflex: 118, chord: 1337, fork: 59 },
-  walks: 3649, walkKinds: { street: 2211, arc: 926, chord: 466, reflex: 46 }, walkKm: 153.605,
-  solid: 5752, open: { kind: 36, street: 40 },
+  streets: 2819, segments: 8174, streetKm: 166.136, buildings: 5828, zones: 418, water: 10, tiles: 322, cells: 55085,
+  pads: 1580, joins: 101, corners: { arc: 3145, sharp: 203, reflex: 122, chord: 1345, fork: 59 },
+  walks: 3659, walkKinds: { street: 2218, arc: 927, chord: 467, reflex: 47 }, walkKm: 153.724,
+  solid: 5742, open: { kind: 36, street: 50 },
+  waterWorks: { spans: 4, spanM: 386, wetM: 370, rails: 6, decks: 4, piers: 10, portals: 37, quayKm: 15.114 },
 };
 
 // A seeded PRNG for sample points (mulberry32).
@@ -115,14 +117,14 @@ const CROSS = owIndex(synthWorld(CROSS_EDGES, HOUSES));
 const BARE = owIndex(synthWorld(CROSS_EDGES));
 
 test('the Ingolstadt pack indexes to pinned counts (bump OPEN_VERSION when they change)', () => {
-  assert.equal(OPEN_VERSION, 3);
+  assert.equal(OPEN_VERSION, 4);
   assert.equal(IX.version, OPEN_VERSION);
   assert.deepEqual(IX.stats, STATS_PIN);
   const again = owIndex(INGOLSTADT);
   assert.deepEqual(again.stats, IX.stats, 'a pure function of the pack');
-  // Tunnels are not streets on the ground.
-  const tunnels = INGOLSTADT.network.edges.filter((e) => e.tunnel === true).length;
-  assert.equal(IX.streets.length, INGOLSTADT.network.edges.filter((e) => Array.isArray(e.geom) && e.geom.length >= 4).length - tunnels);
+  // Every edge is a street, tunnels included (WP23: the car drives through).
+  assert.equal(IX.streets.length, INGOLSTADT.network.edges.filter((e) => Array.isArray(e.geom) && e.geom.length >= 4).length);
+  assert.equal(IX.streets.filter((st) => st.tunnel).length, INGOLSTADT.network.edges.filter((e) => e.tunnel === true).length);
   for (const s of IX.streets) assert.equal(s.hw, owHalfWidth(INGOLSTADT.network.edges.find((e) => e.id === s.id)));
   // The town: the pack's data box inset by OW_LIMITS.inset.
   assert.equal(IX.town.x1 - IX.town.x0, IX.data.x1 - IX.data.x0 - 2 * OW_LIMITS.inset);
@@ -603,7 +605,7 @@ test('walls of Ingolstadt: buildings a street runs through stay open, no carriag
           const x = p[j] + tx * d - tz * st.hw * L.wallSide * side;
           const z = p[j + 1] + tz * d + tx * st.hw * L.wallSide * side;
           const w = owWall(IX, x, z);
-          if (!w || w.id === OW_EDGE_WALL || w.d >= 0) continue;
+          if (!w || w.building < 0 || w.d >= 0) continue;
           inside += 1;
           assert.ok(w.d >= -L.openDepth - 1e-9, st.id + ' ' + w.d);
         }
@@ -650,4 +652,172 @@ test('the town edge: a barrier all round the town, just outside it, each side in
   const perimeter = 2 * (t.x1 - t.x0) + 2 * (t.z1 - t.z0) + 8 * w;
   assert.ok(Math.abs(length - perimeter) < 1e-6, length + ' vs ' + perimeter);
   assert.ok(pieces >= 4);
+});
+
+// WP23: a wide cross (the town is its box less OW_LIMITS.inset) whose east arm
+// is a bridge over a pond (x 200 to 260, z -40 to 40), and whose south arm
+// runs through a tunnel from z -300 to -330.
+const POND = { x0: 200, x1: 260, z0: -40, z1: 40 };
+function wetWorld() {
+  const edges = [
+    { geom: [0, 0, 1000, 0], from: 1, to: 10, bridge: true },
+    { geom: [0, 0, 0, 1000], from: 1, to: 11 },
+    { geom: [0, 0, -1000, 0], from: 1, to: 12 },
+    { geom: [0, 0, 0, -300], from: 1, to: 13 },
+    { geom: [0, -300, 0, -330], from: 13, to: 14, tunnel: true },
+    { geom: [0, -330, 0, -1000], from: 14, to: 15 },
+  ];
+  const w = synthWorld(edges);
+  const p = POND;
+  w.areas.zones = [{ id: 'pond', kind: 'water', outer: [p.x0, p.z0, p.x1, p.z0, p.x1, p.z1, p.x0, p.z1].map((v) => v * 10), holes: [] }];
+  return w;
+}
+const WET = owIndex(wetWorld());
+
+test('water works: a span over the pond with railings, a deck and piers; portals at the tunnel', () => {
+  const east = WET.streets.find((st) => st.bridge);
+  assert.deepEqual(WET.stats.waterWorks, { spans: 1, spanM: 63, wetM: 59, rails: 2, decks: 1, piers: 1, portals: 2, quayKm: 0.28 });
+  const sp = WET.works.spans[0];
+  assert.equal(sp.s, east.i);
+  // Over the water from its west shore to its east, on spanRun either side.
+  assert.ok(Math.abs(sp.wa - POND.x0) <= 1 && Math.abs(sp.wb - POND.x1) <= 1, sp.wa + ' ' + sp.wb);
+  assert.ok(Math.abs(sp.a - (sp.wa - OW_LIMITS.spanRun)) < 1e-9 && Math.abs(sp.b - (sp.wb + OW_LIMITS.spanRun)) < 1e-9);
+  // Piers over the water only, centred, pierFill of the carriageway across.
+  for (const p of WET.works.piers) {
+    assert.ok(p.x > POND.x0 && p.x < POND.x1 && Math.abs(p.z) < 1e-9);
+    assert.ok(Math.abs(p.across - 2 * east.hw * OW_LIMITS.pierFill) < 1e-9);
+  }
+  // Railings: their faces railGap off the carriageway, normals toward it.
+  for (const t of WET.works.thin) {
+    assert.equal(t.kind, 'rail');
+    for (let k = 0; k + 5 < t.segs.length; k += 6) {
+      const z = t.segs[k + 1];
+      assert.ok(Math.abs(Math.abs(z) - (east.hw + OW_LIMITS.railGap)) < 1e-6, String(z));
+      assert.ok(Math.abs(t.segs[k + 5] + Math.sign(z)) < 1e-9, 'normal toward the street');
+    }
+  }
+  // The tunnel is a street; its portals face into it at both ends.
+  const tunnel = WET.streets.find((st) => st.tunnel);
+  assert.ok(tunnel && tunnel.rs, 'a tunnel is a street with a ribbon');
+  const portals = WET.works.portals.slice().sort((a, b) => b.z - a.z);
+  assert.ok(Math.abs(portals[0].z + 300) < 1e-6 && Math.abs(portals[0].tz + 1) < 1e-9);
+  assert.ok(Math.abs(portals[1].z + 330) < 1e-6 && Math.abs(portals[1].tz - 1) < 1e-9);
+  assert.ok(Math.abs(portals[0].hw - (tunnel.hw + OW_LIMITS.portalMargin)) < 1e-9);
+  assert.equal(owGround(WET, 0, -315), 0, 'the carriageway runs through the tunnel');
+});
+
+test('water walls: the shore is a wall but on a span, railings are one-sided', () => {
+  const east = WET.streets.find((st) => st.bridge);
+  const rail = east.hw + OW_LIMITS.railGap;
+  // In the pond 2 m off its north shore: d -2, normal out of the water.
+  let w = owWall(WET, 230, 38);
+  assert.equal(w.id, OW_WATER_WALL - 0);
+  assert.equal(w.water, 0);
+  assert.ok(Math.abs(w.d + 2) < 1e-9 && Math.abs(w.nz - 1) < 1e-9 && Math.abs(w.nx) < 1e-9);
+  // On the bank 2 m off it: d 2, the same normal.
+  w = owWall(WET, 230, 42);
+  assert.ok(Math.abs(w.d - 2) < 1e-9 && Math.abs(w.nz - 1) < 1e-9);
+  // West shore, beside the bridge but off its span: water.
+  w = owWall(WET, 202, 8);
+  assert.equal(w.id, OW_WATER_WALL);
+  assert.ok(Math.abs(w.d + 2) < 1e-9 && Math.abs(w.nx + 1) < 1e-9);
+  // On the bridge: the railing, never the water.
+  w = owWall(WET, 230, 0);
+  assert.ok(w.id <= OW_THIN_WALL && w.thin === 'rail');
+  assert.ok(Math.abs(w.d - rail) < 1e-9);
+  w = owWall(WET, 230, -(east.hw - 0.5));
+  assert.ok(w.thin === 'rail' && Math.abs(w.d - (rail - east.hw + 0.5)) < 1e-9 && Math.abs(w.nz - 1) < 1e-9);
+  // Just behind a railing (within thinBack): the railing, d < 0.
+  w = owWall(WET, 230, rail + 0.6);
+  assert.ok(w.thin === 'rail' && Math.abs(w.d + 0.6) < 1e-9);
+  // Far behind it, deep in the pond: nothing near.
+  assert.equal(owWall(WET, 230, 20), null);
+  // On the bank road west of the pond: no wall.
+  assert.equal(owWall(WET, 150, 0), null);
+});
+
+test("tiles' water: quays facing the pond, the railings' parapets, a mesh of the works", () => {
+  // The pond straddles four tiles (x 250 and z 0 are tile borders).
+  const tiles = [];
+  for (const ix of [0, 1]) for (const iz of [-1, 0]) tiles.push(owTile(WET, ix, iz));
+  let quays = 0;
+  let rails = 0;
+  let decks = 0;
+  let piers = 0;
+  for (const tile of tiles) {
+    assert.equal(tile.water.wet, true);
+    assert.equal(tile.water.level, -OW_LIMITS.waterDepth);
+    const q = tile.water.quays;
+    for (let k = 0; k + 5 < q.length; k += 6) {
+      const mx = (q[k] + q[k + 2]) / 2;
+      const mz = (q[k + 1] + q[k + 3]) / 2;
+      assert.equal(owTileId(Math.floor(mx / OW_LIMITS.tile), Math.floor(mz / OW_LIMITS.tile)), tile.id, 'by its midpoint');
+      assert.ok(Math.hypot(q[k + 2] - q[k], q[k + 3] - q[k + 1]) <= OW_LIMITS.quayStep + 1e-9);
+      // Toward the pond's centre.
+      assert.ok(q[k + 4] * (230 - mx) + q[k + 5] * (0 - mz) > 0);
+      quays += 1;
+    }
+    const rl = tile.streets.find((st) => st.cls === 'rail');
+    if (rl) {
+      assert.equal(rl.kerb, OW_LIMITS.railHeight);
+      rails += rl.walks.length;
+    }
+    decks += tile.water.decks.length;
+    piers += tile.water.piers.length;
+    // The mesh: quads facing the water, deck sections, boxes for the piers.
+    const out = mkArrays();
+    const n = mkWaterWorksArrays(out, tile.water, () => 50, { originX: tile.x0, originZ: tile.z0 }, OW_LIMITS);
+    let want = (q.length / 6) * 2 + tile.water.piers.length * 12;
+    for (const d of tile.water.decks) want += (Math.max(d.left.length, d.right.length) / 3 - 1) * 8;
+    assert.equal(n, want, tile.id);
+    assert.equal(out.indices.length / 3, n);
+    for (let k = 1; k < out.positions.length; k += 3) assert.ok(out.positions[k] <= 50 + 1e-9 && out.positions[k] >= 50 - OW_LIMITS.waterDepth - 1 - 1e-9);
+  }
+  // 60 m sides in 3 pieces, 80 m sides in 4; the span's two railings and its
+  // deck cut at the tile border (x 250).
+  assert.equal(quays, 14);
+  assert.equal(rails, 4);
+  assert.equal(decks, 2);
+  assert.equal(piers, 1);
+  // A dry tile has no water.
+  const dry = owTile(WET, -2, 0);
+  assert.equal(dry.water.wet, false);
+  assert.equal(dry.water.quays.length, 0);
+  // Portals: two pillars and a lintel each.
+  const tunnelTile = owTile(WET, 0, Math.floor(-300 / OW_LIMITS.tile));
+  const pm = mkArrays();
+  assert.equal(tunnelTile.water.portals.length, 2);
+  assert.equal(mkWaterWorksArrays(pm, tunnelTile.water, () => 50, { originX: tunnelTile.x0, originZ: tunnelTile.z0 }, OW_LIMITS), 2 * 3 * 12);
+});
+
+test("Ingolstadt's bridges: the Danube's three bridges span it with railings, no street in the water", () => {
+  const names = IX.works.spans.map((sp) => IX.streets[sp.s].name).sort();
+  assert.deepEqual(names, ['Glacisbrücke', 'Konrad-Adenauer-Brücke', 'Schillerbrücke', 'Schillerbrücke']);
+  // The Schillerbrücke's two carriageways stand side by side: no railing between them.
+  const sch = IX.works.thin.filter((t) => IX.streets[t.s].name === 'Schillerbrücke');
+  assert.equal(sch.length, 2);
+  // Every carriageway sample is off the water or on a span: the water is never a wall under a street.
+  let samples = 0;
+  for (const st of IX.streets) {
+    const p = st.pts;
+    for (let j = 0; j + 3 < p.length; j += 2) {
+      const len = Math.hypot(p[j + 2] - p[j], p[j + 3] - p[j + 1]);
+      for (let d = 0; d <= len; d += 2) {
+        const x = p[j] + ((p[j + 2] - p[j]) * d) / (len || 1);
+        const z = p[j + 1] + ((p[j + 3] - p[j + 1]) * d) / (len || 1);
+        const w = owWall(IX, x, z);
+        samples += 1;
+        if (w && typeof w.water === 'number') assert.ok(w.d > 0, st.id + ' in the water at ' + x.toFixed(1) + ',' + z.toFixed(1));
+        if (w && w.thin === 'rail') assert.ok(w.d > 0, st.id + ' beyond a railing');
+      }
+    }
+  }
+  assert.ok(samples > 80000);
+  // Tiles with water: a shore crosses them or they lie in it (not every tile the river's box reaches).
+  let wet = 0;
+  for (const id of IX.tiles.keys()) {
+    const t = owTileOf(id);
+    if (owTile(IX, t.ix, t.iz).water.wet) wet += 1;
+  }
+  assert.equal(wet, 51);
 });

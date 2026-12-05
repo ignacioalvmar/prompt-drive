@@ -6239,6 +6239,150 @@ function mkWalkQuad(out, a, b, c, d, n) {
   }
 }
 
+/** Colours of the water works (WP23): quay walls, bridge decks and piers, tunnel portals. */
+const MK_WORKS = Object.freeze({
+  quay: Object.freeze([0.46, 0.44, 0.4]),
+  deck: Object.freeze([0.5, 0.5, 0.48]),
+  pier: Object.freeze([0.44, 0.43, 0.41]),
+  portal: Object.freeze([0.56, 0.55, 0.52]),
+});
+
+/**
+ * A box of colour c: centre (cx, cz), unit axis (ux, uz) with half-length hu
+ * along it and hv across, from height y0 to y1 (relative to the origin).
+ */
+function mkBox(out, cx, cz, ux, uz, hu, hv, y0, y1, c, vm) {
+  const vx = -uz;
+  const vz = ux;
+  const P = [
+    [cx - ux * hu - vx * hv, cz - uz * hu - vz * hv],
+    [cx + ux * hu - vx * hv, cz + uz * hu - vz * hv],
+    [cx + ux * hu + vx * hv, cz + uz * hu + vz * hv],
+    [cx - ux * hu + vx * hv, cz - uz * hu + vz * hv],
+  ];
+  for (const [y, n] of [[y1, [0, 1, 0]], [y0, [0, -1, 0]]]) {
+    const q = P.map((p) => mkVert(out, p[0], y, p[1], n, c, 0.5, vm));
+    mkQuad(out, q[0], q[1], q[2], q[3], n);
+  }
+  for (let i = 0; i < 4; i++) {
+    const a = P[i];
+    const b = P[(i + 1) % 4];
+    // Outward: away from the box's centre.
+    let nx = b[1] - a[1];
+    let nz = a[0] - b[0];
+    if (nx * ((a[0] + b[0]) / 2 - cx) + nz * ((a[1] + b[1]) / 2 - cz) < 0) {
+      nx = -nx;
+      nz = -nz;
+    }
+    const l = Math.hypot(nx, nz) || 1;
+    const n = [nx / l, 0, nz / l];
+    // Walls carry the wall gain, as facades do (MK_WALL_GAIN).
+    const cw = mkGain(c);
+    const s0 = mkVert(out, a[0], y0, a[1], n, cw, 0.5, vm);
+    const s1 = mkVert(out, b[0], y0, b[1], n, cw, 0.5, vm);
+    const s2 = mkVert(out, b[0], y1, b[1], n, cw, 0.5, vm);
+    const s3 = mkVert(out, a[0], y1, a[1], n, cw, 0.5, vm);
+    mkQuad(out, s0, s1, s2, s3, n);
+  }
+}
+
+/**
+ * The water works of an open-world tile (open/tiles.js owTile's `water`)
+ * into `out` (mkArrays, the building material): quay walls from the ground
+ * down to dims.quayFoot, facing the water; bridge decks (top dims.deckTop
+ * relative to the ground, under the street's ribbon, dims.deckDepth deep);
+ * piers from the deck down below the water (dims.waterDepth + 1); tunnel
+ * portals (pillars dims.portalPillar wide either side of the opening and a
+ * lintel dims.portalLintel deep and high, dims.portalHeight overall).
+ * heightAt(x, z) is the ground. Vertical faces carry MK_WALL_GAIN, as
+ * facades do. Returns the triangles added.
+ */
+function mkWaterWorksArrays(out, w, heightAt, opts, dims) {
+  const o = opts || {};
+  const ox = o.originX || 0;
+  const oz = o.originZ || 0;
+  const D = dims || {};
+  const quayFoot = typeof D.quayFoot === 'number' ? D.quayFoot : 3.5;
+  const deckTop = typeof D.deckTop === 'number' ? D.deckTop : -0.03;
+  const deckDepth = typeof D.deckDepth === 'number' ? D.deckDepth : 1;
+  const waterDepth = typeof D.waterDepth === 'number' ? D.waterDepth : 2.5;
+  const pH = typeof D.portalHeight === 'number' ? D.portalHeight : 4.5;
+  const pP = typeof D.portalPillar === 'number' ? D.portalPillar : 0.8;
+  const pL = typeof D.portalLintel === 'number' ? D.portalLintel : 1;
+  const tri0 = out.indices.length;
+  const wv = mkBandV(MK_ATLAS.bands.white);
+  const vm = (wv[0] + wv[1]) / 2;
+  if (!w) return 0;
+  const q = w.quays || [];
+  for (let k = 0; k + 5 < q.length; k += 6) {
+    const y = heightAt((q[k] + q[k + 2]) / 2, (q[k + 1] + q[k + 3]) / 2);
+    const n = [q[k + 4], 0, q[k + 5]];
+    const c = mkGain(MK_WORKS.quay);
+    const s0 = mkVert(out, q[k] - ox, y - quayFoot, q[k + 1] - oz, n, c, 0.5, vm);
+    const s1 = mkVert(out, q[k + 2] - ox, y - quayFoot, q[k + 3] - oz, n, c, 0.5, vm);
+    const s2 = mkVert(out, q[k + 2] - ox, y, q[k + 3] - oz, n, c, 0.5, vm);
+    const s3 = mkVert(out, q[k] - ox, y, q[k + 1] - oz, n, c, 0.5, vm);
+    mkWalkQuad(out, s0, s1, s2, s3, n);
+  }
+  for (const d of w.decks || []) {
+    const pairs = mkPairs(d.left, d.right);
+    if (pairs.length < 2) continue;
+    const c = MK_WORKS.deck;
+    const P = pairs.map((p) => {
+      const yl = heightAt(p[0], p[1]);
+      const yr = heightAt(p[3], p[4]);
+      return { lx: p[0] - ox, lz: p[1] - oz, ly: yl, rx: p[3] - ox, rz: p[4] - oz, ry: yr };
+    });
+    for (let i = 0; i + 1 < P.length; i++) {
+      const a = P[i];
+      const b = P[i + 1];
+      for (const [dy, n] of [[deckTop, [0, 1, 0]], [deckTop - deckDepth, [0, -1, 0]]]) {
+        const t0 = mkVert(out, a.lx, a.ly + dy, a.lz, n, c, 0.5, vm);
+        const t1 = mkVert(out, a.rx, a.ry + dy, a.rz, n, c, 0.5, vm);
+        const t2 = mkVert(out, b.rx, b.ry + dy, b.rz, n, c, 0.5, vm);
+        const t3 = mkVert(out, b.lx, b.ly + dy, b.lz, n, c, 0.5, vm);
+        mkWalkQuad(out, t0, t1, t2, t3, n);
+      }
+      for (const right of [false, true]) {
+        const ax = right ? a.rx : a.lx;
+        const az = right ? a.rz : a.lz;
+        const ay = right ? a.ry : a.ly;
+        const bx = right ? b.rx : b.lx;
+        const bz = right ? b.rz : b.lz;
+        const by = right ? b.ry : b.ly;
+        let nx = ax - (right ? a.lx : a.rx);
+        let nz = az - (right ? a.lz : a.rz);
+        const l = Math.hypot(nx, nz) || 1;
+        const n = [nx / l, 0, nz / l];
+        const cw = mkGain(c);
+        const s0 = mkVert(out, ax, ay + deckTop - deckDepth, az, n, cw, 0.5, vm);
+        const s1 = mkVert(out, bx, by + deckTop - deckDepth, bz, n, cw, 0.5, vm);
+        const s2 = mkVert(out, bx, by + deckTop, bz, n, cw, 0.5, vm);
+        const s3 = mkVert(out, ax, ay + deckTop, az, n, cw, 0.5, vm);
+        mkWalkQuad(out, s0, s1, s2, s3, n);
+      }
+    }
+  }
+  for (const p of w.piers || []) {
+    const y = heightAt(p.x, p.z);
+    mkBox(out, p.x - ox, p.z - oz, p.tx, p.tz, p.along / 2, p.across / 2, y - waterDepth - 1, y + deckTop - deckDepth, MK_WORKS.pier, vm);
+  }
+  for (const p of w.portals || []) {
+    const y = heightAt(p.x, p.z);
+    // Across the opening: (mx, mz); the frame stands from the mouth pL into the tunnel.
+    const mx = -p.tz;
+    const mz = p.tx;
+    const cx = p.x - ox + (p.tx * pL) / 2;
+    const cz = p.z - oz + (p.tz * pL) / 2;
+    for (const side of [-1, 1]) {
+      const off = p.hw + pP / 2;
+      mkBox(out, cx + mx * off * side, cz + mz * off * side, p.tx, p.tz, pL / 2, pP / 2, y - 0.3, y + pH, MK_WORKS.portal, vm);
+    }
+    mkBox(out, cx, cz, p.tx, p.tz, pL / 2, p.hw, y + pH - pL, y + pH, MK_WORKS.portal, vm);
+  }
+  return (out.indices.length - tri0) / 3;
+}
+
 
 /* --- plan.js --- */
 // Suburb plan (worlds-plan.md §4.10, WP18): the detached houses and the
@@ -8194,7 +8338,7 @@ function createUrbanPlan(opts) {
 // of driving every street of a world pack instead of one route.
 //
 // owIndex(world) indexes a decoded pack (pack/pack.js decodeWorldPack's
-// `world`): its streets (every network edge but tunnels) with their
+// `world`): its streets (every network edge, tunnels included) with their
 // half-widths, as mapkit/plan.js draws side streets; its buildings and land
 // use zones; a grid of street segments for ground and nearest-street queries;
 // and the pack's data box (its Overpass bbox) on the world plane. Where
@@ -8228,6 +8372,13 @@ function createUrbanPlan(opts) {
 // or inside the town) and the unit normal toward that side. owTile draws the
 // town edge as a barrier (a record of cls 'edge') just outside the box.
 //
+// Water and bridges (WP23, Appendix AA): water zones lie OW_LIMITS.waterDepth
+// below the ground behind quay walls, and their shores are walls (OW_WATER_WALL)
+// except on a bridge's span; a bridge street's stretch over water gets a deck,
+// piers and a parapet either side (thin walls, OW_THIN_WALL). Tunnels are
+// streets (the car drives through) with a portal frame where they meet a
+// street that is no tunnel. owTile gives each tile's water works.
+//
 // Plain ES module, no I/O. Top-level names carry the OW_ / ow prefix:
 // static/js/world.js bundles this file in one scope with src/world/.
 
@@ -8235,7 +8386,7 @@ function createUrbanPlan(opts) {
 
 
 /** Bump when owIndex / owTile give other content for the same pack. */
-const OPEN_VERSION = 3;
+const OPEN_VERSION = 4;
 const OW_LIMITS = Object.freeze({
   // Tile side (m).
   tile: 250,
@@ -8303,6 +8454,42 @@ const OW_LIMITS = Object.freeze({
   // The town edge's barrier: width and height (m), outside the town box.
   edgeWidth: 0.5,
   edgeHeight: 0.9,
+  // Water (WP23): the surface lies this far below the ground (m), and quay
+  // walls line the shores from the ground down to quayFoot below it, in
+  // pieces of at most quayStep (m). Ground texture pixels per tile side
+  // where a tile has water (its shore is cut out of the ground).
+  waterDepth: 2.5,
+  quayFoot: 3.5,
+  quayStep: 20,
+  groundPxWater: 512,
+  // Bridges over water: a span runs spanRun (m) on beyond the water at
+  // either end (within the ribbon); wet stretches closer than spanMerge (m)
+  // are one span. Railings: gapped railGap (m) from the carriageway's edge,
+  // railWidth wide, railHeight high. The deck reaches deckEdge (m) beyond the
+  // railings and deckDepth below the ribbon. Piers every pierStep (m) over
+  // the water, pierLength along the bridge and pierFill of its carriageway
+  // across. Water is no wall on a bridge's carriageway and bridgeMargin (m)
+  // beyond it.
+  spanRun: 2,
+  spanMerge: 6,
+  railGap: 0.05,
+  railWidth: 0.3,
+  railHeight: 1,
+  deckEdge: 0.1,
+  deckDepth: 1,
+  pierStep: 30,
+  pierLength: 1.6,
+  pierFill: 0.8,
+  bridgeMargin: 1,
+  // Tunnel portals (m): height, pillar width, lintel depth, and the width
+  // beyond the carriageway either side.
+  portalHeight: 4.5,
+  portalPillar: 0.8,
+  portalLintel: 1,
+  portalMargin: 0.5,
+  // A thin wall (a railing, a portal) is no wall more than this far behind
+  // it (m): a car there is not on its side.
+  thinBack: 1,
 });
 
 /** Building kinds that are open structures, never walls. */
@@ -8310,6 +8497,9 @@ const OW_OPEN_KINDS = Object.freeze({ roof: true, carport: true });
 
 /** Wall id of the town edge (buildings: their index + 1). */
 const OW_EDGE_WALL = -1;
+/** Wall ids of water zones (this less the zone's index) and of thin walls, railings and portals (this less theirs). */
+const OW_WATER_WALL = -100;
+const OW_THIN_WALL = -1000000;
 
 // Street classes and their rank (draw order at junctions; which street the
 // car is localised on when two overlap). Unknown classes rank 0.
@@ -8736,6 +8926,26 @@ function owCellsOf(box, r, cell, fn) {
 }
 
 /**
+ * Split a walk-like ribbon (left / right as [x, z, v] triples) by the tile
+ * of each segment's midpoint: fn(tileId, left, right) per run, each run on
+ * to the first point of the next, so neighbouring pieces meet.
+ */
+function owSplitByTile(left, right, tileOf, fn) {
+  const n = Math.min(left.length, right.length) / 3;
+  let a = 0;
+  let cur = null;
+  for (let j = 0; j + 1 < n; j++) {
+    const id = tileOf((left[3 * j] + left[3 * j + 3] + right[3 * j] + right[3 * j + 3]) / 4, (left[3 * j + 1] + left[3 * j + 4] + right[3 * j + 1] + right[3 * j + 4]) / 4);
+    if (cur !== null && id !== cur) {
+      fn(cur, left.slice(3 * a, 3 * j + 3), right.slice(3 * a, 3 * j + 3));
+      a = j;
+    }
+    cur = id;
+  }
+  if (cur !== null) fn(cur, left.slice(3 * a, 3 * n), right.slice(3 * a, 3 * n));
+}
+
+/**
  * Nearest point of closed ring `loop` to (x, z): { d (unsigned), qx, qz, ex,
  * ez } with (ex, ez) the unit direction of the edge it lies on.
  */
@@ -8843,6 +9053,149 @@ function owOpenBuildings(streets, buildings) {
   }
 }
 
+/** Whether (x, z) lies in water zone z (its outer ring, not a hole). */
+function owInZone(z, x, zz) {
+  const b = z.box;
+  if (x < b.x0 || x > b.x1 || zz < b.z0 || zz > b.z1) return false;
+  if (!owInPoly(z.outer, x, zz)) return false;
+  for (const h of z.holes) if (owInPoly(h, x, zz)) return false;
+  return true;
+}
+
+/**
+ * Bridges over water, their railings, decks and piers, and tunnel portals
+ * (WP23). waters: the water zones.
+ * Returns { spans, thin, decks, piers, portals }: spans per bridge street
+ * ({ s, a, b, wa, wb }: the span from arc length a to b along the street,
+ * over water from wa to wb); thin walls ({ i, kind 'rail', segs:
+ * [ax, az, bx, bz, nx, nz, ...] with (nx, nz) the unit normal toward the
+ * side a car belongs, and the walk { side, left, right }
+ * mesh.js draws); decks ({ s, left, right } ribbons); piers ({ x, z, tx, tz,
+ * along, across }); portals ({ x, z, tx, tz, hw }, (tx, tz) into the tunnel,
+ * a frame only: tunnels are streets and the car drives through).
+ */
+function owWaterWorks(streets, waters) {
+  const L = OW_LIMITS;
+  const wet = (x, z) => {
+    for (const w of waters) if (owInZone(w, x, z)) return true;
+    return false;
+  };
+  const spans = [];
+  const thin = [];
+  const decks = [];
+  const piers = [];
+  // A ribbon along street s from arc length a to b, offset hw either side:
+  // { left, right } as [x, z, v] (v: arc length along the street).
+  const ribbon = (s, a, b, hw) => {
+    const pts = mkResample(owSubLine(s.pts, a, b, s.length), L.step);
+    const secs = mkSections(pts, hw, 0);
+    const left = [];
+    const right = [];
+    for (const c of secs) {
+      left.push(c.lx, c.lz, c.v + a);
+      right.push(c.rx, c.rz, c.v + a);
+    }
+    return { left, right };
+  };
+  for (const s of streets) {
+    if (!s.bridge || !s.rs || waters.length === 0) continue;
+    // Wet stretches, sampled every metre along the centre line.
+    const runs = [];
+    const n = Math.max(1, Math.ceil(s.length));
+    let open = null;
+    for (let k = 0; k <= n; k++) {
+      const a = (s.length * k) / n;
+      const f = owFrameAt(s.pts, a, false);
+      if (wet(f.x, f.z)) {
+        if (open && a - open.b <= L.spanMerge) open.b = a;
+        else runs.push((open = { a, b: a }));
+      }
+    }
+    const t0 = s.padStart ? s.padStart.cut : 0;
+    const t1 = s.length - (s.padEnd ? s.padEnd.cut : 0);
+    for (const r of runs) {
+      const a = Math.max(t0, r.a - L.spanRun);
+      const b = Math.min(t1, r.b + L.spanRun);
+      if (!(b - a > 1)) continue;
+      const span = { s: s.i, a, b, wa: r.a, wb: r.b };
+      spans.push(span);
+      // Railings either side: the inner face railGap beyond the carriageway.
+      const inner = ribbon(s, a, b, s.hw + L.railGap);
+      const outer = ribbon(s, a, b, s.hw + L.railGap + L.railWidth);
+      const mid = owFrameAt(s.pts, (a + b) / 2, false);
+      for (const side of [1, -1]) {
+        // No railing where it would stand on another bridge's carriageway (a
+        // dual carriageway's two halves side by side): that side is a median.
+        const off = s.hw + L.railGap + L.railWidth / 2;
+        const px = mid.x - mid.tz * off * side;
+        const pz = mid.z + mid.tx * off * side;
+        let median = false;
+        for (const o of streets) {
+          if (o === s || !o.bridge) continue;
+          const reach = o.hw + L.railGap + L.railWidth;
+          for (let j = 0; j + 3 < o.pts.length && !median; j += 2) if (owSegDist(o.pts, j, px, pz).d < reach) median = true;
+          if (median) break;
+        }
+        if (median) continue;
+        const fi = side > 0 ? inner.right : inner.left;
+        const fo = side > 0 ? outer.right : outer.left;
+        const segs = [];
+        for (let k = 0; k + 5 < fi.length; k += 3) {
+          const ax = fi[k];
+          const az = fi[k + 1];
+          const bx = fi[k + 3];
+          const bz = fi[k + 4];
+          const l = Math.hypot(bx - ax, bz - az);
+          if (!(l > 1e-6)) continue;
+          // Toward the street: from the outer face to the inner one.
+          let nx = -(bz - az) / l;
+          let nz = (bx - ax) / l;
+          if (nx * (fi[k] - fo[k]) + nz * (fi[k + 1] - fo[k + 1]) < 0) {
+            nx = -nx;
+            nz = -nz;
+          }
+          segs.push(ax, az, bx, bz, nx, nz);
+        }
+        // mesh.js: the walk's inner edge is its left for side +1.
+        const walk = side > 0 ? { side: 1, left: fi, right: fo } : { side: -1, left: fo, right: fi };
+        thin.push({ i: thin.length, kind: 'rail', s: s.i, segs, walk });
+      }
+      decks.push(Object.assign({ s: s.i }, ribbon(s, a, b, s.hw + L.railGap + L.railWidth + L.deckEdge)));
+      // Piers over the water, centred on it.
+      const len = r.b - r.a;
+      const count = Math.max(1, Math.floor(len / L.pierStep));
+      const step = len / count;
+      for (let k = 0; k < count; k++) {
+        const at = r.a + step * (k + 0.5);
+        const f = owFrameAt(s.pts, at, false);
+        piers.push({ s: s.i, x: f.x, z: f.z, tx: f.tx, tz: f.tz, along: L.pierLength, across: 2 * s.hw * L.pierFill });
+      }
+    }
+  }
+  // Tunnel portals: a frame across a tunnel's ribbon where it meets a street
+  // that is no tunnel (at its pad's cut, or the vertex without a pad).
+  const ends = new Map();
+  for (const st of streets) {
+    if (st.tunnel) continue;
+    for (const v of [st.from, st.to]) if (v != null) ends.set(v, true);
+  }
+  const portals = [];
+  for (const st of streets) {
+    if (!st.tunnel || !st.rs) continue;
+    for (const atEnd of [false, true]) {
+      const v = atEnd ? st.to : st.from;
+      if (v == null || !ends.has(v)) continue;
+      const at = atEnd ? st.cum[st.cum.length - 1] : st.cum[0];
+      const f = owFrameAt(st.pts, at, atEnd);
+      // Into the tunnel: against the street at its end, along it at its start.
+      const tx = atEnd ? -f.tx : f.tx;
+      const tz = atEnd ? -f.tz : f.tz;
+      portals.push({ i: portals.length, x: f.x, z: f.z, tx, tz, hw: st.hw + L.portalMargin, s: st.i });
+    }
+  }
+  return { spans, thin, decks, piers, portals };
+}
+
 /** Which sides (+1 right, -1 left) of street s have a building centroid within OW_LIMITS.walkNear. */
 function owWalkSides(s, bgrid) {
   const R = OW_LIMITS.walkNear;
@@ -8886,7 +9239,7 @@ function owIndex(world) {
   const areas = (world && world.areas) || {};
   const streets = [];
   for (const e of net.edges || []) {
-    if (!e || !Array.isArray(e.geom) || e.geom.length < 4 || e.tunnel === true) continue;
+    if (!e || !Array.isArray(e.geom) || e.geom.length < 4) continue;
     const pts = e.geom.map((v) => v / 10);
     const hw = owHalfWidth(e);
     const rank = Object.prototype.hasOwnProperty.call(OW_RANK, e.cls) ? OW_RANK[e.cls] : 0;
@@ -8906,6 +9259,7 @@ function owIndex(world) {
       from: e.from == null ? null : e.from,
       to: e.to == null ? null : e.to,
       bridge: e.bridge === true,
+      tunnel: e.tunnel === true,
       layer: typeof e.layer === 'number' ? e.layer : 0,
       rank,
       marked: !!OW_MARKED[e.cls],
@@ -9143,7 +9497,7 @@ function owIndex(world) {
   const tileOf = (x, z) => owTileId(Math.floor(x / T), Math.floor(z / T));
   const tileRec = (id) => {
     let t = tiles.get(id);
-    if (!t) tiles.set(id, (t = { runs: [], buildings: [], zones: [], pads: [], walks: [] }));
+    if (!t) tiles.set(id, (t = { runs: [], buildings: [], zones: [], pads: [], walks: [], quays: [], rails: [], decks: [], piers: [], portals: [] }));
     return t;
   };
   const runsOf = (pts, push) => {
@@ -9198,6 +9552,99 @@ function owIndex(world) {
     }
   }
 
+  // Water (WP23): quay walls along every water zone's rings, in pieces of at
+  // most quayStep by their midpoint's tile (only tiles the streets reach);
+  // the shores as walls by the cells they reach.
+  const waters = zones.filter((z) => z.kind === 'water');
+  const wwall = new Map();
+  let quayLength = 0;
+  const inRange = (id) => {
+    const t = owTileOf(id);
+    return t.ix >= tileRange.ix0 && t.ix <= tileRange.ix1 && t.iz >= tileRange.iz0 && t.iz <= tileRange.iz1;
+  };
+  for (const w of waters) {
+    [w.outer].concat(w.holes).forEach((ring, ri) => {
+      const m = ring.length >> 1;
+      for (let i = 0; i < m; i++) {
+        const j = (i + 1) % m;
+        const ax = ring[2 * i];
+        const az = ring[2 * i + 1];
+        const bx = ring[2 * j];
+        const bz = ring[2 * j + 1];
+        const l = Math.hypot(bx - ax, bz - az);
+        if (!(l > 1e-6)) continue;
+        // The quay's face looks at the water.
+        let nx = -(bz - az) / l;
+        let nz = (bx - ax) / l;
+        if (!owInZone(w, (ax + bx) / 2 + nx * 0.05, (az + bz) / 2 + nz * 0.05)) {
+          nx = -nx;
+          nz = -nz;
+        }
+        const k = Math.max(1, Math.ceil(l / L.quayStep));
+        for (let q = 0; q < k; q++) {
+          const x0 = ax + ((bx - ax) * q) / k;
+          const z0 = az + ((bz - az) * q) / k;
+          const x1 = ax + ((bx - ax) * (q + 1)) / k;
+          const z1 = az + ((bz - az) * (q + 1)) / k;
+          const id = tileOf((x0 + x1) / 2, (z0 + z1) / 2);
+          if (!inRange(id)) continue;
+          tileRec(id).quays.push(x0, z0, x1, z1, nx, nz);
+          quayLength += l / k;
+        }
+        // The shore segment as a wall: (zone, ring, vertex) by the cells it reaches.
+        const box = { x0: Math.min(ax, bx), z0: Math.min(az, bz), x1: Math.max(ax, bx), z1: Math.max(az, bz) };
+        owCellsOf(box, L.wallReach, L.wallCell, (key) => {
+          let list = wwall.get(key);
+          if (!list) wwall.set(key, (list = []));
+          list.push(w.i, ri, i);
+        });
+      }
+    });
+  }
+  // Bridges over water, railings, decks, piers and tunnel portals; thin
+  // walls by the cells their segments reach.
+  const works = owWaterWorks(streets, waters);
+  const twall = new Map();
+  for (const t of works.thin) {
+    const g = t.segs;
+    for (let k = 0; k + 5 < g.length; k += 6) {
+      const box = { x0: Math.min(g[k], g[k + 2]), z0: Math.min(g[k + 1], g[k + 3]), x1: Math.max(g[k], g[k + 2]), z1: Math.max(g[k + 1], g[k + 3]) };
+      owCellsOf(box, L.wallReach, L.wallCell, (key) => {
+        let list = twall.get(key);
+        if (!list) twall.set(key, (list = []));
+        list.push(t.i, k);
+      });
+    }
+    if (t.walk) {
+      owSplitByTile(t.walk.left, t.walk.right, tileOf, (id, left, right) => tileRec(id).rails.push({ side: t.walk.side, left, right }));
+    }
+  }
+  for (const d of works.decks) owSplitByTile(d.left, d.right, tileOf, (id, left, right) => tileRec(id).decks.push({ left, right }));
+  for (const p of works.piers) tileRec(tileOf(p.x, p.z)).piers.push(p);
+  for (const p of works.portals) tileRec(tileOf(p.x, p.z)).portals.push(p);
+  // Spans by the cells their carriageway (and bridgeMargin) reaches: water is
+  // no wall there.
+  const sgrid = new Map();
+  let spanLength = 0;
+  let wetLength = 0;
+  for (let k = 0; k < works.spans.length; k++) {
+    const sp = works.spans[k];
+    const st = streets[sp.s];
+    sp.pts = owSubLine(st.pts, sp.a, sp.b, st.length);
+    sp.hw = st.hw;
+    spanLength += sp.b - sp.a;
+    wetLength += sp.wb - sp.wa;
+    const p = sp.pts;
+    for (let j = 0; j + 3 < p.length; j += 2) {
+      const box = { x0: Math.min(p[j], p[j + 2]), z0: Math.min(p[j + 1], p[j + 3]), x1: Math.max(p[j], p[j + 2]), z1: Math.max(p[j + 1], p[j + 3]) };
+      owCellsOf(box, sp.hw + L.bridgeMargin, L.wallCell, (key) => {
+        let list = sgrid.get(key);
+        if (!list) sgrid.set(key, (list = []));
+        if (list[list.length - 1] !== k) list.push(k);
+      });
+    }
+  }
+
   const data = owDataBox(world, streets);
   const town = { x0: data.x0 + L.inset, z0: data.z0 + L.inset, x1: data.x1 - L.inset, z1: data.z1 - L.inset };
   // Solid buildings by the cells their footprint and wall reach cover.
@@ -9230,6 +9677,10 @@ function owIndex(world) {
     pgrid,
     wgrid,
     bwall,
+    wwall,
+    twall,
+    sgrid,
+    works,
     tiles,
     box,
     data,
@@ -9252,6 +9703,16 @@ function owIndex(world) {
       walkKm: Math.round(walkLength) / 1000,
       solid: buildings.length - openKind - openStreet,
       open: { kind: openKind, street: openStreet },
+      waterWorks: {
+        spans: works.spans.length,
+        spanM: Math.round(spanLength),
+        wetM: Math.round(wetLength),
+        rails: works.thin.filter((t) => t.kind === 'rail').length,
+        decks: works.decks.length,
+        piers: works.piers.length,
+        portals: works.portals.length,
+        quayKm: Math.round(quayLength) / 1000,
+      },
     },
   };
 }
@@ -9503,10 +9964,13 @@ function owInside(index, x, z) {
 
 /**
  * The wall nearest (x, z) within OW_LIMITS.wallReach, or null: { id, d, nx,
- * nz, building }. id is the building's index + 1, or OW_EDGE_WALL for the town
- * edge; d the signed distance to it (+ outside the building, inside the
- * town); (nx, nz) the unit normal toward that side; building the building's
- * index (-1 for the edge). Of two walls, the one with the smaller d.
+ * nz, building }. id is the building's index + 1, OW_EDGE_WALL for the town
+ * edge, OW_WATER_WALL less a water zone's index for its shore (+ water: the
+ * zone) and OW_THIN_WALL less a thin wall's index for a bridge's
+ * railing (+ thin: 'rail'); d the signed distance to it (+ outside
+ * the building or the water, inside the town, before the railing); (nx, nz)
+ * the unit normal toward that side; building the building's index (-1
+ * otherwise). Of two walls, the one with the smaller d.
  */
 function owWall(index, x, z) {
   const L = OW_LIMITS;
@@ -9558,7 +10022,96 @@ function owWall(index, x, z) {
     }
     best = { id: b.i + 1, d, nx, nz, building: b.i };
   }
+  const key = owKey(Math.floor(x / L.wallCell), Math.floor(z / L.wallCell));
+  // Water (WP23): the nearest shore segment, + outside the water; no wall on a
+  // bridge's span (its carriageway and bridgeMargin beyond).
+  const wl = index.wwall && index.wwall.get(key);
+  if (wl && !owOnSpan(index, x, z, key)) {
+    let bd = Infinity;
+    let bz = null;
+    let qx = 0;
+    let qz = 0;
+    let ex = 1;
+    let ez = 0;
+    for (let k = 0; k + 2 < wl.length; k += 3) {
+      const zone = index.zones[wl[k]];
+      const ring = wl[k + 1] === 0 ? zone.outer : zone.holes[wl[k + 1] - 1];
+      const m = ring.length >> 1;
+      const i = wl[k + 2];
+      const j = (i + 1) % m;
+      const ax = ring[2 * i];
+      const az = ring[2 * i + 1];
+      const dx = ring[2 * j] - ax;
+      const dz = ring[2 * j + 1] - az;
+      const l2 = dx * dx + dz * dz;
+      if (!(l2 > 0)) continue;
+      let u = ((x - ax) * dx + (z - az) * dz) / l2;
+      u = u < 0 ? 0 : u > 1 ? 1 : u;
+      const px = ax + u * dx;
+      const pz = az + u * dz;
+      const d = Math.hypot(x - px, z - pz);
+      if (d < bd) {
+        bd = d;
+        bz = zone;
+        qx = px;
+        qz = pz;
+        const l = Math.sqrt(l2);
+        ex = dx / l;
+        ez = dz / l;
+      }
+    }
+    if (bz && bd < L.wallReach) {
+      const inside = owInZone(bz, x, z);
+      const d = inside ? -bd : bd;
+      if (!best || d < best.d) {
+        let nx;
+        let nz;
+        if (bd > 1e-6) {
+          nx = ((x - qx) / bd) * (inside ? -1 : 1);
+          nz = ((z - qz) / bd) * (inside ? -1 : 1);
+        } else {
+          const out = !owInZone(bz, x + ez * 0.01, z - ex * 0.01);
+          nx = out ? ez : -ez;
+          nz = out ? -ex : ex;
+        }
+        best = { id: OW_WATER_WALL - bz.i, d, nx, nz, building: -1, water: bz.i };
+      }
+    }
+  }
+  // Thin walls (railings, portals): one-sided, + on the side of their normal,
+  // none beyond their ends or more than thinBack behind them.
+  const tl = index.twall && index.twall.get(key);
+  for (let k = 0; tl && k + 1 < tl.length; k += 2) {
+    const t = index.works.thin[tl[k]];
+    const g = t.segs;
+    const j = tl[k + 1];
+    const ax = g[j];
+    const az = g[j + 1];
+    const dx = g[j + 2] - ax;
+    const dz = g[j + 3] - az;
+    const l2 = dx * dx + dz * dz;
+    if (!(l2 > 0)) continue;
+    const u = ((x - ax) * dx + (z - az) * dz) / l2;
+    if (u < 0 || u > 1) continue;
+    const d = (x - ax) * g[j + 4] + (z - az) * g[j + 5];
+    if (d < -L.thinBack || d >= L.wallReach || (best && d >= best.d)) continue;
+    best = { id: OW_THIN_WALL - t.i, d, nx: g[j + 4], nz: g[j + 5], building: -1, thin: t.kind };
+  }
   return best;
+}
+
+/** Whether (x, z) lies on a bridge's span over water: within its half-width and OW_LIMITS.bridgeMargin. */
+function owOnSpan(index, x, z, key) {
+  const list = index.sgrid && index.sgrid.get(key);
+  if (!list) return false;
+  for (const k of list) {
+    const sp = index.works.spans[k];
+    const p = sp.pts;
+    for (let j = 0; j + 3 < p.length; j += 2) {
+      if (owSegDist(p, j, x, z).d <= sp.hw + OW_LIMITS.bridgeMargin) return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -9570,13 +10123,17 @@ function owWall(index, x, z) {
  * (cls 'walk', street -1, kerb: pieces [], walks [{ side, left, right }],
  * mesh.js mkWalkArrays), buildings planned like the map scenery's ({ id, kind,
  * outer, holes, tris, area, profile, form }) and zones the land use zones
- * reaching into the tile (index records).
+ * reaching into the tile (index records), and water (WP23): { wet (a shore
+ * crosses the tile or its centre is in the water), level (the surface below the ground, m), quays [x0, z0,
+ * x1, z1, nx, nz, ...] (n: the face's normal, toward the water), decks
+ * [{ left, right }], piers and portals (owWaterWorks) } for mesh.js
+ * mkWaterWorksArrays; a span's railings are a record of cls 'rail' (walks).
  */
 function owTile(index, ix, iz, opts) {
   const o = opts || {};
   const T = OW_LIMITS.tile;
   const id = owTileId(ix, iz);
-  const rec = index.tiles.get(id) || { runs: [], buildings: [], zones: [], pads: [], walks: [] };
+  const rec = index.tiles.get(id) || { runs: [], buildings: [], zones: [], pads: [], walks: [], quays: [], rails: [], decks: [], piers: [], portals: [] };
   const streets = [];
   for (const run of rec.runs) {
     const s = index.streets[run.s];
@@ -9657,6 +10214,10 @@ function owTile(index, ix, iz, opts) {
   if (edge.length) {
     streets.push({ id: 'edge@' + id, street: -1, cls: 'edge', marked: false, lanes: 1, hw: 0, oneway: false, lift: 0, kerb: OW_LIMITS.edgeHeight, pieces: [], walks: edge });
   }
+  // Bridge railings (WP23): parapets railHeight high either side of a span.
+  if (rec.rails.length) {
+    streets.push({ id: 'rails@' + id, street: -1, cls: 'rail', marked: false, lanes: 1, hw: 0, oneway: false, lift: 0, kerb: OW_LIMITS.railHeight, pieces: [], walks: rec.rails });
+  }
   const buildings = [];
   for (const bi of rec.buildings) {
     const r = index.buildings[bi];
@@ -9686,6 +10247,15 @@ function owTile(index, ix, iz, opts) {
     streets,
     buildings,
     zones: rec.zones.map((i) => index.zones[i]),
+    water: {
+      // A shore crosses the tile, or the tile lies in the water.
+      wet: rec.quays.length > 0 || rec.zones.some((i) => index.zones[i].kind === 'water' && owInZone(index.zones[i], (ix + 0.5) * T, (iz + 0.5) * T)),
+      level: -OW_LIMITS.waterDepth,
+      quays: rec.quays,
+      decks: rec.decks,
+      piers: rec.piers,
+      portals: rec.portals,
+    },
   };
 }
 
@@ -9777,6 +10347,279 @@ function owWanted(index, x, z, h, v, ring) {
   }
   out.sort((p, q) => p.key - q.key || p.id - q.id);
   return out;
+}
+
+
+/* --- carve.js --- */
+// Water carved into a map world's terrain (WP23, route-mode half; worlds-plan
+// Appendix AA.6).
+//
+// A map world draws its ground with the engine's own terrain (the `flat`
+// profile, 50 m everywhere). To show the pack's water there, the terrain is
+// lowered inside every water zone: the engine's heightmap answers its usual
+// height less wcDepth(carve, x, z). The water surface lies WC_LIMITS.level
+// below the ground, as in the open world (OW_LIMITS.waterDepth), and the map
+// scenery draws it there. The bank is a slope: the ground starts down
+// WC_LIMITS.bank metres outside the shore, meets the water line at the shore
+// and reaches the floor (WC_LIMITS.floor below the ground) WC_LIMITS.bank
+// metres inside it. The floor stays far above y = 0, so the engine's own
+// water, sea walls and bridges stay off.
+//
+// The carve is one sparse raster (WC_LIMITS.cell cells in blocks of
+// WC_BLOCK x WC_BLOCK, stored only near water): each cell holds its signed
+// distance to the nearest shore (+ in the water), measured exactly within the
+// bank's reach and clamped to it. A cell is in the water by its centre
+// (even-odd over the zone's outer ring and holes, by scanlines). A depth
+// between cell centres follows the bilinear signed distance. A pure function
+// of the zones: no I/O, no imports (world.js bundles this file in one scope;
+// names carry WC_ / wc).
+
+/** Version of the carve's output for the same zones. */
+const WC_VERSION = 1;
+
+/** Carve dimensions (m). */
+const WC_LIMITS = Object.freeze({
+  /** Raster cell. */
+  cell: 2,
+  /** The bank's reach either side of the shore: the slope's half-width. */
+  bank: 2.5,
+  /** The floor's depth below the ground. */
+  floor: 5,
+  /** The water line's depth below the ground (OW_LIMITS.waterDepth). */
+  level: 2.5,
+});
+
+/** Cells per block side of the sparse raster. */
+const WC_BLOCK = 32;
+
+/** Depth (m, >= 0) of the carve at signed distance s from the shore (+ in the water). */
+function wcProfile(s) {
+  const d = WC_LIMITS.level + (s * (WC_LIMITS.floor - WC_LIMITS.level)) / WC_LIMITS.bank;
+  return d <= 0 ? 0 : d >= WC_LIMITS.floor ? WC_LIMITS.floor : d;
+}
+
+/** Key of block (bi, bj). */
+function wcKey(bi, bj) {
+  return bi * 1048576 + bj;
+}
+
+/** Index of cell (i, j) in its block. */
+function wcIn(i, j) {
+  return (j - Math.floor(j / WC_BLOCK) * WC_BLOCK) * WC_BLOCK + (i - Math.floor(i / WC_BLOCK) * WC_BLOCK);
+}
+
+/** A sparse raster of signed shore distances: -reach wherever no block is stored. */
+function wcRaster(reach) {
+  const blocks = new Map();
+  return {
+    blocks,
+    /** The block holding cell (i, j), created at -reach. */
+    block(i, j) {
+      const k = wcKey(Math.floor(i / WC_BLOCK), Math.floor(j / WC_BLOCK));
+      let b = blocks.get(k);
+      if (!b) {
+        b = new Float32Array(WC_BLOCK * WC_BLOCK).fill(-reach);
+        blocks.set(k, b);
+      }
+      return b;
+    },
+  };
+}
+
+/** Set every cell whose centre lies in the rings (even-odd, by scanlines) to +reach. */
+function wcFill(ras, rings, box, c, reach, clip) {
+  const xs = [];
+  const j0 = Math.floor(Math.max(box.z0, clip.z0) / c);
+  const j1 = Math.floor(Math.min(box.z1, clip.z1) / c);
+  const ci0 = Math.floor(clip.x0 / c);
+  const ci1 = Math.floor(clip.x1 / c);
+  for (let j = j0; j <= j1; j++) {
+    const z = (j + 0.5) * c;
+    xs.length = 0;
+    for (const r of rings) {
+      const n = r.length / 2;
+      for (let i = 0, k = n - 1; i < n; k = i++) {
+        const az = r[2 * k + 1];
+        const bz = r[2 * i + 1];
+        if (az > z === bz > z) continue;
+        const ax = r[2 * k];
+        xs.push(ax + ((z - az) * (r[2 * i] - ax)) / (bz - az));
+      }
+    }
+    xs.sort((a, b) => a - b);
+    for (let q = 0; q + 1 < xs.length; q += 2) {
+      const i0 = Math.max(ci0, Math.ceil(xs[q] / c - 0.5));
+      const i1 = Math.min(ci1, Math.floor(xs[q + 1] / c - 0.5));
+      for (let i = i0; i <= i1; i++) ras.block(i, j)[wcIn(i, j)] = reach;
+    }
+  }
+}
+
+/**
+ * Bring every cell within reach of a ring's segment to its signed distance
+ * (+ inside). Each segment is walked in steps of a cell, visiting the cells
+ * within reach of each step; cells outside the clip box are left alone.
+ */
+function wcShore(ras, rings, c, reach, clip) {
+  const span = Math.ceil(reach / c) + 1;
+  const ci0 = Math.floor(clip.x0 / c);
+  const ci1 = Math.floor(clip.x1 / c);
+  const cj0 = Math.floor(clip.z0 / c);
+  const cj1 = Math.floor(clip.z1 / c);
+  for (const ring of rings) {
+    const n = ring.length / 2;
+    for (let i = 0, k = n - 1; i < n; k = i++) {
+      const ax = ring[2 * k];
+      const az = ring[2 * k + 1];
+      const dx = ring[2 * i] - ax;
+      const dz = ring[2 * i + 1] - az;
+      if (Math.max(ax, ax + dx) + reach < clip.x0 || Math.min(ax, ax + dx) - reach > clip.x1) continue;
+      if (Math.max(az, az + dz) + reach < clip.z0 || Math.min(az, az + dz) - reach > clip.z1) continue;
+      const ll = dx * dx + dz * dz;
+      const steps = Math.max(1, Math.ceil(Math.sqrt(ll) / c));
+      let lastI = null;
+      let lastJ = null;
+      for (let st = 0; st <= steps; st++) {
+        const ci = Math.floor((ax + (dx * st) / steps) / c);
+        const cj = Math.floor((az + (dz * st) / steps) / c);
+        if (ci === lastI && cj === lastJ) continue;
+        lastI = ci;
+        lastJ = cj;
+        for (let j = Math.max(cj0, cj - span); j <= Math.min(cj1, cj + span); j++) {
+          const pz = (j + 0.5) * c;
+          for (let ii = Math.max(ci0, ci - span); ii <= Math.min(ci1, ci + span); ii++) {
+            const px = (ii + 0.5) * c;
+            let t = ll > 0 ? ((px - ax) * dx + (pz - az) * dz) / ll : 0;
+            t = t < 0 ? 0 : t > 1 ? 1 : t;
+            const ex = ax + t * dx - px;
+            const ez = az + t * dz - pz;
+            const d = Math.sqrt(ex * ex + ez * ez);
+            if (d >= reach) continue;
+            const blk = ras.block(ii, j);
+            const q = wcIn(ii, j);
+            const sv = blk[q];
+            // The sign (in or out) stays; only the distance shrinks.
+            if (sv > 0) {
+              if (d < sv) blk[q] = d;
+            } else if (-d > sv) blk[q] = -d;
+          }
+        }
+      }
+    }
+  }
+}
+
+/**
+ * The carve of a pack's water zones. `zones`: areas.json zones as the pack
+ * stores them (rings in decimetres), or in metres with opts.metres. Returns
+ * { version, cell, level, reach, blocks, box, zones: [{ id, box }], stats:
+ * { zones, blocks, wetCells, km2 } }; zones of another kind are skipped.
+ * Overlapping zones merge (the larger signed distance wins). Boxes are padded
+ * by the bank. opts.clip { x0, z0, x1, z1 } (m) limits the carve to a box (a
+ * river may run on for many kilometres past the pack's streets): outside it
+ * nothing is carved, and the boxes are clipped to it.
+ */
+function wcBuild(zones, opts) {
+  const o = opts || {};
+  const scale = o.metres ? 1 : 0.1;
+  const c = WC_LIMITS.cell;
+  const reach = WC_LIMITS.bank + c;
+  const pad = WC_LIMITS.bank;
+  const clip = o.clip || { x0: -Infinity, z0: -Infinity, x1: Infinity, z1: Infinity };
+  const all = new Map();
+  const list = [];
+  let box = null;
+  for (const z of zones || []) {
+    if (!z || z.kind !== 'water' || !Array.isArray(z.outer) || z.outer.length < 6) continue;
+    const rings = [z.outer]
+      .concat(z.holes || [])
+      .filter((r) => Array.isArray(r) && r.length >= 6)
+      .map((r) => r.map((v) => v * scale));
+    const zb = { x0: Infinity, z0: Infinity, x1: -Infinity, z1: -Infinity };
+    for (let i = 0; i + 1 < rings[0].length; i += 2) {
+      zb.x0 = Math.min(zb.x0, rings[0][i]);
+      zb.x1 = Math.max(zb.x1, rings[0][i]);
+      zb.z0 = Math.min(zb.z0, rings[0][i + 1]);
+      zb.z1 = Math.max(zb.z1, rings[0][i + 1]);
+    }
+    if (zb.x1 + pad < clip.x0 || zb.x0 - pad > clip.x1 || zb.z1 + pad < clip.z0 || zb.z0 - pad > clip.z1) continue;
+    const ras = wcRaster(reach);
+    wcFill(ras, rings, zb, c, reach, clip);
+    wcShore(ras, rings, c, reach, clip);
+    for (const [k, b] of ras.blocks) {
+      const a = all.get(k);
+      if (!a) all.set(k, b);
+      else for (let q = 0; q < b.length; q++) if (b[q] > a[q]) a[q] = b[q];
+    }
+    const pb = { x0: Math.max(clip.x0, zb.x0 - pad), z0: Math.max(clip.z0, zb.z0 - pad), x1: Math.min(clip.x1, zb.x1 + pad), z1: Math.min(clip.z1, zb.z1 + pad) };
+    list.push({ id: z.id, box: pb });
+    box = box ? { x0: Math.min(box.x0, pb.x0), z0: Math.min(box.z0, pb.z0), x1: Math.max(box.x1, pb.x1), z1: Math.max(box.z1, pb.z1) } : Object.assign({}, pb);
+  }
+  let wet = 0;
+  for (const b of all.values()) for (let q = 0; q < b.length; q++) if (b[q] > 0) wet += 1;
+  return {
+    version: WC_VERSION,
+    cell: c,
+    level: WC_LIMITS.level,
+    reach,
+    blocks: all,
+    box,
+    zones: list,
+    stats: { zones: list.length, blocks: all.size, wetCells: wet, km2: Math.round((wet * c * c) / 1000) / 1000 },
+  };
+}
+
+/** Signed shore distance (m, + in the water) of cell (i, j), clamped to the reach. */
+function wcCell(carve, i, j) {
+  const b = carve.blocks.get(wcKey(Math.floor(i / WC_BLOCK), Math.floor(j / WC_BLOCK)));
+  return b ? b[wcIn(i, j)] : -carve.reach;
+}
+
+/** Signed distance (m) to the nearest shore at world (x, z), + in the water, within ±reach. */
+function wcSigned(carve, x, z) {
+  const reach = WC_LIMITS.bank + WC_LIMITS.cell;
+  if (!carve || !carve.box) return -reach;
+  const b = carve.box;
+  if (x < b.x0 || x > b.x1 || z < b.z0 || z > b.z1) return -reach;
+  // Bilinear between cell centres.
+  const c = carve.cell;
+  const fx = x / c - 0.5;
+  const fz = z / c - 0.5;
+  const i = Math.floor(fx);
+  const j = Math.floor(fz);
+  const tx = fx - i;
+  const tz = fz - j;
+  const a = wcCell(carve, i, j) * (1 - tx) + wcCell(carve, i + 1, j) * tx;
+  const d = wcCell(carve, i, j + 1) * (1 - tx) + wcCell(carve, i + 1, j + 1) * tx;
+  return a * (1 - tz) + d * tz;
+}
+
+/** Depth (m, >= 0) the ground at world (x, z) is lowered by; 0 away from every water zone. */
+function wcDepth(carve, x, z) {
+  return carve && carve.box ? wcProfile(wcSigned(carve, x, z)) : 0;
+}
+
+/**
+ * True when the rectangle [x0, x1] x [z0, z1] (m) meets a stored block of the
+ * raster: only there can the carve lower the ground. A quick test before
+ * sampling wcDepth over a large area.
+ */
+function wcTouches(carve, x0, z0, x1, z1) {
+  if (!carve || !carve.box) return false;
+  const b = carve.box;
+  if (x1 < b.x0 || x0 > b.x1 || z1 < b.z0 || z0 > b.z1) return false;
+  const span = WC_BLOCK * carve.cell;
+  const i1 = Math.floor(x1 / span);
+  const j1 = Math.floor(z1 / span);
+  for (let i = Math.floor(x0 / span); i <= i1; i++) {
+    for (let j = Math.floor(z0 / span); j <= j1; j++) if (carve.blocks.has(wcKey(i, j))) return true;
+  }
+  return false;
+}
+
+/** The water zones' boxes (m, padded by the bank): where the water surface may show. */
+function wcSurfaces(carve) {
+  return carve && carve.zones ? carve.zones.map((r) => ({ id: r.id, x0: r.box.x0, z0: r.box.z0, x1: r.box.x1, z1: r.box.z1 })) : [];
 }
 
 
@@ -12820,7 +13663,16 @@ function createUrbanSource(opts) {
 // terrain grids, and the scene's roadside, vegetation and sea (not the
 // weather, the sky or the lights).
 //
+// Water (WP23, Appendix AA): a tile a water zone reaches gets its ground at
+// OW_LIMITS.groundPxWater with the water cut out (alpha-tested), a water
+// quad OW_LIMITS.waterDepth below the ground in the engine's own sea material
+// (Zs, borrowed from the hidden sea: the engine updates its uniforms every
+// frame; a copy lifted by the water's height, water.js scLiftedSea), and its
+// water works (quays, decks, piers, portal frames) in the map layer's
+// material. The horizon writes no depth, so it never hides the water.
+//
 // Top-level names carry the SC_OPEN_ / scOpen prefix: world.js shares one scope.
+
 
 
 
@@ -12840,7 +13692,10 @@ const SC_OPEN_HORIZON_SNAP = 50;
 function createOpenSource(index, opts) {
   const o = opts || {};
   const car = { x: 0, z: 0, h: 0, v: 0, set: false };
-  const st = { hidden: 0, hideChecks: 0, frames: 0, horizon: false, groundTextures: 0, groundMs: 0, wanted: 0 };
+  const st = { hidden: 0, hideChecks: 0, frames: 0, horizon: false, groundTextures: 0, groundMs: 0, wanted: 0, water: 0, seaMaterial: false, works: 0 };
+  // Live water meshes: they follow the engine's sea material if it is remade.
+  const waters = new Set();
+  let waterFallback = null;
   let horizon = null;
   let texClass = null;
   let hideCount = 0;
@@ -12869,6 +13724,95 @@ function createOpenSource(index, opts) {
     }
     st.hidden += n;
     st.hideChecks += 1;
+    if (seaMaterial(world)) {
+      for (const m of waters) {
+        const want = scWaterMaterial(world, m.userData.waterY, null);
+        if (want && m.material !== want) m.material = want;
+      }
+    }
+  }
+
+  /** The engine's sea material (Zs), or null. */
+  function seaMaterial(world) {
+    try {
+      const sea = world && world.scene && world.scene.sea;
+      const m = sea && sea.material;
+      return m && m.userData && m.userData.camPos ? m : null;
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  /** A water quad over the tile, OW_LIMITS.waterDepth below the ground. */
+  function waterMesh(sc, tile, y, ox, oz) {
+    const C = sc.three.classes;
+    const x0 = tile.x0 - ox;
+    const x1 = tile.x1 - ox;
+    const z0 = tile.z0 - oz;
+    const z1 = tile.z1 - oz;
+    const wy = y + tile.water.level;
+    const g = new C.BufferGeometry();
+    g.setAttribute('position', new C.BufferAttribute(new Float32Array([x0, wy, z0, x1, wy, z0, x1, wy, z1, x0, wy, z1]), 3));
+    g.setAttribute('normal', new C.BufferAttribute(new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]), 3));
+    g.setAttribute('uv', new C.BufferAttribute(new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]), 2));
+    // The sea shader's depth below the surface (WATER_DEPTH): deep water.
+    g.setAttribute('depth', new C.BufferAttribute(new Float32Array([-5, -5, -5, -5]), 1));
+    g.setIndex([0, 2, 1, 0, 3, 2]);
+    g.computeBoundingSphere();
+    let m = scWaterMaterial(sc.h && sc.h.world, wy, null);
+    st.seaMaterial = !!m;
+    if (!m) {
+      if (!waterFallback) {
+        waterFallback = new C.Lambert({ color: OW_GROUND.water });
+        waterFallback.name = 'world-open-water';
+      }
+      m = waterFallback;
+    }
+    const mesh = new C.Mesh(g, m);
+    mesh.name = 'world-open-water-' + tile.id;
+    mesh.userData.waterY = wy;
+    mesh.onBeforeRender = () => scLiftSync(mesh.material);
+    waters.add(mesh);
+    st.water += 1;
+    return {
+      mesh,
+      geometry: g,
+      dispose() {
+        waters.delete(mesh);
+      },
+    };
+  }
+
+  /** The tile's water works (quays, decks, piers, portals) in the map layer's material. */
+  function worksMesh(sc, layer, tile, heightAt, ox, oz) {
+    const w = tile.water;
+    if (!w || !(w.quays.length || w.decks.length || w.piers.length || w.portals.length)) return null;
+    if (!layer.material) return null;
+    const out = mkArrays();
+    const dims = {
+      quayFoot: OW_LIMITS.quayFoot,
+      deckTop: -0.03,
+      deckDepth: OW_LIMITS.deckDepth,
+      waterDepth: OW_LIMITS.waterDepth,
+      portalHeight: OW_LIMITS.portalHeight,
+      portalPillar: OW_LIMITS.portalPillar,
+      portalLintel: OW_LIMITS.portalLintel,
+    };
+    mkWaterWorksArrays(out, w, heightAt, { originX: ox, originZ: oz }, dims);
+    if (!out.indices.length) return null;
+    const C = sc.three.classes;
+    const g = new C.BufferGeometry();
+    g.setAttribute('position', new C.BufferAttribute(new Float32Array(out.positions), 3));
+    g.setAttribute('normal', new C.BufferAttribute(new Float32Array(out.normals), 3));
+    g.setAttribute('color', new C.BufferAttribute(new Float32Array(out.colours), 3));
+    g.setAttribute('uv', new C.BufferAttribute(new Float32Array(out.uvs), 2));
+    g.setIndex(out.indices);
+    g.computeBoundingSphere();
+    const mesh = new C.Mesh(g, layer.material);
+    mesh.name = 'world-open-works-' + tile.id;
+    mesh.receiveShadow = true;
+    st.works += 1;
+    return { mesh, geometry: g, dispose() {} };
   }
 
   function ensureHorizon(sc, y) {
@@ -12882,6 +13826,9 @@ function createOpenSource(index, opts) {
     g.computeBoundingSphere();
     const m = new C.Lambert({ color: OW_GROUND.base });
     m.name = 'world-open-horizon';
+    // Drawn first and writing no depth: it never hides what lies below the
+    // ground (the water).
+    m.depthWrite = false;
     m.polygonOffset = true;
     m.polygonOffsetFactor = 4;
     m.polygonOffsetUnits = 8;
@@ -12953,12 +13900,14 @@ function createOpenSource(index, opts) {
     /**
      * The ground mesh of `tile` (its land use painted on a canvas texture),
      * with its origin at (ox, oz): { mesh, geometry, dispose() }, or null
-     * without a document or a texture class.
+     * without a document or a texture class. A tile with water gives a list:
+     * its ground (water cut out), the water and its works.
      */
     ground(sc, layer, tile, heightAt, ox, oz) {
       if (typeof document === 'undefined') return null;
       const t0 = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
-      const px = OW_LIMITS.groundPx;
+      const wet = !!(tile.water && tile.water.wet);
+      const px = wet ? OW_LIMITS.groundPxWater : OW_LIMITS.groundPx;
       const canvas = document.createElement('canvas');
       canvas.width = px;
       canvas.height = px;
@@ -12987,6 +13936,8 @@ function createOpenSource(index, opts) {
       g.computeBoundingSphere();
       const m = new C.Lambert({ map: tex });
       m.name = 'world-open-ground';
+      // The water is cut out of the ground.
+      if (wet) m.alphaTest = 0.5;
       m.polygonOffset = true;
       m.polygonOffsetFactor = 1;
       m.polygonOffsetUnits = 4;
@@ -12994,8 +13945,7 @@ function createOpenSource(index, opts) {
       mesh.name = 'world-open-ground-' + tile.id;
       mesh.receiveShadow = true;
       st.groundTextures += 1;
-      st.groundMs += (typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) - t0;
-      return {
+      const ground = {
         mesh,
         geometry: g,
         dispose() {
@@ -13007,6 +13957,12 @@ function createOpenSource(index, opts) {
           }
         },
       };
+      const list = [ground];
+      if (wet) list.push(waterMesh(sc, tile, y, ox, oz));
+      const works = worksMesh(sc, layer, tile, heightAt, ox, oz);
+      if (works) list.push(works);
+      st.groundMs += (typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) - t0;
+      return list.length === 1 ? ground : list;
     },
 
     gapAt: () => false,
@@ -13038,6 +13994,10 @@ function createOpenSource(index, opts) {
         horizon: st.horizon,
         groundTextures: st.groundTextures,
         groundMs: Math.round(st.groundMs * 10) / 10,
+        water: st.water,
+        waterLive: waters.size,
+        seaMaterial: st.seaMaterial,
+        works: st.works,
         violations: 0,
       };
     },
@@ -13053,13 +14013,23 @@ function createOpenSource(index, opts) {
         }
         horizon = null;
       }
+      waters.clear();
+      if (waterFallback) {
+        try {
+          waterFallback.dispose();
+        } catch (_e) {
+          /* disposed anyway */
+        }
+        waterFallback = null;
+      }
     },
   };
 }
 
 /**
  * Paint tile `tile`'s land use on a px x px canvas (row 0 at z0): the base
- * colour, then the zones that reach into it, largest first, water last.
+ * colour, then the zones that reach into it, largest first, water last (cut
+ * out: transparent).
  */
 function scOpenPaintGround(ctx, tile, px) {
   const T = OW_LIMITS.tile;
@@ -13072,6 +14042,8 @@ function scOpenPaintGround(ctx, tile, px) {
   for (const z of zones) {
     const colour = Object.prototype.hasOwnProperty.call(OW_GROUND, z.kind) ? OW_GROUND[z.kind] : OW_GROUND.other;
     ctx.fillStyle = colour;
+    // Water: cut out of the ground (the water quad lies below it).
+    ctx.globalCompositeOperation = z.kind === 'water' ? 'destination-out' : 'source-over';
     ctx.beginPath();
     for (const ring of [z.outer].concat(z.holes)) {
       for (let i = 0; i + 1 < ring.length; i += 2) {
@@ -13082,7 +14054,242 @@ function scOpenPaintGround(ctx, tile, px) {
     }
     ctx.fill('evenodd');
   }
+  ctx.globalCompositeOperation = 'source-over';
   ctx.setTransform(1, 0, 0, 1, 0, 0);
+}
+
+
+/* --- water.js --- */
+// Water surfaces of a map world (WP23, route-mode half; worlds-plan
+// Appendix AA.6).
+//
+// The engine's terrain is carved below every water zone (water/carve.js
+// through the WR_carve seam in build-main.js). This layer lays a flat surface
+// at the water line (the ground less WC_LIMITS.level) over each zone, in the
+// engine's own sea shader (Zs: the engine updates its uniforms every frame).
+// The surface is made of SC_WATER_CELL squares, only where the carve reaches
+// (sampled every SC_WATER_SAMPLE metres): the engine fogs by vertex, so one
+// quad kilometres wide would be fogged white all over. The ground round the
+// water stands above the surface and hides it; only the carve shows it.
+// Without a sea material a plain Lambert stands in.
+//
+// The sea shader shades by the angle the camera sees the water at, and turns
+// to the sun's colour below a grazing angle. The engine's sea lies some 50 m
+// below its roads; this water lies 2.5 m below the ground, so nearly all of
+// it would be seen at a grazing angle and turn white. scLiftedSea gives the
+// water a copy of the sea material whose camera is raised by the water's own
+// height: it shades as the engine's sea does seen from its roads. The waves,
+// sky and sun stay the engine's (shared uniforms). The open world's water
+// (source-open.js) uses it too.
+//
+// Top-level names carry the SC_ / sc prefix: world.js shares one scope.
+
+
+
+/** Side (m) of the squares a water surface is made of. */
+const SC_WATER_CELL = 50;
+/** Spacing (m) of the carve samples that decide whether a square is drawn. */
+const SC_WATER_SAMPLE = 5;
+
+/** Colour (sRGB hex) of the water when the engine's sea material is missing. */
+const SC_WATER_FALLBACK = 0x5d7f99;
+
+/** The engine's sea material (Zs) from its world manager, or null. */
+function scSeaMaterial(world) {
+  try {
+    const sea = world && world.scene && world.scene.sea;
+    const m = sea && sea.material;
+    return m && m.userData && m.userData.camPos ? m : null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+// Lifted copies of a sea material, by the sea material and the lift.
+const SC_LIFTED = new WeakMap();
+
+/**
+ * A copy of the engine's sea material `sea` whose camera position is raised
+ * by `lift` metres (the water surface's height): one per (sea, lift). Its
+ * camera follows the engine's every time a mesh drawn with it renders
+ * (scLiftSync from the mesh's onBeforeRender).
+ */
+function scLiftedSea(sea, lift) {
+  let byLift = SC_LIFTED.get(sea);
+  if (!byLift) SC_LIFTED.set(sea, (byLift = new Map()));
+  const key = Math.round(lift * 100) / 100;
+  let m = byLift.get(key);
+  if (m) return m;
+  const cam = { value: sea.userData.camPos.value.clone() };
+  m = new sea.constructor({ color: sea.color ? sea.color.clone() : undefined, fog: sea.fog });
+  m.defines = Object.assign({}, sea.defines);
+  m.name = 'world-water-sea';
+  m.userData = { liftedFrom: sea, lift: key, camPos: cam };
+  m.onBeforeCompile = (shader, renderer) => {
+    sea.onBeforeCompile(shader, renderer);
+    shader.uniforms.camPos = cam;
+  };
+  m.customProgramCacheKey = () => 'world-water-sea';
+  byLift.set(key, m);
+  return m;
+}
+
+/** Bring a lifted sea material's camera to the engine's, raised by its lift (a mesh's onBeforeRender). */
+function scLiftSync(m) {
+  const sea = m && m.userData && m.userData.liftedFrom;
+  if (!sea) return;
+  m.userData.camPos.value.copy(sea.userData.camPos.value);
+  m.userData.camPos.value.y += m.userData.lift;
+}
+
+/** The material of a water surface at height y: the lifted sea, or `fallback` without one. */
+function scWaterMaterial(world, y, fallback) {
+  const sea = scSeaMaterial(world);
+  if (!sea) return fallback;
+  try {
+    return scLiftedSea(sea, y);
+  } catch (_e) {
+    return sea;
+  }
+}
+
+/**
+ * The SC_WATER_CELL squares (their corners [x0, z0, ...]) on the grid over
+ * box `b` where the carve lowers the ground at one of the samples, every
+ * SC_WATER_SAMPLE metres, edges included.
+ */
+function scWaterCells(carve, b) {
+  const out = [];
+  const C = SC_WATER_CELL;
+  const S = SC_WATER_SAMPLE;
+  const i0 = Math.floor(b.x0 / C);
+  const i1 = Math.floor(b.x1 / C);
+  const j0 = Math.floor(b.z0 / C);
+  const j1 = Math.floor(b.z1 / C);
+  for (let i = i0; i <= i1; i++) {
+    for (let j = j0; j <= j1; j++) {
+      if (!wcTouches(carve, i * C, j * C, i * C + C, j * C + C)) continue;
+      let wet = false;
+      for (let dx = 0; dx <= C && !wet; dx += S) {
+        for (let dz = 0; dz <= C && !wet; dz += S) if (wcDepth(carve, i * C + dx, j * C + dz) > 0) wet = true;
+      }
+      if (wet) out.push(i * C, j * C);
+    }
+  }
+  return out;
+}
+
+/**
+ * The water layer. `carve()` gives the active carve (wcBuild's result) or
+ * null while there is none; `ground` is the terrain's height away from the
+ * carve (the flat profile's offset).
+ */
+class ScWaterLayer {
+  constructor(carve, ground) {
+    this.carve = typeof carve === 'function' ? carve : () => null;
+    this.ground = ground;
+    this.meshes = [];
+    this.built = null;
+    this.fallback = null;
+    this.stats = { builds: 0, seaMaterial: false, swaps: 0 };
+  }
+
+  /** Build the quads once the carve is known; follow the sea material if the engine remakes it. */
+  update(sc) {
+    const carve = this.carve();
+    if (!carve || !carve.zones || carve.zones.length === 0) return;
+    if (this.built !== carve) this._build(sc, carve);
+    const world = sc.h && sc.h.world;
+    if (!scSeaMaterial(world)) return;
+    for (const m of this.meshes) {
+      const want = scWaterMaterial(world, m.userData.waterY, null);
+      if (want && m.material !== want) {
+        m.material = want;
+        this.stats.swaps += 1;
+      }
+    }
+    this.stats.seaMaterial = true;
+  }
+
+  _build(sc, carve) {
+    this.clear(sc);
+    const C = sc.three.classes;
+    const y = this.ground - carve.level;
+    const world = sc.h && sc.h.world;
+    this.stats.seaMaterial = !!scSeaMaterial(world);
+    if (!this.stats.seaMaterial && !this.fallback) {
+      this.fallback = new C.Lambert({ color: SC_WATER_FALLBACK });
+      this.fallback.name = 'world-map-water';
+    }
+    const m = scWaterMaterial(world, y, this.fallback);
+    this.cells = 0;
+    for (const z of carve.zones) {
+      const cells = scWaterCells(carve, z.box);
+      if (cells.length === 0) continue;
+      const pos = new Float32Array(cells.length * 6);
+      const nrm = new Float32Array(cells.length * 6);
+      const uv = new Float32Array(cells.length * 4);
+      const idx = [];
+      for (let q = 0; q < cells.length / 2; q++) {
+        const x0 = cells[2 * q];
+        const z0 = cells[2 * q + 1];
+        const x1 = x0 + SC_WATER_CELL;
+        const z1 = z0 + SC_WATER_CELL;
+        pos.set([x0, y, z0, x1, y, z0, x1, y, z1, x0, y, z1], q * 12);
+        nrm.set([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0], q * 12);
+        uv.set([0, 0, 1, 0, 1, 1, 0, 1], q * 8);
+        const v = q * 4;
+        idx.push(v, v + 2, v + 1, v, v + 3, v + 2);
+      }
+      const g = new C.BufferGeometry();
+      g.setAttribute('position', new C.BufferAttribute(pos, 3));
+      g.setAttribute('normal', new C.BufferAttribute(nrm, 3));
+      g.setAttribute('uv', new C.BufferAttribute(uv, 2));
+      // The sea shader's depth below the surface (WATER_DEPTH): deep water.
+      g.setAttribute('depth', new C.BufferAttribute(new Float32Array(cells.length * 2).fill(-5), 1));
+      g.setIndex(idx);
+      g.computeBoundingSphere();
+      this.cells += cells.length / 2;
+      const mesh = new C.Mesh(g, m);
+      mesh.name = 'world-map-water-' + z.id;
+      mesh.userData.waterY = y;
+      mesh.onBeforeRender = () => scLiftSync(mesh.material);
+      mesh.matrixAutoUpdate = false;
+      mesh.updateMatrix();
+      sc.root.add(mesh);
+      this.meshes.push(mesh);
+    }
+    this.built = carve;
+    this.stats.builds += 1;
+  }
+
+  /** Remove and dispose of the quads. */
+  clear(sc) {
+    this.cells = 0;
+    for (const mesh of this.meshes) {
+      try {
+        if (mesh.parent) mesh.parent.remove(mesh);
+        mesh.geometry.dispose();
+      } catch (_e) {
+        /* disposed anyway */
+      }
+    }
+    this.meshes = [];
+    this.built = null;
+  }
+
+  state() {
+    const carve = this.carve();
+    return {
+      surfaces: this.meshes.length,
+      cells: this.cells || 0,
+      level: carve ? carve.level : null,
+      seaMaterial: this.stats.seaMaterial,
+      builds: this.stats.builds,
+      swaps: this.stats.swaps,
+      carve: carve ? Object.assign({ version: carve.version, ms: carve.ms == null ? null : carve.ms }, carve.stats) : null,
+    };
+  }
 }
 
 
@@ -13356,7 +14563,9 @@ class ScMapLayer {
         job.tris.buildings += mkBuildingArrays(job.out, b, { base: hi, low: lo }, job.opts);
       } else if (type === 'g') {
         const g = this.src.ground(sc, this, it, job.heightAt, job.opts.originX, job.opts.originZ);
-        if (g) job.extra.push(g);
+        // A tile with water: its ground, the water and the works.
+        if (Array.isArray(g)) for (const e of g) job.extra.push(e);
+        else if (g) job.extra.push(g);
       } else {
         const st = it;
         const lift = SC_STREET_LIFT + (typeof st.lift === 'number' ? st.lift : 0);
@@ -13627,6 +14836,10 @@ class ScMapLayer {
 // cul-de-sac meets the road, its mouth cuts a gap into the kerb and sidewalk
 // on that side (the frames' gapL / gapR).
 //
+// A map world whose pack has water (WP23) adds the water layer (water.js):
+// one quad per water zone at the water line, in the engine's sea material,
+// shown where the terrain is carved below it.
+//
 // The facade (WorldRoads.js) calls attach / update / reset from the engine
 // seams. Nothing here may throw into the engine: a failure turns the layer
 // off and is reported by state().
@@ -13670,11 +14883,14 @@ class WorldScenery {
    * highway kit's cross-section (kerbs and sidewalks are symmetric).
    * opts.map: the map layer's source (a map world's createMapSource, a
    * suburban world's suburb source; see build-buildings.js), or null.
+   * opts.water: { carve(), ground } for a map world's water layer
+   * (water.js), or null.
    */
   constructor(opts) {
     const o = opts || {};
     this.mapSource = o.map || null;
     this.mapLayer = this.mapSource ? new ScMapLayer(this.mapSource) : null;
+    this.waterLayer = o.water ? new ScWaterLayer(o.water.carve, o.water.ground) : null;
     this.hand = o.hand === -1 ? -1 : 1;
     this.kitAt = typeof o.kitAt === 'function' ? o.kitAt : () => null;
     this.features = typeof o.features === 'function' ? o.features : () => null;
@@ -13718,6 +14934,10 @@ class WorldScenery {
       this.timer = 0;
       this._stream();
       if (this.mapLayer) this.mapLayer.updateLight(this);
+      if (this.waterLayer) {
+        if (!this.root || !this.root.parent) this._ensureRoot();
+        this.waterLayer.update(this);
+      }
     } catch (e) {
       this._fail(e);
     }
@@ -14039,6 +15259,7 @@ class WorldScenery {
     try {
       this._clearChunks();
       if (this.mapLayer) this.mapLayer.clear();
+      if (this.waterLayer) this.waterLayer.clear(this);
       this.clearTestBox();
       if (this.root && this.root.parent) this.root.parent.remove(this.root);
     } catch (_e) {
@@ -14155,6 +15376,7 @@ class WorldScenery {
       // clearance rule allows (0 when the plan holds; none elsewhere).
       violations: map ? map.violations : 0,
       map: map,
+      water: this.waterLayer ? this.waterLayer.state() : null,
       kits: kits,
       objects: objects,
       paving: this.paving ? this.paving.source : null,
@@ -14460,13 +15682,23 @@ function scBoxArrays(size) {
  *   _clearAt(x, z)    trees and field walls cleared at world (x, z)
  *   _builtAt(x, z)    a map world's building (or a suburban world's house or
  *                     cul-de-sac, an urban world's building or cross street)
- *                     stands in the 10 m cell of world (x, z) or next to it:
- *                     no near tree there either
+ *                     stands in the 10 m cell of world (x, z) or next to it,
+ *                     or the ground there is carved for water: no near tree
+ *                     there either
  *   _paves()          boolean, constant for the page: the world has paving
  *                     off the road (a suburban world's cul-de-sacs, an urban
- *                     world's cross streets)
+ *                     world's cross streets) or may carve water (a map world)
  *   _pavedAt(x, z)    world (x, z) lies on, or within a grass blade's reach
- *                     of, that paving: no grass there
+ *                     of, that paving, or on carved ground: no grass there
+ *   _carveOn()        boolean, constant for the page: a map world, whose
+ *                     terrain may be carved for water (WP23)
+ *   _carve(x, z)      metres the terrain at world (x, z) is lowered by
+ *                     (water/carve.js wcDepth), 0 away from water and until
+ *                     the map has loaded
+ *   _bridge(node)     true when a new node of a map world's route lies on a
+ *                     bridge edge of the pack (bridge=yes) over carved
+ *                     ground: the engine makes it a bridge (node.bridge) with
+ *                     a deck the carved ground shows under (node.wrDeck)
  *   _apron(k, w)      metres beyond the engine's verge where the terrain is
  *                     held at road level at node k of half-width w (the
  *                     pavement of its kit, or the highway kit's cross-section,
@@ -14519,6 +15751,7 @@ function scBoxArrays(size) {
  *                     (+ to the driver's left, as the metrics measure it) and
  *                     the lane's half-width, or null off the streets
  */
+
 
 
 
@@ -15068,11 +16301,62 @@ function suburbHashes(from, to) {
   return { ok: true, kind: src.kind, seed: src.seed, version: src.version, chunkNodes: src.chunkNodes, from: a, to: b, hashes: src.hashes(a, b) };
 }
 
+// Water (WP23, route-mode half): the pack's water zones carved into the
+// terrain (water/carve.js), within WORLD_CARVE_REACH metres of the pack's
+// streets and buildings, and drawn by the scenery's water layer (water.js).
+// Built once the map is adopted, before the engine builds the road.
+const WORLD_CARVE_REACH = 1500;
+let worldCarve = null;
+// Ids of the pack's bridge edges (bridge=yes), once the map is adopted.
+let worldBridgeEdges = null;
+
+/** The carve of a loaded map world's water zones, or null (no water, or it failed). */
+function buildCarve(rt) {
+  const zones = rt && rt.pack && rt.pack.areas && rt.pack.areas.zones;
+  if (!Array.isArray(zones) || !zones.some((z) => z && z.kind === 'water')) return null;
+  try {
+    const t0 = scNow();
+    const box = scPackBox(rt.pack);
+    const R = WORLD_CARVE_REACH;
+    const clip = box ? { x0: box.x0 - R, z0: box.z0 - R, x1: box.x1 + R, z1: box.z1 + R } : null;
+    const carve = wcBuild(zones, clip ? { clip } : {});
+    carve.ms = Math.round((scNow() - t0) * 10) / 10;
+    if (!carve.box) return null;
+    const st = carve.stats;
+    console.log('WorldRoads: map water carved in ' + carve.ms + ' ms (' + st.zones + ' water zones, ' + st.km2 + ' km² of water)');
+    return carve;
+  } catch (e) {
+    console.error('WorldRoads: map water not carved', e);
+    return null;
+  }
+}
+
+/**
+ * True when node `node` of a map world's route is a bridge over water: its
+ * edge is one of the pack's bridges, and the ground under its carriageway or
+ * just beyond it (a bank's reach) is carved.
+ */
+function bridgeNode(node) {
+  if (!worldCarve || !worldBridgeEdges || worldBridgeEdges.size === 0 || !node || !node.p || !Number.isInteger(node.i)) return false;
+  const e = mapEdgeIndex(node.i);
+  if (e < 0 || !worldBridgeEdges.has(worldMap.runtime.edges[e].id)) return false;
+  if (carvedAt(node.p.x, node.p.z)) return true;
+  const n = node.n;
+  const r = (node.w > 0 ? node.w : 3) + WC_LIMITS.bank;
+  return !!n && (carvedAt(node.p.x + n.x * r, node.p.z + n.z * r) || carvedAt(node.p.x - n.x * r, node.p.z - n.z * r));
+}
+
+/** True when the ground at world (x, z) is carved for water. */
+function carvedAt(x, z) {
+  return !!worldCarve && wcDepth(worldCarve, x, z) > 0;
+}
+
 /** Build the scenery layer for the active decoration table or map (once). */
 function initScenery() {
   if (worldScenery) return;
   worldHasHighway = worldHasKit((kit) => kit.highway);
-  if (!worldHasKit((kit) => kit.kerb || kit.highway) && !worldMapSource) return;
+  if (!worldHasKit((kit) => kit.kerb || kit.highway) && !worldMapSource && !worldCarve) return;
+  const terrain = activeTerrain();
   worldScenery = new WorldScenery({
     kitAt: kitOf,
     layout: worldHasHighway ? SC_HIGHWAY_LAYOUT : null,
@@ -15080,6 +16364,7 @@ function initScenery() {
     featuresKey: () => (worldHasHighway ? 'hk' + HIGHWAY_KIT_VERSION + ':' + worldSeed.seed : ''),
     hand: handSign(),
     map: worldMapSource,
+    water: worldActive.map ? { carve: () => worldCarve, ground: terrain && terrain.heightmap ? terrain.heightmap.heightOffset : 0 } : null,
   });
 }
 initScenery();
@@ -15125,6 +16410,8 @@ function adoptMap(rt) {
   worldMap.runtime = rt;
   worldMap.ms = rt.ms;
   worldMap.state = 'ready';
+  worldCarve = buildCarve(rt);
+  worldBridgeEdges = new Set((((rt.pack && rt.pack.network) || {}).edges || []).filter((e) => e && e.bridge === true).map((e) => e.id));
   worldMapSource = planMapScenery(rt);
   initScenery();
   console.log('WorldRoads: map world ' + worldMap.name + ' checked in ' + rt.ms + ' ms (' + rt.nodes + ' table nodes, route ends at node ' + rt.routeEndNode + ', ' + rt.edges.length + ' edges)');
@@ -15272,7 +16559,7 @@ function adoptOpen(res) {
   // else the pack's own start.
   const saved = worldOpen.saved;
   worldOpen.metres0 = saved ? saved.metres : 0;
-  worldOpen.walls = { reports: 0, contacts: 0, edge: 0 };
+  worldOpen.walls = { reports: 0, contacts: 0, edge: 0, water: 0, rail: 0 };
   if (worldOpen.start && !openClear(index, worldOpen.start.x, worldOpen.start.z)) {
     // Outside the town or in a building: the nearest lane where a car may stand.
     console.warn('WorldRoads: openStart is outside the town or in a building; moved to the nearest street');
@@ -15437,7 +16724,8 @@ function describeOpen() {
     tile: OW_LIMITS.tile,
     town: ix ? { x0: openRound(ix.town.x0), z0: openRound(ix.town.z0), x1: openRound(ix.town.x1), z1: openRound(ix.town.z1) } : null,
     start: worldOpen.startPose ? { x: openRound(worldOpen.startPose.x), z: openRound(worldOpen.startPose.z), h: openRound(worldOpen.startPose.h, 1000), street: worldOpen.startPose.street || null, source: worldOpen.startSource, moved: !!worldOpen.startMoved } : null,
-    walls: worldOpen.index ? { solid: worldOpen.index.stats.solid, open: Object.assign({}, worldOpen.index.stats.open), reports: worldOpen.walls ? worldOpen.walls.reports : 0, contacts: worldOpen.walls ? worldOpen.walls.contacts : 0, edge: worldOpen.walls ? worldOpen.walls.edge : 0 } : null,
+    walls: worldOpen.index ? { solid: worldOpen.index.stats.solid, open: Object.assign({}, worldOpen.index.stats.open), reports: worldOpen.walls ? worldOpen.walls.reports : 0, contacts: worldOpen.walls ? worldOpen.walls.contacts : 0, edge: worldOpen.walls ? worldOpen.walls.edge : 0, water: worldOpen.walls ? worldOpen.walls.water : 0, rail: worldOpen.walls ? worldOpen.walls.rail : 0 } : null,
+    water: worldOpen.index && worldOpen.index.stats.waterWorks ? Object.assign({}, worldOpen.index.stats.waterWorks) : null,
     saved: worldOpen.saved ? { x: worldOpen.saved.x, z: worldOpen.saved.z, h: worldOpen.saved.h, metres: worldOpen.saved.metres } : null,
     placed: worldOpen.placed,
     car: describeOpenCar(),
@@ -15586,6 +16874,8 @@ function openWall(x, z, out, cx, cz, h, wheels) {
     // A contact: the engine meets the wall this step (wd >= 0 on the allowed side).
     if (wd >= 0) worldOpen.walls.contacts += 1;
     if (w.id === OW_EDGE_WALL) worldOpen.walls.edge += 1;
+    else if (typeof w.water === 'number') worldOpen.walls.water += 1;
+    else if (w.thin === 'rail') worldOpen.walls.rail += 1;
   }
   return true;
 }
@@ -15645,6 +16935,7 @@ function describeMap() {
     ms: worldMap.ms,
     error: worldMap.error ? Object.assign({}, worldMap.error) : null,
     draft: !!worldActive.map.draft,
+    water: worldCarve ? Object.assign({ version: worldCarve.version, ms: worldCarve.ms, level: WC_LIMITS.level, floor: WC_LIMITS.floor, bank: WC_LIMITS.bank }, worldCarve.stats) : null,
   };
 }
 
@@ -15901,10 +17192,13 @@ const WorldRoads = {
     }
     return engineDecoOf(node.i);
   },
-  _clearAt: (x, z) => worldClear.clearedAt(x, z) || worldBuilt.clearedAt(x, z),
-  _builtAt: (x, z) => worldBuilt.clearedAt(x, z),
-  _paves: () => WORLD_SUBURB,
-  _pavedAt: (x, z) => !!(worldSuburb && worldSuburb.pavedAt(x, z)),
+  _clearAt: (x, z) => worldClear.clearedAt(x, z) || worldBuilt.clearedAt(x, z) || carvedAt(x, z),
+  _builtAt: (x, z) => worldBuilt.clearedAt(x, z) || carvedAt(x, z),
+  _paves: () => WORLD_SUBURB || !!worldActive.map,
+  _pavedAt: (x, z) => !!(worldSuburb && worldSuburb.pavedAt(x, z)) || carvedAt(x, z),
+  _carveOn: () => !!worldActive.map,
+  _carve: (x, z) => (worldCarve ? wcDepth(worldCarve, x, z) : 0),
+  _bridge: (node) => bridgeNode(node),
   _apron: (k, w) => apronOf(k, w),
   _walls: (k, w) => wallsOf(k, w),
   _terrain: () => activeTerrain(),

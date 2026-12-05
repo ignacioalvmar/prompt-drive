@@ -267,7 +267,9 @@ class ScMapLayer {
         job.tris.buildings += mkBuildingArrays(job.out, b, { base: hi, low: lo }, job.opts);
       } else if (type === 'g') {
         const g = this.src.ground(sc, this, it, job.heightAt, job.opts.originX, job.opts.originZ);
-        if (g) job.extra.push(g);
+        // A tile with water: its ground, the water and the works.
+        if (Array.isArray(g)) for (const e of g) job.extra.push(e);
+        else if (g) job.extra.push(g);
       } else {
         const st = it;
         const lift = SC_STREET_LIFT + (typeof st.lift === 'number' ? st.lift : 0);

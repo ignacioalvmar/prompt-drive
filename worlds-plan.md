@@ -1,6 +1,6 @@
 # Worlds plan — highway, suburban, urban and OpenStreetMap map worlds
 
-**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 (router and corridor) done on 2026-12-04, results in Appendix P. WP14 (Ingolstadt pack) done on 2026-12-04, results in Appendix Q. WP15 (map runtime) done on 2026-12-04, results in Appendix R. WP16 (map scenery, **Milestone B**) done on 2026-12-04, results in Appendix S. WP17 (content integration) done on 2026-12-04, results in Appendix T. WP18 (suburban) done on 2026-12-04, results in Appendix U. WP19 (urban, **Milestone C**) done on 2026-12-04, results in Appendix V. Every scheduled WP is done. After WP19: the world viewer and draft routes (2026-12-04), in Appendix W. WP20 (open-world spike: drive every street of a pack) done on 2026-12-05, results in Appendix X. WP21 (open core) done on 2026-12-05, results in Appendix Y. WP22 (edges and collisions) done on 2026-12-05, results in Appendix Z; WP23-WP26 (open worlds) planned.
+**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 (router and corridor) done on 2026-12-04, results in Appendix P. WP14 (Ingolstadt pack) done on 2026-12-04, results in Appendix Q. WP15 (map runtime) done on 2026-12-04, results in Appendix R. WP16 (map scenery, **Milestone B**) done on 2026-12-04, results in Appendix S. WP17 (content integration) done on 2026-12-04, results in Appendix T. WP18 (suburban) done on 2026-12-04, results in Appendix U. WP19 (urban, **Milestone C**) done on 2026-12-04, results in Appendix V. Every scheduled WP is done. After WP19: the world viewer and draft routes (2026-12-04), in Appendix W. WP20 (open-world spike: drive every street of a pack) done on 2026-12-05, results in Appendix X. WP21 (open core) done on 2026-12-05, results in Appendix Y. WP22 (edges and collisions) done on 2026-12-05, results in Appendix Z. WP23 (water and bridges) done on 2026-12-05 in both modes, results in Appendix AA; WP24-WP26 (open worlds) planned.
 **Audience:** AI coding agents implementing and verifying the work packages in §6. Every claim is anchored to a file (and line where load-bearing). `D` = `src-extracted/deobfuscated.js`. Verify anchors before patching — line numbers drift.
 
 Companion docs: [`AGENTS.md`](AGENTS.md) (build pipeline, extension pattern, engine symbol map), [`API.md`](API.md) (integration API), [`docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md`](docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md) (content packs; names `wgs84` / OSM as the future extension point).
@@ -424,13 +424,15 @@ Sizes are T-shirt sizes. Every WP ends with `npm run build`, the tests, and the 
 - **Goal:** the car meets building walls and stays inside the town. Walls come from the footprints in the tile index, through the engine's wall-contact path (as the highway kit's guardrail, `_walls`) or a collider of our own. The town edge is the pack box inset by `OW_LIMITS.inset` and is closed by barriers. Dead ends at the pack border are closed the same way.
 - **Depends on:** WP21.
 - **Acceptance:** over 10 km with a driver that aims at walls, no frame has the car inside a footprint and none outside the town box. The contact response feels like the highway guardrail. No more than 2 ms per frame added.
-- **As built:** solid buildings and a fenced town, through the engine's own wall contact (Z.2, Z.3). `owWall` gives the nearest wall within 4 m: a solid building or the town edge. 5,752 of Ingolstadt's buildings are solid. 76 stay open: 36 roofs and carports, and 40 that a carriageway runs more than 1 m into. A 0.5 m × 0.9 m barrier is drawn just outside the town box. The ground seam hands each wheel the wall its quarter of the body meets, and a patch makes those walls solid whatever the Barriers option. A second patch keeps the engine's wall-end bounce off them (Z.4). A start in a building or outside the town moves to the nearest clear street. In 2.32 km of the final run, a driver aiming at walls hit 124 times, 18 of them at the town edge. No frame had the body in a footprint or outside the town. Wall lookups cost p99 0.2 ms and at most 1.7 ms per frame (Z.5). The run was stopped short of the 10 km target (Z.6).
+- **As built:** solid buildings and a fenced town, through the engine's own wall contact (Z.2, Z.3). `owWall` gives the nearest wall within 4 m: a solid building or the town edge. 5,752 of Ingolstadt's buildings are solid. 76 stay open: 36 roofs and carports, and 40 that a carriageway runs more than 1 m into. A 0.5 m × 0.9 m barrier is drawn just outside the town box. The ground seam hands each wheel the wall its quarter of the body meets, and a patch makes those walls solid whatever the Barriers option. A second patch keeps the engine's wall-end bounce off them (Z.4). A start in a building or outside the town moves to the nearest clear street. In 2.32 km of the final run, a driver aiming at walls hit 124 times, 18 of them at the town edge. No frame had the body in a footprint or outside the town. Wall lookups cost p99 0.2 ms and at most 1.7 ms per frame (Z.5). The automated run was stopped short of the 10 km target. The user then verified the 10 km run and the comparison with a highway guardrail hit by hand (Z.6).
 
 ### WP23 — Water and bridges — **L**
 
 - **Goal:** water as water, in both modes. In open worlds, water zones get surfaces (try the engine's sea material, `Zs`) and banks lowered through a height seam (`_openHeight`, which the spike did not need). Streets on `bridge=true` edges get decks, railings and piers, and tunnels a portal. Route mode gets the same water: the `flat` profile lowered by a few metres, rivers carved below y = 0 through the S4 wrapper (the engine's water draws there), and `node.bridge` on bridge edges. Every pin is re-checked.
 - **Depends on:** WP21 (open half); WP15, WP16 (route half).
 - **Acceptance:** the Danube reads as water from the road in both modes, and the three bridges over it are drivable with railings. No z-fighting at 200 m. Corridor and pack pins are unchanged, or rebuilt and re-pinned in one commit.
+- **As built (open half):** water zones lie 2.5 m below the ground behind 15.1 km of quay walls, in the engine's own sea material. Their shores are walls, except on a bridge's span (AA.2). The four spans over the Danube get a deck, 10 piers and parapets that act as one-sided walls, with no parapet in the Schillerbrücke's median (AA.3). The Danube reads as water from the bridges and the bank streets. The Konrad-Adenauer-Brücke and the Schillerbrücke were driven end to end, and a swerve into a parapet was held. No z-fighting was seen. No pin changed (AA.1). **Change from plan:** banks are vertical quays and the shore is a wall, so no height seam was needed. Tunnels became drivable streets with a portal frame, not closed mouths, because several are routable passages, one of them on the Südliche Ringstraße (AA.3). `OPEN_VERSION` 4.
+- **As built (route half):** a map world's terrain is carved under every water zone (`water/carve.js`: a sparse 2 m raster, banks 2.5 m wide, the water line 2.5 m and the bed 5 m below the ground). The carve works through a wrapper on the engine's heightmap that the road's own calls bypass, so the route keeps its height. The water is drawn in 50 m squares of the sea material at the water line. A route node on a `bridge=true` edge over carved ground gets the engine's `node.bridge` (side walls, supports), and a deck patch keeps the terrain under it from rising to the road. The Danube reads as water on a draft route over the Konrad-Adenauer-Brücke, which was driven across. No pin changed (AA.6). **Change from plan:** the terrain is lowered by a few metres, not below y = 0, so the engine's own water and bridging stay off. The pinned Ingolstadt route never comes within 144 m of deep water, so it gets the water as scenery and no bridge.
 
 ### WP24 — Network autopilot — **L**
 
@@ -3100,14 +3102,14 @@ Z.3.
 
 ### Z.6 Not verified, known limits
 
+**Verified by hand (by the user, after this appendix):** the 10 km run
+and the comparison with a highway guardrail hit. The automated run had
+been stopped at 2.32 km at the user's word, after an earlier 3.8 km run
+(before the wall-end patch) that also had 0 frames inside. The blow-up of
+Z.4 was seen once in about 10 km of driving altogether.
+
 **Not verified:**
 
-- The 10 km run. It was stopped at 2.32 km at the user's word, after an
-  earlier 3.8 km run (before the wall-end patch) that also had 0 frames
-  inside. The blow-up of Z.4 was seen once in about 10 km of driving
-  altogether.
-- A comparison with a highway guardrail hit. The engine's own contact code
-  handles both, but no guardrail hit was measured side by side.
 - Nobody drove into a wall by hand, and no screenshots of the barrier
   were taken.
 - The browser's `indexMs` read 809 ms once, against 59-203 ms in WP20.
@@ -3128,3 +3130,106 @@ Z.3.
 - **Page.** The same pumped page as X.9 and Y.11 (`zz-test.html`, deleted afterwards), with the Browser pane hidden, and the ticker's `playSpeed` 2 for the final run.
 - **Driver.** It steers through `PromptDriveBridge.inputOverride`. It aims at a point on a solid building's wall 12-70 m away, or every sixth time at the town edge, and drives there at 4-16 m/s. After a hit it keeps pushing at 0.6 throttle for 45 frames, then reverses with full lock for 50-100 frames. The driver's own body check first had the same rear-axle mistake as the facade and was fixed before the final run.
 - **Cleanup.** `localStorage` was restored to its 35 baseline keys, removing `pd-world-config`, `pd-open-pose:*` and three keys the page added.
+
+## Appendix AA — WP23 results (water and bridges)
+
+The open world now has water and bridges. Water zones lie 2.5 m below the ground behind quay walls, drawn in the engine's own sea material. Their shores are walls. Bridges over water get a deck, piers and a parapet either side. Tunnels are drivable streets with a portal frame at each mouth. Map worlds get water too: their terrain is carved under water zones, the water is drawn at the water line, and a route over a bridge gets the engine's bridge (AA.6).
+
+### AA.1 Summary
+
+| Check | Result |
+| --- | --- |
+| The Danube reads as water from the road | Yes, from the bridges and from the bank streets beside it. The surface carries the engine's waves, sky reflection and sun highlights. Quay walls drop from the ground to below the surface. From 200 m away at street level the sunken water is hidden by the flat ground in front of it |
+| The three bridges are drivable with railings | Konrad-Adenauer-Brücke (crossed end to end at about 12 m/s), Schillerbrücke (one-way north, crossed end to end, 0 contacts) and Glacisbrücke (in the index and the unit tests; not driven). A deliberate swerve into the Konrad-Adenauer-Brücke parapet at 17 m/s slowed the car to 7 m/s and turned it back onto the carriageway. No wheel ever entered the water |
+| No z-fighting at 200 m | None seen in screenshots along the river (looking 500 m upstream from a bridge) and on the bridges. The deck's top lies 3 cm below the ground and 6 cm below the street ribbon. The water lies 2.5 m below the ground |
+| Pins | Unchanged: no pack, corridor or map chain was rebuilt (`world:check` all identical) |
+| Rural path and map worlds | Main bundle unchanged. `content.map.check('synth-town-01', '2026.11')` passes. The Ingolstadt map world loads with `state().map.violations` 0 |
+| Cost | `owIndex` 0.7 s in Node (about 0.1 s of it the water works). `owWall` about 2 µs a call. Frames while driving across the Schillerbrücke: p50 4.7 ms, p99 11.1 ms. A dry start gave p50 4.5 ms, p99 15.0 ms. Both pages showed 400-500 ms frames after warm-up in the hidden pane, with water or without (AA.5) |
+
+### AA.2 Water in the tile index
+
+- **Zones.** Each water zone's rings (outer and holes) are quay walls, cut into pieces of at most 20 m (`quayStep`) by the tile of their midpoint. Each piece carries its face's normal, toward the water. Ingolstadt has 15.1 km of quay.
+- **Walls.** Every shore segment goes into a wall grid by the cells it reaches (`wallReach`, 4 m). `owWall` gives the nearest one, signed: + outside the water, − in it, with id `OW_WATER_WALL` (−100) less the zone's index and `water` set to the zone. A point on a bridge's span (its carriageway and 1 m beyond, `bridgeMargin`) gets no water wall. A point deep in the water, more than 4 m from every shore, gets none either: a car cannot get there.
+- **Wet tiles.** A tile has water if a quay crosses it or its centre lies in the water: 51 of Ingolstadt's 322 tiles. A first version took every tile a water zone's box reaches: 29 of the first 33 tiles built round the Konrad-Adenauer-Brücke.
+
+### AA.3 Bridges and tunnels
+
+- **Spans.** A street with `bridge=true` is sampled every metre along its centre line. Its wet stretches (merged when less than 6 m apart) become spans, extended 2 m onto land at either end and clipped to the ribbon. Ingolstadt has four: the Schillerbrücke's two one-way carriageways (88 m and 89 m), the Konrad-Adenauer-Brücke (111 m) and the Glacisbrücke (97 m). The Theodor-Heuss-Brücke crosses no water in the pack, so it gets no span.
+- **Parapets.** A parapet stands either side of a span: 0.3 m wide, 1 m high, 5 cm off the carriageway. It is drawn as a walk record of class `rail`. It is also a one-sided thin wall (id `OW_THIN_WALL`, −1,000,000, less its index), + on the street side. Behind it, more than 1 m (`thinBack`) or beyond its ends, it is no wall. Where a parapet would stand on another bridge's carriageway there is none: this leaves the median between the Schillerbrücke's two halves, which are 3.4 m apart, open. 6 parapets in all.
+- **Deck and piers.** The deck is a slab under the ribbon, 0.1 m wider than the parapets, from 3 cm to 1.03 m below the ground. Piers stand every 30 m over the water (at least one), 1.6 m long and 80% of the carriageway wide, down to 1 m below the surface. 10 in all.
+- **Tunnels.** A change from the plan. Ingolstadt's 19 tunnel edges are mostly short passages (2-35 m), and one is the Südliche Ringstraße. Closing them would cut routable streets, so tunnels are now streets: the car drives through, and the buildings a tunnel runs under become open. That gives 10 more open buildings, 5,742 solid. A portal frame stands where a tunnel meets a street that is no tunnel: two 0.8 m pillars beside the opening and a 1 m lintel, 4.5 m high. It is drawn only, with no wall. 37 portals. There is no roof or tunnel wall: the passage is open to the sky.
+- **Stats.** `index.stats.waterWorks` = `{ spans: 4, spanM: 386, wetM: 370, rails: 6, decks: 4, piers: 10, portals: 37, quayKm: 15.114 }`. `OPEN_VERSION` is 4. Street counts changed with the tunnels: 2,819 streets, 101 joins, 1,580 pads.
+
+### AA.4 Drawing
+
+- **Ground.** A wet tile's ground canvas is 512 px (2 px a metre, against 128) with the water cut out (`destination-out`). The material is alpha-tested at 0.5.
+- **Water.** One quad per wet tile, 2.5 m below the ground, in the engine's sea material `Zs`. It is taken from the hidden sea (`world.scene.sea.material`, recognised by its `camPos` uniform). The engine updates that material's camera, time and sky and sun colours every frame, even with the sea hidden. A `depth` attribute of −5 gives the shader's deep-water look. The source checks the material again every 60 frames and moves its quads to a new one if the engine replaces it. Without a sea material, a plain Lambert of the land use's water colour is used.
+- **Works.** Quays, decks, piers and portals are one mesh per tile in the map layer's material (`mkWaterWorksArrays` in `mapkit/mesh.js`). Vertical faces carry `MK_WALL_GAIN`, as facades do. Without it the portals rendered almost black under the overhead sun.
+- **Horizon.** It no longer writes depth. It is drawn first, so it never hides the water below the ground.
+- **Layer.** `ground()` may return a list (ground, water, works). `build-buildings.js` keeps each as an extra mesh of the tile.
+
+### AA.5 Not verified, known limits
+
+**Not verified:**
+
+- The Glacisbrücke was not driven. It was checked in the index and by the unit tests only.
+- Night, rain and other weather on the water. The sea material follows the engine's sky and sun colours, but this was not looked at.
+- A 10 km drive. The checks were short drives in the hidden pane. A 1.47 s frame came once just after warm-up on the water page. The dry page showed frames of 400-500 ms too, so these were not traced to the water.
+
+**Known limits:**
+
+- **Banks are vertical quays.** There is no sloped bank and no height seam (`_openHeight` was not needed). The ground stays at 50 m right up to the quay edge.
+- **The cut-out is a raster.** The ground's hole is drawn at 0.5 m per pixel, so the ground overhangs or falls short of the quay line by up to half a metre.
+- **Tunnels are open passages.** A tunnel has no roof and no walls. Where a tunnel runs under a building, the car passes through the building's mesh.
+- **Parapets end with the span.** A car beside a parapet's end, within the span's 1 m margin, can stand up to 1 m over the water.
+- **Route mode:** see AA.6.
+
+### AA.6 Route-mode half (map worlds)
+
+Map worlds draw their ground with the engine's terrain (the `flat` profile, 50 m). Their water is carved into that terrain a few metres deep, never below y = 0, so the engine's own water and bridging logic stays off.
+
+| Check | Result |
+| --- | --- |
+| The Danube reads as water from the road | Yes. The check used a draft route over the Konrad-Adenauer-Brücke (`map:draft-7fdf9a60c990`, 83 nodes, built with `chain/chain.js` from vertices round the bridge). The river shows as a blue band from about 90 m before the bridge, and as open water between sloped banks beside the deck. On the pinned route the water is drawn (10 surfaces, 868 squares), but the route never comes within 144 m of deep water, so little of it is seen from the road |
+| Bridges drivable with railings | On the draft route, nodes 26-37 get `node.bridge` and `wrDeck`, and the engine draws its own bridge side walls and supports there. The car crossed at about 11 m/s, on the deck at 49.9 m with `onRoad` true throughout. The pinned route crosses no bridge |
+| No z-fighting at 200 m | None seen. The water lies 2.5 m below the ground, and the ground slopes down to it over 2.5 m |
+| Pins | Unchanged. The carve is built at load from the pack and changes no file. `world:check` is identical for every pack and chain, `content.map.check('ingolstadt-01', '2026.12')` passes and `state().violations` stays 0 |
+| Rural path | `content.map.check('synth-town-01', '2026.11')` passes. Every new seam asks `_carveOn()`, which is false off a map world |
+| Cost | The carve builds in 200-300 ms in the page (10 zones, 535 blocks of 32 × 32 cells, 1.297 km² wet). A lookup is one block fetch and a bilinear read |
+
+**Carve** (`packages/world-plan/src/water/carve.js`, `WC_` / `wc`, pure). `wcBuild(zones, { clip })` rasterises every water zone at 2 m into sparse 32 × 32 blocks of signed shore distance (+ in the water), clamped to the bank's reach. Each ring is filled by even-odd scanlines, and the exact distance is set within reach of every shore segment. Where zones overlap, the deeper value wins. `wcDepth(x, z)` turns the distance into a depth:
+
+- 0 at a bank's width (2.5 m) outside the shore;
+- the water line (2.5 m) on the shore;
+- the bed (5 m) at a bank's width inside.
+
+The game clips the carve to the pack's buildings and streets padded by 1.5 km (`WORLD_CARVE_REACH`): the Danube runs 25 km through the pack, and the far grid reaches about 1.5 km. `WC_VERSION` is 1. `carve.test.js` pins Ingolstadt's stats, checks that all 10 of the open world's bridge piers stand in water deeper than the water line, and allows at most 3 building centroids in the bed.
+
+**Terrain seam.** `WR_carve` in `build-main.js` wraps the heightmap that the S4 patch creates, only when `WorldRoads._carveOn()` is true (a map world). The carve is 0 until the map has loaded.
+
+- `getXZ` answers its height less the depth to the terrain's own calls, which pass two arguments.
+- The midline, road, feeler and landing calls pass a third argument and keep the road's height.
+- `getXZLayer` (curvature) always sees the carve.
+
+**Bridges.** `WR_stamp` sets `node.bridge` and `node.wrDeck` on a node whose pack edge is `bridge=true` and whose ground is carved, either at its centre or one carriageway plus a bank to either side. The engine's `lerpHeight` keeps the ground under a road at road height, except under a bridge. There, the two `WorldRoads bridge deck` patches (near cells, far fields) take the lower of the terrain and the road, so the carved river shows under the deck. Kerbs, sidewalks and side streets are kept off the carve (`_clearAt`, `_pavedAt`), and no trees grow in it.
+
+**Water surfaces** (`src/world/scenery/water.js`, `ScWaterLayer`):
+
+- **Squares.** Each zone gets one mesh of 50 m squares, wherever the carve reaches, at the water line. It is drawn once the carve is known. The ground round the water stands above the squares and hides them. Squares are needed because the engine fogs by vertex: a single quad kilometres wide had every vertex beyond the fog's far plane and rendered white.
+- **Material.** Both modes draw water in a copy of the engine's sea material whose camera is raised by the water's height (`scLiftedSea`). The sea shader shades by the angle it is seen at, and turns to the sun's colour at grazing angles. The engine's sea lies some 50 m below its roads; without the lift, nearly all of this water would be seen at a grazing angle. Waves, sky and sun stay the engine's (shared uniforms).
+- **Open world.** Its water uses the same copy and still reads as water from its bridges.
+
+**API.** `WorldRoads.map().water` (and `world.info().map.water`) gives `{ version, ms, level, floor, bank, zones, blocks, wetCells, km2 }`. `WorldRoads.scenery.state().water` gives `{ surfaces, cells, level, seaMaterial, builds, swaps, carve }`.
+
+**Known limits:**
+
+- **Terrain resolution.** Away from the road the near terrain is sampled about every 12.5 m, and the far grid every 10 m. Water narrower than about 20 m hardly shows, because its carve falls between samples.
+- **No water walls.** A car that leaves the road drives down the bank onto the bed (45 m), under the surface. Seen from there, the water is a trench.
+- **The carve stops 1.5 km round the pack.** Beyond that, the far terrain shows the river ending.
+- **Only drafts cross bridges.** The pinned route crosses none. A new pinned route over a bridge needs no engine change.
+
+### AA.7 Harness notes
+
+- **Page.** The pumped page of X.9 (`zz-test.html`, deleted afterwards), opened at `/zz-test?…`: `npx serve` redirects `zz-test.html` and drops the query. The Browser pane was hidden. Starts were set with `&openStart=x,z,h`.
+- **Driver.** Throttle and steering through `PromptDriveBridge.inputOverride`. Holding "left" increases the heading.
+- **Cleanup.** `localStorage` was restored to its 35 baseline keys, removing `pd-open-pose:*` and four keys the pages added. The preview server was stopped.

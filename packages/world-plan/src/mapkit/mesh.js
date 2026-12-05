@@ -637,3 +637,147 @@ function mkWalkQuad(out, a, b, c, d, n) {
     mkTri(out, t[0], t[1], t[2], n);
   }
 }
+
+/** Colours of the water works (WP23): quay walls, bridge decks and piers, tunnel portals. */
+const MK_WORKS = Object.freeze({
+  quay: Object.freeze([0.46, 0.44, 0.4]),
+  deck: Object.freeze([0.5, 0.5, 0.48]),
+  pier: Object.freeze([0.44, 0.43, 0.41]),
+  portal: Object.freeze([0.56, 0.55, 0.52]),
+});
+
+/**
+ * A box of colour c: centre (cx, cz), unit axis (ux, uz) with half-length hu
+ * along it and hv across, from height y0 to y1 (relative to the origin).
+ */
+function mkBox(out, cx, cz, ux, uz, hu, hv, y0, y1, c, vm) {
+  const vx = -uz;
+  const vz = ux;
+  const P = [
+    [cx - ux * hu - vx * hv, cz - uz * hu - vz * hv],
+    [cx + ux * hu - vx * hv, cz + uz * hu - vz * hv],
+    [cx + ux * hu + vx * hv, cz + uz * hu + vz * hv],
+    [cx - ux * hu + vx * hv, cz - uz * hu + vz * hv],
+  ];
+  for (const [y, n] of [[y1, [0, 1, 0]], [y0, [0, -1, 0]]]) {
+    const q = P.map((p) => mkVert(out, p[0], y, p[1], n, c, 0.5, vm));
+    mkQuad(out, q[0], q[1], q[2], q[3], n);
+  }
+  for (let i = 0; i < 4; i++) {
+    const a = P[i];
+    const b = P[(i + 1) % 4];
+    // Outward: away from the box's centre.
+    let nx = b[1] - a[1];
+    let nz = a[0] - b[0];
+    if (nx * ((a[0] + b[0]) / 2 - cx) + nz * ((a[1] + b[1]) / 2 - cz) < 0) {
+      nx = -nx;
+      nz = -nz;
+    }
+    const l = Math.hypot(nx, nz) || 1;
+    const n = [nx / l, 0, nz / l];
+    // Walls carry the wall gain, as facades do (MK_WALL_GAIN).
+    const cw = mkGain(c);
+    const s0 = mkVert(out, a[0], y0, a[1], n, cw, 0.5, vm);
+    const s1 = mkVert(out, b[0], y0, b[1], n, cw, 0.5, vm);
+    const s2 = mkVert(out, b[0], y1, b[1], n, cw, 0.5, vm);
+    const s3 = mkVert(out, a[0], y1, a[1], n, cw, 0.5, vm);
+    mkQuad(out, s0, s1, s2, s3, n);
+  }
+}
+
+/**
+ * The water works of an open-world tile (open/tiles.js owTile's `water`)
+ * into `out` (mkArrays, the building material): quay walls from the ground
+ * down to dims.quayFoot, facing the water; bridge decks (top dims.deckTop
+ * relative to the ground, under the street's ribbon, dims.deckDepth deep);
+ * piers from the deck down below the water (dims.waterDepth + 1); tunnel
+ * portals (pillars dims.portalPillar wide either side of the opening and a
+ * lintel dims.portalLintel deep and high, dims.portalHeight overall).
+ * heightAt(x, z) is the ground. Vertical faces carry MK_WALL_GAIN, as
+ * facades do. Returns the triangles added.
+ */
+export function mkWaterWorksArrays(out, w, heightAt, opts, dims) {
+  const o = opts || {};
+  const ox = o.originX || 0;
+  const oz = o.originZ || 0;
+  const D = dims || {};
+  const quayFoot = typeof D.quayFoot === 'number' ? D.quayFoot : 3.5;
+  const deckTop = typeof D.deckTop === 'number' ? D.deckTop : -0.03;
+  const deckDepth = typeof D.deckDepth === 'number' ? D.deckDepth : 1;
+  const waterDepth = typeof D.waterDepth === 'number' ? D.waterDepth : 2.5;
+  const pH = typeof D.portalHeight === 'number' ? D.portalHeight : 4.5;
+  const pP = typeof D.portalPillar === 'number' ? D.portalPillar : 0.8;
+  const pL = typeof D.portalLintel === 'number' ? D.portalLintel : 1;
+  const tri0 = out.indices.length;
+  const wv = mkBandV(MK_ATLAS.bands.white);
+  const vm = (wv[0] + wv[1]) / 2;
+  if (!w) return 0;
+  const q = w.quays || [];
+  for (let k = 0; k + 5 < q.length; k += 6) {
+    const y = heightAt((q[k] + q[k + 2]) / 2, (q[k + 1] + q[k + 3]) / 2);
+    const n = [q[k + 4], 0, q[k + 5]];
+    const c = mkGain(MK_WORKS.quay);
+    const s0 = mkVert(out, q[k] - ox, y - quayFoot, q[k + 1] - oz, n, c, 0.5, vm);
+    const s1 = mkVert(out, q[k + 2] - ox, y - quayFoot, q[k + 3] - oz, n, c, 0.5, vm);
+    const s2 = mkVert(out, q[k + 2] - ox, y, q[k + 3] - oz, n, c, 0.5, vm);
+    const s3 = mkVert(out, q[k] - ox, y, q[k + 1] - oz, n, c, 0.5, vm);
+    mkWalkQuad(out, s0, s1, s2, s3, n);
+  }
+  for (const d of w.decks || []) {
+    const pairs = mkPairs(d.left, d.right);
+    if (pairs.length < 2) continue;
+    const c = MK_WORKS.deck;
+    const P = pairs.map((p) => {
+      const yl = heightAt(p[0], p[1]);
+      const yr = heightAt(p[3], p[4]);
+      return { lx: p[0] - ox, lz: p[1] - oz, ly: yl, rx: p[3] - ox, rz: p[4] - oz, ry: yr };
+    });
+    for (let i = 0; i + 1 < P.length; i++) {
+      const a = P[i];
+      const b = P[i + 1];
+      for (const [dy, n] of [[deckTop, [0, 1, 0]], [deckTop - deckDepth, [0, -1, 0]]]) {
+        const t0 = mkVert(out, a.lx, a.ly + dy, a.lz, n, c, 0.5, vm);
+        const t1 = mkVert(out, a.rx, a.ry + dy, a.rz, n, c, 0.5, vm);
+        const t2 = mkVert(out, b.rx, b.ry + dy, b.rz, n, c, 0.5, vm);
+        const t3 = mkVert(out, b.lx, b.ly + dy, b.lz, n, c, 0.5, vm);
+        mkWalkQuad(out, t0, t1, t2, t3, n);
+      }
+      for (const right of [false, true]) {
+        const ax = right ? a.rx : a.lx;
+        const az = right ? a.rz : a.lz;
+        const ay = right ? a.ry : a.ly;
+        const bx = right ? b.rx : b.lx;
+        const bz = right ? b.rz : b.lz;
+        const by = right ? b.ry : b.ly;
+        let nx = ax - (right ? a.lx : a.rx);
+        let nz = az - (right ? a.lz : a.rz);
+        const l = Math.hypot(nx, nz) || 1;
+        const n = [nx / l, 0, nz / l];
+        const cw = mkGain(c);
+        const s0 = mkVert(out, ax, ay + deckTop - deckDepth, az, n, cw, 0.5, vm);
+        const s1 = mkVert(out, bx, by + deckTop - deckDepth, bz, n, cw, 0.5, vm);
+        const s2 = mkVert(out, bx, by + deckTop, bz, n, cw, 0.5, vm);
+        const s3 = mkVert(out, ax, ay + deckTop, az, n, cw, 0.5, vm);
+        mkWalkQuad(out, s0, s1, s2, s3, n);
+      }
+    }
+  }
+  for (const p of w.piers || []) {
+    const y = heightAt(p.x, p.z);
+    mkBox(out, p.x - ox, p.z - oz, p.tx, p.tz, p.along / 2, p.across / 2, y - waterDepth - 1, y + deckTop - deckDepth, MK_WORKS.pier, vm);
+  }
+  for (const p of w.portals || []) {
+    const y = heightAt(p.x, p.z);
+    // Across the opening: (mx, mz); the frame stands from the mouth pL into the tunnel.
+    const mx = -p.tz;
+    const mz = p.tx;
+    const cx = p.x - ox + (p.tx * pL) / 2;
+    const cz = p.z - oz + (p.tz * pL) / 2;
+    for (const side of [-1, 1]) {
+      const off = p.hw + pP / 2;
+      mkBox(out, cx + mx * off * side, cz + mz * off * side, p.tx, p.tz, pL / 2, pP / 2, y - 0.3, y + pH, MK_WORKS.portal, vm);
+    }
+    mkBox(out, cx, cz, p.tx, p.tz, pL / 2, p.hw, y + pH - pL, y + pH, MK_WORKS.portal, vm);
+  }
+  return (out.indices.length - tri0) / 3;
+}

@@ -28,6 +28,10 @@
 // cul-de-sac meets the road, its mouth cuts a gap into the kerb and sidewalk
 // on that side (the frames' gapL / gapR).
 //
+// A map world whose pack has water (WP23) adds the water layer (water.js):
+// one quad per water zone at the water line, in the engine's sea material,
+// shown where the terrain is carved below it.
+//
 // The facade (WorldRoads.js) calls attach / update / reset from the engine
 // seams. Nothing here may throw into the engine: a failure turns the layer
 // off and is reported by state().
@@ -71,11 +75,14 @@ class WorldScenery {
    * highway kit's cross-section (kerbs and sidewalks are symmetric).
    * opts.map: the map layer's source (a map world's createMapSource, a
    * suburban world's suburb source; see build-buildings.js), or null.
+   * opts.water: { carve(), ground } for a map world's water layer
+   * (water.js), or null.
    */
   constructor(opts) {
     const o = opts || {};
     this.mapSource = o.map || null;
     this.mapLayer = this.mapSource ? new ScMapLayer(this.mapSource) : null;
+    this.waterLayer = o.water ? new ScWaterLayer(o.water.carve, o.water.ground) : null;
     this.hand = o.hand === -1 ? -1 : 1;
     this.kitAt = typeof o.kitAt === 'function' ? o.kitAt : () => null;
     this.features = typeof o.features === 'function' ? o.features : () => null;
@@ -119,6 +126,10 @@ class WorldScenery {
       this.timer = 0;
       this._stream();
       if (this.mapLayer) this.mapLayer.updateLight(this);
+      if (this.waterLayer) {
+        if (!this.root || !this.root.parent) this._ensureRoot();
+        this.waterLayer.update(this);
+      }
     } catch (e) {
       this._fail(e);
     }
@@ -440,6 +451,7 @@ class WorldScenery {
     try {
       this._clearChunks();
       if (this.mapLayer) this.mapLayer.clear();
+      if (this.waterLayer) this.waterLayer.clear(this);
       this.clearTestBox();
       if (this.root && this.root.parent) this.root.parent.remove(this.root);
     } catch (_e) {
@@ -556,6 +568,7 @@ class WorldScenery {
       // clearance rule allows (0 when the plan holds; none elsewhere).
       violations: map ? map.violations : 0,
       map: map,
+      water: this.waterLayer ? this.waterLayer.state() : null,
       kits: kits,
       objects: objects,
       paving: this.paving ? this.paving.source : null,

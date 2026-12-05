@@ -457,7 +457,10 @@ The town is streamed in 250 m tiles round the car, nearest-ahead first, so
 the tiles in front are built long before you reach them. Each tile has its
 streets, with lane markings by their OpenStreetMap lanes, paved junctions
 with rounded kerbs, sidewalks where houses stand, buildings and land use,
-with the Danube and the ponds painted blue. The odometer counts the metres
+with the Danube and the ponds as water below their quays. The three
+bridges over the Danube have parapets that stop the car, and the shore
+keeps it out of the water. Tunnels are open passages with a portal at
+each end. The odometer counts the metres
 driven, and the wrong-way warning shows on one-way streets (on the street
 itself, not while you turn through a junction). A reload
 resumes where the car was, odometer included; **Forget position** in the
@@ -475,11 +478,12 @@ follow the street under the car ([`API.md`](API.md)).
 Still missing ([`worlds-plan.md`](worlds-plan.md) WP23-WP26):
 - the autopilot;
 - traffic;
-- content sessions;
-- real water and bridges: water is flat painted ground, and bridges are
-  flat.
+- content sessions.
 
-See Appendices X, Y and Z.
+Map worlds have the water too: the Danube runs beside the route, and a
+route over an OSM bridge crosses it on an engine bridge.
+
+See Appendices X-AA.
 
 The tools run in Node, with no dependencies:
 

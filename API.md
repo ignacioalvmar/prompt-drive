@@ -1495,6 +1495,16 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   no table, lanes, decoration, pose or hand (`bad_config`). Its hand is the
   route's (right for Ingolstadt), its terrain `flat`, its progress key
   suffix `_world-map-<mapId>-<ver>` (dots become dashes).
+- **Water along a map world's route:** the terrain is carved under the
+  pack's water zones, with banks 2.5 m wide, the water line 2.5 m and the
+  bed 5 m below the ground. The water is drawn at the water line in the
+  engine's sea material. A route node on an OSM bridge over water is an
+  engine bridge (side walls, supports). `map().water` (and
+  `world.info().map.water`) reports the carve: `{ version, ms, level,
+  floor, bank, zones, blocks, wetCells, km2 }`; `scenery.state().water`
+  gives `{ surfaces, cells, level, seaMaterial, builds, swaps, carve }`.
+  No content map or pin changes. A car that leaves the road can drive
+  down a bank into the water: there are no water walls in route mode.
 - **Draft routes:** `map:draft` runs the route `world-viewer.html` stored
   under `localStorage['pd-world-draft']` (`prompt-drive/world-draft`
   version 1: the route's `route.json` and `corridor.json` with a label and
@@ -1531,7 +1541,9 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   pack's start. Buildings are solid and the town is fenced. The car meets
   both through the engine's own wall contact, the guardrail's, whatever
   the Barriers option. Roofs, carports and buildings that a carriageway
-  runs more than 1 m into stay open.
+  runs more than 1 m into stay open. Water lies below quay walls and its
+  shore is a wall too, except on a bridge over it, whose parapets are
+  walls (one-sided). Tunnels are drivable.
   `WorldRoads.openForget()` drops the saved pose (the next load starts at
   the pack's start). Reset puts the car on the nearest street. The HUD
   odometer and the engine's wrong-way warning (and its `wrongWay` event)
@@ -1542,11 +1554,15 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   tiles, cells, pads, joins, corners, walks, walkKinds, walkKm }, tile,
   town: { x0, z0, x1, z1 }, start: { x, z, h, street, source: 'pack' |
   'query' | 'saved', moved }, saved: { x, z, h, metres } | null, placed, car,
-  walls: { solid, open: { kind, street }, reports, contacts, edge },
+  walls: { solid, open: { kind, street }, reports, contacts, edge, water,
+  rail }, water: { spans, spanM, wetM, rails, decks, piers, portals, quayKm },
   locateMs, error }`. `walls` counts the solid buildings and the open ones
   by reason. It also counts, since the load, the wall reports handed to
   the engine (one per wheel and step near a wall), the reports in contact
-  and those that were the town edge. `car` (also `live().open`) is `{ x, z, heading,
+  and those that were the town edge, a shore (`water`) or a bridge
+  parapet (`rail`). `water` counts the pack's bridge spans over water
+  (their metres, and the metres over water), parapets, decks, piers,
+  tunnel portals and kilometres of quay. `car` (also `live().open`) is `{ x, z, heading,
   speed, ground (0 street or junction, 1 verge, 2 ground, 3 sidewalk),
   onStreet, tile: [ix, iz], inside (the town: the pack's box inset by
   100 m), metres (this load), odometer (with the saved metres), wrongWay,
@@ -1563,7 +1579,7 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   network, and `health()` reports a failed pack (`engine: 'error'`, title
   *Open world not loaded*). **Not yet** (WP23-WP26): the autopilot
   (switching it on is refused), traffic, content sessions and the nav and
-  map apps, water and bridges.
+  map apps.
 - **Terrain:** a guided world brings its own ground. The highway, suburban
   and test kinds use the `gentle` profile: rolling ground
   about 30-70 m high, with no water, sea walls or bridges, and road grades

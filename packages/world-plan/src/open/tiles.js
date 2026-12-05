@@ -2,7 +2,7 @@
 // of driving every street of a world pack instead of one route.
 //
 // owIndex(world) indexes a decoded pack (pack/pack.js decodeWorldPack's
-// `world`): its streets (every network edge but tunnels) with their
+// `world`): its streets (every network edge, tunnels included) with their
 // half-widths, as mapkit/plan.js draws side streets; its buildings and land
 // use zones; a grid of street segments for ground and nearest-street queries;
 // and the pack's data box (its Overpass bbox) on the world plane. Where
@@ -36,6 +36,13 @@
 // or inside the town) and the unit normal toward that side. owTile draws the
 // town edge as a barrier (a record of cls 'edge') just outside the box.
 //
+// Water and bridges (WP23, Appendix AA): water zones lie OW_LIMITS.waterDepth
+// below the ground behind quay walls, and their shores are walls (OW_WATER_WALL)
+// except on a bridge's span; a bridge street's stretch over water gets a deck,
+// piers and a parapet either side (thin walls, OW_THIN_WALL). Tunnels are
+// streets (the car drives through) with a portal frame where they meet a
+// street that is no tunnel. owTile gives each tile's water works.
+//
 // Plain ES module, no I/O. Top-level names carry the OW_ / ow prefix:
 // static/js/world.js bundles this file in one scope with src/world/.
 
@@ -43,7 +50,7 @@ import { mkResample, mkSections, mkTriCoords, mkBuildingForm, MK_LIMITS } from '
 import { createProjection } from '../projection.js';
 
 /** Bump when owIndex / owTile give other content for the same pack. */
-export const OPEN_VERSION = 3;
+export const OPEN_VERSION = 4;
 
 export const OW_LIMITS = Object.freeze({
   // Tile side (m).
@@ -112,6 +119,42 @@ export const OW_LIMITS = Object.freeze({
   // The town edge's barrier: width and height (m), outside the town box.
   edgeWidth: 0.5,
   edgeHeight: 0.9,
+  // Water (WP23): the surface lies this far below the ground (m), and quay
+  // walls line the shores from the ground down to quayFoot below it, in
+  // pieces of at most quayStep (m). Ground texture pixels per tile side
+  // where a tile has water (its shore is cut out of the ground).
+  waterDepth: 2.5,
+  quayFoot: 3.5,
+  quayStep: 20,
+  groundPxWater: 512,
+  // Bridges over water: a span runs spanRun (m) on beyond the water at
+  // either end (within the ribbon); wet stretches closer than spanMerge (m)
+  // are one span. Railings: gapped railGap (m) from the carriageway's edge,
+  // railWidth wide, railHeight high. The deck reaches deckEdge (m) beyond the
+  // railings and deckDepth below the ribbon. Piers every pierStep (m) over
+  // the water, pierLength along the bridge and pierFill of its carriageway
+  // across. Water is no wall on a bridge's carriageway and bridgeMargin (m)
+  // beyond it.
+  spanRun: 2,
+  spanMerge: 6,
+  railGap: 0.05,
+  railWidth: 0.3,
+  railHeight: 1,
+  deckEdge: 0.1,
+  deckDepth: 1,
+  pierStep: 30,
+  pierLength: 1.6,
+  pierFill: 0.8,
+  bridgeMargin: 1,
+  // Tunnel portals (m): height, pillar width, lintel depth, and the width
+  // beyond the carriageway either side.
+  portalHeight: 4.5,
+  portalPillar: 0.8,
+  portalLintel: 1,
+  portalMargin: 0.5,
+  // A thin wall (a railing, a portal) is no wall more than this far behind
+  // it (m): a car there is not on its side.
+  thinBack: 1,
 });
 
 /** Building kinds that are open structures, never walls. */
@@ -119,6 +162,9 @@ const OW_OPEN_KINDS = Object.freeze({ roof: true, carport: true });
 
 /** Wall id of the town edge (buildings: their index + 1). */
 export const OW_EDGE_WALL = -1;
+/** Wall ids of water zones (this less the zone's index) and of thin walls, railings and portals (this less theirs). */
+export const OW_WATER_WALL = -100;
+export const OW_THIN_WALL = -1000000;
 
 // Street classes and their rank (draw order at junctions; which street the
 // car is localised on when two overlap). Unknown classes rank 0.
@@ -545,6 +591,26 @@ function owCellsOf(box, r, cell, fn) {
 }
 
 /**
+ * Split a walk-like ribbon (left / right as [x, z, v] triples) by the tile
+ * of each segment's midpoint: fn(tileId, left, right) per run, each run on
+ * to the first point of the next, so neighbouring pieces meet.
+ */
+function owSplitByTile(left, right, tileOf, fn) {
+  const n = Math.min(left.length, right.length) / 3;
+  let a = 0;
+  let cur = null;
+  for (let j = 0; j + 1 < n; j++) {
+    const id = tileOf((left[3 * j] + left[3 * j + 3] + right[3 * j] + right[3 * j + 3]) / 4, (left[3 * j + 1] + left[3 * j + 4] + right[3 * j + 1] + right[3 * j + 4]) / 4);
+    if (cur !== null && id !== cur) {
+      fn(cur, left.slice(3 * a, 3 * j + 3), right.slice(3 * a, 3 * j + 3));
+      a = j;
+    }
+    cur = id;
+  }
+  if (cur !== null) fn(cur, left.slice(3 * a, 3 * n), right.slice(3 * a, 3 * n));
+}
+
+/**
  * Nearest point of closed ring `loop` to (x, z): { d (unsigned), qx, qz, ex,
  * ez } with (ex, ez) the unit direction of the edge it lies on.
  */
@@ -652,6 +718,149 @@ function owOpenBuildings(streets, buildings) {
   }
 }
 
+/** Whether (x, z) lies in water zone z (its outer ring, not a hole). */
+function owInZone(z, x, zz) {
+  const b = z.box;
+  if (x < b.x0 || x > b.x1 || zz < b.z0 || zz > b.z1) return false;
+  if (!owInPoly(z.outer, x, zz)) return false;
+  for (const h of z.holes) if (owInPoly(h, x, zz)) return false;
+  return true;
+}
+
+/**
+ * Bridges over water, their railings, decks and piers, and tunnel portals
+ * (WP23). waters: the water zones.
+ * Returns { spans, thin, decks, piers, portals }: spans per bridge street
+ * ({ s, a, b, wa, wb }: the span from arc length a to b along the street,
+ * over water from wa to wb); thin walls ({ i, kind 'rail', segs:
+ * [ax, az, bx, bz, nx, nz, ...] with (nx, nz) the unit normal toward the
+ * side a car belongs, and the walk { side, left, right }
+ * mesh.js draws); decks ({ s, left, right } ribbons); piers ({ x, z, tx, tz,
+ * along, across }); portals ({ x, z, tx, tz, hw }, (tx, tz) into the tunnel,
+ * a frame only: tunnels are streets and the car drives through).
+ */
+function owWaterWorks(streets, waters) {
+  const L = OW_LIMITS;
+  const wet = (x, z) => {
+    for (const w of waters) if (owInZone(w, x, z)) return true;
+    return false;
+  };
+  const spans = [];
+  const thin = [];
+  const decks = [];
+  const piers = [];
+  // A ribbon along street s from arc length a to b, offset hw either side:
+  // { left, right } as [x, z, v] (v: arc length along the street).
+  const ribbon = (s, a, b, hw) => {
+    const pts = mkResample(owSubLine(s.pts, a, b, s.length), L.step);
+    const secs = mkSections(pts, hw, 0);
+    const left = [];
+    const right = [];
+    for (const c of secs) {
+      left.push(c.lx, c.lz, c.v + a);
+      right.push(c.rx, c.rz, c.v + a);
+    }
+    return { left, right };
+  };
+  for (const s of streets) {
+    if (!s.bridge || !s.rs || waters.length === 0) continue;
+    // Wet stretches, sampled every metre along the centre line.
+    const runs = [];
+    const n = Math.max(1, Math.ceil(s.length));
+    let open = null;
+    for (let k = 0; k <= n; k++) {
+      const a = (s.length * k) / n;
+      const f = owFrameAt(s.pts, a, false);
+      if (wet(f.x, f.z)) {
+        if (open && a - open.b <= L.spanMerge) open.b = a;
+        else runs.push((open = { a, b: a }));
+      }
+    }
+    const t0 = s.padStart ? s.padStart.cut : 0;
+    const t1 = s.length - (s.padEnd ? s.padEnd.cut : 0);
+    for (const r of runs) {
+      const a = Math.max(t0, r.a - L.spanRun);
+      const b = Math.min(t1, r.b + L.spanRun);
+      if (!(b - a > 1)) continue;
+      const span = { s: s.i, a, b, wa: r.a, wb: r.b };
+      spans.push(span);
+      // Railings either side: the inner face railGap beyond the carriageway.
+      const inner = ribbon(s, a, b, s.hw + L.railGap);
+      const outer = ribbon(s, a, b, s.hw + L.railGap + L.railWidth);
+      const mid = owFrameAt(s.pts, (a + b) / 2, false);
+      for (const side of [1, -1]) {
+        // No railing where it would stand on another bridge's carriageway (a
+        // dual carriageway's two halves side by side): that side is a median.
+        const off = s.hw + L.railGap + L.railWidth / 2;
+        const px = mid.x - mid.tz * off * side;
+        const pz = mid.z + mid.tx * off * side;
+        let median = false;
+        for (const o of streets) {
+          if (o === s || !o.bridge) continue;
+          const reach = o.hw + L.railGap + L.railWidth;
+          for (let j = 0; j + 3 < o.pts.length && !median; j += 2) if (owSegDist(o.pts, j, px, pz).d < reach) median = true;
+          if (median) break;
+        }
+        if (median) continue;
+        const fi = side > 0 ? inner.right : inner.left;
+        const fo = side > 0 ? outer.right : outer.left;
+        const segs = [];
+        for (let k = 0; k + 5 < fi.length; k += 3) {
+          const ax = fi[k];
+          const az = fi[k + 1];
+          const bx = fi[k + 3];
+          const bz = fi[k + 4];
+          const l = Math.hypot(bx - ax, bz - az);
+          if (!(l > 1e-6)) continue;
+          // Toward the street: from the outer face to the inner one.
+          let nx = -(bz - az) / l;
+          let nz = (bx - ax) / l;
+          if (nx * (fi[k] - fo[k]) + nz * (fi[k + 1] - fo[k + 1]) < 0) {
+            nx = -nx;
+            nz = -nz;
+          }
+          segs.push(ax, az, bx, bz, nx, nz);
+        }
+        // mesh.js: the walk's inner edge is its left for side +1.
+        const walk = side > 0 ? { side: 1, left: fi, right: fo } : { side: -1, left: fo, right: fi };
+        thin.push({ i: thin.length, kind: 'rail', s: s.i, segs, walk });
+      }
+      decks.push(Object.assign({ s: s.i }, ribbon(s, a, b, s.hw + L.railGap + L.railWidth + L.deckEdge)));
+      // Piers over the water, centred on it.
+      const len = r.b - r.a;
+      const count = Math.max(1, Math.floor(len / L.pierStep));
+      const step = len / count;
+      for (let k = 0; k < count; k++) {
+        const at = r.a + step * (k + 0.5);
+        const f = owFrameAt(s.pts, at, false);
+        piers.push({ s: s.i, x: f.x, z: f.z, tx: f.tx, tz: f.tz, along: L.pierLength, across: 2 * s.hw * L.pierFill });
+      }
+    }
+  }
+  // Tunnel portals: a frame across a tunnel's ribbon where it meets a street
+  // that is no tunnel (at its pad's cut, or the vertex without a pad).
+  const ends = new Map();
+  for (const st of streets) {
+    if (st.tunnel) continue;
+    for (const v of [st.from, st.to]) if (v != null) ends.set(v, true);
+  }
+  const portals = [];
+  for (const st of streets) {
+    if (!st.tunnel || !st.rs) continue;
+    for (const atEnd of [false, true]) {
+      const v = atEnd ? st.to : st.from;
+      if (v == null || !ends.has(v)) continue;
+      const at = atEnd ? st.cum[st.cum.length - 1] : st.cum[0];
+      const f = owFrameAt(st.pts, at, atEnd);
+      // Into the tunnel: against the street at its end, along it at its start.
+      const tx = atEnd ? -f.tx : f.tx;
+      const tz = atEnd ? -f.tz : f.tz;
+      portals.push({ i: portals.length, x: f.x, z: f.z, tx, tz, hw: st.hw + L.portalMargin, s: st.i });
+    }
+  }
+  return { spans, thin, decks, piers, portals };
+}
+
 /** Which sides (+1 right, -1 left) of street s have a building centroid within OW_LIMITS.walkNear. */
 function owWalkSides(s, bgrid) {
   const R = OW_LIMITS.walkNear;
@@ -695,7 +904,7 @@ export function owIndex(world) {
   const areas = (world && world.areas) || {};
   const streets = [];
   for (const e of net.edges || []) {
-    if (!e || !Array.isArray(e.geom) || e.geom.length < 4 || e.tunnel === true) continue;
+    if (!e || !Array.isArray(e.geom) || e.geom.length < 4) continue;
     const pts = e.geom.map((v) => v / 10);
     const hw = owHalfWidth(e);
     const rank = Object.prototype.hasOwnProperty.call(OW_RANK, e.cls) ? OW_RANK[e.cls] : 0;
@@ -715,6 +924,7 @@ export function owIndex(world) {
       from: e.from == null ? null : e.from,
       to: e.to == null ? null : e.to,
       bridge: e.bridge === true,
+      tunnel: e.tunnel === true,
       layer: typeof e.layer === 'number' ? e.layer : 0,
       rank,
       marked: !!OW_MARKED[e.cls],
@@ -952,7 +1162,7 @@ export function owIndex(world) {
   const tileOf = (x, z) => owTileId(Math.floor(x / T), Math.floor(z / T));
   const tileRec = (id) => {
     let t = tiles.get(id);
-    if (!t) tiles.set(id, (t = { runs: [], buildings: [], zones: [], pads: [], walks: [] }));
+    if (!t) tiles.set(id, (t = { runs: [], buildings: [], zones: [], pads: [], walks: [], quays: [], rails: [], decks: [], piers: [], portals: [] }));
     return t;
   };
   const runsOf = (pts, push) => {
@@ -1007,6 +1217,99 @@ export function owIndex(world) {
     }
   }
 
+  // Water (WP23): quay walls along every water zone's rings, in pieces of at
+  // most quayStep by their midpoint's tile (only tiles the streets reach);
+  // the shores as walls by the cells they reach.
+  const waters = zones.filter((z) => z.kind === 'water');
+  const wwall = new Map();
+  let quayLength = 0;
+  const inRange = (id) => {
+    const t = owTileOf(id);
+    return t.ix >= tileRange.ix0 && t.ix <= tileRange.ix1 && t.iz >= tileRange.iz0 && t.iz <= tileRange.iz1;
+  };
+  for (const w of waters) {
+    [w.outer].concat(w.holes).forEach((ring, ri) => {
+      const m = ring.length >> 1;
+      for (let i = 0; i < m; i++) {
+        const j = (i + 1) % m;
+        const ax = ring[2 * i];
+        const az = ring[2 * i + 1];
+        const bx = ring[2 * j];
+        const bz = ring[2 * j + 1];
+        const l = Math.hypot(bx - ax, bz - az);
+        if (!(l > 1e-6)) continue;
+        // The quay's face looks at the water.
+        let nx = -(bz - az) / l;
+        let nz = (bx - ax) / l;
+        if (!owInZone(w, (ax + bx) / 2 + nx * 0.05, (az + bz) / 2 + nz * 0.05)) {
+          nx = -nx;
+          nz = -nz;
+        }
+        const k = Math.max(1, Math.ceil(l / L.quayStep));
+        for (let q = 0; q < k; q++) {
+          const x0 = ax + ((bx - ax) * q) / k;
+          const z0 = az + ((bz - az) * q) / k;
+          const x1 = ax + ((bx - ax) * (q + 1)) / k;
+          const z1 = az + ((bz - az) * (q + 1)) / k;
+          const id = tileOf((x0 + x1) / 2, (z0 + z1) / 2);
+          if (!inRange(id)) continue;
+          tileRec(id).quays.push(x0, z0, x1, z1, nx, nz);
+          quayLength += l / k;
+        }
+        // The shore segment as a wall: (zone, ring, vertex) by the cells it reaches.
+        const box = { x0: Math.min(ax, bx), z0: Math.min(az, bz), x1: Math.max(ax, bx), z1: Math.max(az, bz) };
+        owCellsOf(box, L.wallReach, L.wallCell, (key) => {
+          let list = wwall.get(key);
+          if (!list) wwall.set(key, (list = []));
+          list.push(w.i, ri, i);
+        });
+      }
+    });
+  }
+  // Bridges over water, railings, decks, piers and tunnel portals; thin
+  // walls by the cells their segments reach.
+  const works = owWaterWorks(streets, waters);
+  const twall = new Map();
+  for (const t of works.thin) {
+    const g = t.segs;
+    for (let k = 0; k + 5 < g.length; k += 6) {
+      const box = { x0: Math.min(g[k], g[k + 2]), z0: Math.min(g[k + 1], g[k + 3]), x1: Math.max(g[k], g[k + 2]), z1: Math.max(g[k + 1], g[k + 3]) };
+      owCellsOf(box, L.wallReach, L.wallCell, (key) => {
+        let list = twall.get(key);
+        if (!list) twall.set(key, (list = []));
+        list.push(t.i, k);
+      });
+    }
+    if (t.walk) {
+      owSplitByTile(t.walk.left, t.walk.right, tileOf, (id, left, right) => tileRec(id).rails.push({ side: t.walk.side, left, right }));
+    }
+  }
+  for (const d of works.decks) owSplitByTile(d.left, d.right, tileOf, (id, left, right) => tileRec(id).decks.push({ left, right }));
+  for (const p of works.piers) tileRec(tileOf(p.x, p.z)).piers.push(p);
+  for (const p of works.portals) tileRec(tileOf(p.x, p.z)).portals.push(p);
+  // Spans by the cells their carriageway (and bridgeMargin) reaches: water is
+  // no wall there.
+  const sgrid = new Map();
+  let spanLength = 0;
+  let wetLength = 0;
+  for (let k = 0; k < works.spans.length; k++) {
+    const sp = works.spans[k];
+    const st = streets[sp.s];
+    sp.pts = owSubLine(st.pts, sp.a, sp.b, st.length);
+    sp.hw = st.hw;
+    spanLength += sp.b - sp.a;
+    wetLength += sp.wb - sp.wa;
+    const p = sp.pts;
+    for (let j = 0; j + 3 < p.length; j += 2) {
+      const box = { x0: Math.min(p[j], p[j + 2]), z0: Math.min(p[j + 1], p[j + 3]), x1: Math.max(p[j], p[j + 2]), z1: Math.max(p[j + 1], p[j + 3]) };
+      owCellsOf(box, sp.hw + L.bridgeMargin, L.wallCell, (key) => {
+        let list = sgrid.get(key);
+        if (!list) sgrid.set(key, (list = []));
+        if (list[list.length - 1] !== k) list.push(k);
+      });
+    }
+  }
+
   const data = owDataBox(world, streets);
   const town = { x0: data.x0 + L.inset, z0: data.z0 + L.inset, x1: data.x1 - L.inset, z1: data.z1 - L.inset };
   // Solid buildings by the cells their footprint and wall reach cover.
@@ -1039,6 +1342,10 @@ export function owIndex(world) {
     pgrid,
     wgrid,
     bwall,
+    wwall,
+    twall,
+    sgrid,
+    works,
     tiles,
     box,
     data,
@@ -1061,6 +1368,16 @@ export function owIndex(world) {
       walkKm: Math.round(walkLength) / 1000,
       solid: buildings.length - openKind - openStreet,
       open: { kind: openKind, street: openStreet },
+      waterWorks: {
+        spans: works.spans.length,
+        spanM: Math.round(spanLength),
+        wetM: Math.round(wetLength),
+        rails: works.thin.filter((t) => t.kind === 'rail').length,
+        decks: works.decks.length,
+        piers: works.piers.length,
+        portals: works.portals.length,
+        quayKm: Math.round(quayLength) / 1000,
+      },
     },
   };
 }
@@ -1312,10 +1629,13 @@ export function owInside(index, x, z) {
 
 /**
  * The wall nearest (x, z) within OW_LIMITS.wallReach, or null: { id, d, nx,
- * nz, building }. id is the building's index + 1, or OW_EDGE_WALL for the town
- * edge; d the signed distance to it (+ outside the building, inside the
- * town); (nx, nz) the unit normal toward that side; building the building's
- * index (-1 for the edge). Of two walls, the one with the smaller d.
+ * nz, building }. id is the building's index + 1, OW_EDGE_WALL for the town
+ * edge, OW_WATER_WALL less a water zone's index for its shore (+ water: the
+ * zone) and OW_THIN_WALL less a thin wall's index for a bridge's
+ * railing (+ thin: 'rail'); d the signed distance to it (+ outside
+ * the building or the water, inside the town, before the railing); (nx, nz)
+ * the unit normal toward that side; building the building's index (-1
+ * otherwise). Of two walls, the one with the smaller d.
  */
 export function owWall(index, x, z) {
   const L = OW_LIMITS;
@@ -1367,7 +1687,96 @@ export function owWall(index, x, z) {
     }
     best = { id: b.i + 1, d, nx, nz, building: b.i };
   }
+  const key = owKey(Math.floor(x / L.wallCell), Math.floor(z / L.wallCell));
+  // Water (WP23): the nearest shore segment, + outside the water; no wall on a
+  // bridge's span (its carriageway and bridgeMargin beyond).
+  const wl = index.wwall && index.wwall.get(key);
+  if (wl && !owOnSpan(index, x, z, key)) {
+    let bd = Infinity;
+    let bz = null;
+    let qx = 0;
+    let qz = 0;
+    let ex = 1;
+    let ez = 0;
+    for (let k = 0; k + 2 < wl.length; k += 3) {
+      const zone = index.zones[wl[k]];
+      const ring = wl[k + 1] === 0 ? zone.outer : zone.holes[wl[k + 1] - 1];
+      const m = ring.length >> 1;
+      const i = wl[k + 2];
+      const j = (i + 1) % m;
+      const ax = ring[2 * i];
+      const az = ring[2 * i + 1];
+      const dx = ring[2 * j] - ax;
+      const dz = ring[2 * j + 1] - az;
+      const l2 = dx * dx + dz * dz;
+      if (!(l2 > 0)) continue;
+      let u = ((x - ax) * dx + (z - az) * dz) / l2;
+      u = u < 0 ? 0 : u > 1 ? 1 : u;
+      const px = ax + u * dx;
+      const pz = az + u * dz;
+      const d = Math.hypot(x - px, z - pz);
+      if (d < bd) {
+        bd = d;
+        bz = zone;
+        qx = px;
+        qz = pz;
+        const l = Math.sqrt(l2);
+        ex = dx / l;
+        ez = dz / l;
+      }
+    }
+    if (bz && bd < L.wallReach) {
+      const inside = owInZone(bz, x, z);
+      const d = inside ? -bd : bd;
+      if (!best || d < best.d) {
+        let nx;
+        let nz;
+        if (bd > 1e-6) {
+          nx = ((x - qx) / bd) * (inside ? -1 : 1);
+          nz = ((z - qz) / bd) * (inside ? -1 : 1);
+        } else {
+          const out = !owInZone(bz, x + ez * 0.01, z - ex * 0.01);
+          nx = out ? ez : -ez;
+          nz = out ? -ex : ex;
+        }
+        best = { id: OW_WATER_WALL - bz.i, d, nx, nz, building: -1, water: bz.i };
+      }
+    }
+  }
+  // Thin walls (railings, portals): one-sided, + on the side of their normal,
+  // none beyond their ends or more than thinBack behind them.
+  const tl = index.twall && index.twall.get(key);
+  for (let k = 0; tl && k + 1 < tl.length; k += 2) {
+    const t = index.works.thin[tl[k]];
+    const g = t.segs;
+    const j = tl[k + 1];
+    const ax = g[j];
+    const az = g[j + 1];
+    const dx = g[j + 2] - ax;
+    const dz = g[j + 3] - az;
+    const l2 = dx * dx + dz * dz;
+    if (!(l2 > 0)) continue;
+    const u = ((x - ax) * dx + (z - az) * dz) / l2;
+    if (u < 0 || u > 1) continue;
+    const d = (x - ax) * g[j + 4] + (z - az) * g[j + 5];
+    if (d < -L.thinBack || d >= L.wallReach || (best && d >= best.d)) continue;
+    best = { id: OW_THIN_WALL - t.i, d, nx: g[j + 4], nz: g[j + 5], building: -1, thin: t.kind };
+  }
   return best;
+}
+
+/** Whether (x, z) lies on a bridge's span over water: within its half-width and OW_LIMITS.bridgeMargin. */
+function owOnSpan(index, x, z, key) {
+  const list = index.sgrid && index.sgrid.get(key);
+  if (!list) return false;
+  for (const k of list) {
+    const sp = index.works.spans[k];
+    const p = sp.pts;
+    for (let j = 0; j + 3 < p.length; j += 2) {
+      if (owSegDist(p, j, x, z).d <= sp.hw + OW_LIMITS.bridgeMargin) return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -1379,13 +1788,17 @@ export function owWall(index, x, z) {
  * (cls 'walk', street -1, kerb: pieces [], walks [{ side, left, right }],
  * mesh.js mkWalkArrays), buildings planned like the map scenery's ({ id, kind,
  * outer, holes, tris, area, profile, form }) and zones the land use zones
- * reaching into the tile (index records).
+ * reaching into the tile (index records), and water (WP23): { wet (a shore
+ * crosses the tile or its centre is in the water), level (the surface below the ground, m), quays [x0, z0,
+ * x1, z1, nx, nz, ...] (n: the face's normal, toward the water), decks
+ * [{ left, right }], piers and portals (owWaterWorks) } for mesh.js
+ * mkWaterWorksArrays; a span's railings are a record of cls 'rail' (walks).
  */
 export function owTile(index, ix, iz, opts) {
   const o = opts || {};
   const T = OW_LIMITS.tile;
   const id = owTileId(ix, iz);
-  const rec = index.tiles.get(id) || { runs: [], buildings: [], zones: [], pads: [], walks: [] };
+  const rec = index.tiles.get(id) || { runs: [], buildings: [], zones: [], pads: [], walks: [], quays: [], rails: [], decks: [], piers: [], portals: [] };
   const streets = [];
   for (const run of rec.runs) {
     const s = index.streets[run.s];
@@ -1466,6 +1879,10 @@ export function owTile(index, ix, iz, opts) {
   if (edge.length) {
     streets.push({ id: 'edge@' + id, street: -1, cls: 'edge', marked: false, lanes: 1, hw: 0, oneway: false, lift: 0, kerb: OW_LIMITS.edgeHeight, pieces: [], walks: edge });
   }
+  // Bridge railings (WP23): parapets railHeight high either side of a span.
+  if (rec.rails.length) {
+    streets.push({ id: 'rails@' + id, street: -1, cls: 'rail', marked: false, lanes: 1, hw: 0, oneway: false, lift: 0, kerb: OW_LIMITS.railHeight, pieces: [], walks: rec.rails });
+  }
   const buildings = [];
   for (const bi of rec.buildings) {
     const r = index.buildings[bi];
@@ -1495,6 +1912,15 @@ export function owTile(index, ix, iz, opts) {
     streets,
     buildings,
     zones: rec.zones.map((i) => index.zones[i]),
+    water: {
+      // A shore crosses the tile, or the tile lies in the water.
+      wet: rec.quays.length > 0 || rec.zones.some((i) => index.zones[i].kind === 'water' && owInZone(index.zones[i], (ix + 0.5) * T, (iz + 0.5) * T)),
+      level: -OW_LIMITS.waterDepth,
+      quays: rec.quays,
+      decks: rec.decks,
+      piers: rec.piers,
+      portals: rec.portals,
+    },
   };
 }
 

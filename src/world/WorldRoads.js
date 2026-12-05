@@ -213,13 +213,23 @@
  *   _clearAt(x, z)    trees and field walls cleared at world (x, z)
  *   _builtAt(x, z)    a map world's building (or a suburban world's house or
  *                     cul-de-sac, an urban world's building or cross street)
- *                     stands in the 10 m cell of world (x, z) or next to it:
- *                     no near tree there either
+ *                     stands in the 10 m cell of world (x, z) or next to it,
+ *                     or the ground there is carved for water: no near tree
+ *                     there either
  *   _paves()          boolean, constant for the page: the world has paving
  *                     off the road (a suburban world's cul-de-sacs, an urban
- *                     world's cross streets)
+ *                     world's cross streets) or may carve water (a map world)
  *   _pavedAt(x, z)    world (x, z) lies on, or within a grass blade's reach
- *                     of, that paving: no grass there
+ *                     of, that paving, or on carved ground: no grass there
+ *   _carveOn()        boolean, constant for the page: a map world, whose
+ *                     terrain may be carved for water (WP23)
+ *   _carve(x, z)      metres the terrain at world (x, z) is lowered by
+ *                     (water/carve.js wcDepth), 0 away from water and until
+ *                     the map has loaded
+ *   _bridge(node)     true when a new node of a map world's route lies on a
+ *                     bridge edge of the pack (bridge=yes) over carved
+ *                     ground: the engine makes it a bridge (node.bridge) with
+ *                     a deck the carved ground shows under (node.wrDeck)
  *   _apron(k, w)      metres beyond the engine's verge where the terrain is
  *                     held at road level at node k of half-width w (the
  *                     pavement of its kit, or the highway kit's cross-section,
@@ -289,6 +299,7 @@ import { createSteerCorridor } from '../../packages/world-plan/src/corridor/stee
 import { WORLD_DRAFT_KEY, decodeWorldDraft } from '../../packages/world-plan/src/chain/draft.js';
 import { OPEN_VERSION, OW_LIMITS, OW_EDGE_WALL, owIndex, owGround, owNearest, owLocate, owStartPose, owSnapPose, owInside, owWall } from '../../packages/world-plan/src/open/tiles.js';
 import { createProjection } from '../../packages/world-plan/src/projection.js';
+import { WC_LIMITS, wcBuild, wcDepth } from '../../packages/world-plan/src/water/carve.js';
 
 /**
  * The seed the engine will use, read as it reads it at load (localStorage
@@ -821,11 +832,62 @@ function suburbHashes(from, to) {
   return { ok: true, kind: src.kind, seed: src.seed, version: src.version, chunkNodes: src.chunkNodes, from: a, to: b, hashes: src.hashes(a, b) };
 }
 
+// Water (WP23, route-mode half): the pack's water zones carved into the
+// terrain (water/carve.js), within WORLD_CARVE_REACH metres of the pack's
+// streets and buildings, and drawn by the scenery's water layer (water.js).
+// Built once the map is adopted, before the engine builds the road.
+const WORLD_CARVE_REACH = 1500;
+let worldCarve = null;
+// Ids of the pack's bridge edges (bridge=yes), once the map is adopted.
+let worldBridgeEdges = null;
+
+/** The carve of a loaded map world's water zones, or null (no water, or it failed). */
+function buildCarve(rt) {
+  const zones = rt && rt.pack && rt.pack.areas && rt.pack.areas.zones;
+  if (!Array.isArray(zones) || !zones.some((z) => z && z.kind === 'water')) return null;
+  try {
+    const t0 = scNow();
+    const box = scPackBox(rt.pack);
+    const R = WORLD_CARVE_REACH;
+    const clip = box ? { x0: box.x0 - R, z0: box.z0 - R, x1: box.x1 + R, z1: box.z1 + R } : null;
+    const carve = wcBuild(zones, clip ? { clip } : {});
+    carve.ms = Math.round((scNow() - t0) * 10) / 10;
+    if (!carve.box) return null;
+    const st = carve.stats;
+    console.log('WorldRoads: map water carved in ' + carve.ms + ' ms (' + st.zones + ' water zones, ' + st.km2 + ' km² of water)');
+    return carve;
+  } catch (e) {
+    console.error('WorldRoads: map water not carved', e);
+    return null;
+  }
+}
+
+/**
+ * True when node `node` of a map world's route is a bridge over water: its
+ * edge is one of the pack's bridges, and the ground under its carriageway or
+ * just beyond it (a bank's reach) is carved.
+ */
+function bridgeNode(node) {
+  if (!worldCarve || !worldBridgeEdges || worldBridgeEdges.size === 0 || !node || !node.p || !Number.isInteger(node.i)) return false;
+  const e = mapEdgeIndex(node.i);
+  if (e < 0 || !worldBridgeEdges.has(worldMap.runtime.edges[e].id)) return false;
+  if (carvedAt(node.p.x, node.p.z)) return true;
+  const n = node.n;
+  const r = (node.w > 0 ? node.w : 3) + WC_LIMITS.bank;
+  return !!n && (carvedAt(node.p.x + n.x * r, node.p.z + n.z * r) || carvedAt(node.p.x - n.x * r, node.p.z - n.z * r));
+}
+
+/** True when the ground at world (x, z) is carved for water. */
+function carvedAt(x, z) {
+  return !!worldCarve && wcDepth(worldCarve, x, z) > 0;
+}
+
 /** Build the scenery layer for the active decoration table or map (once). */
 function initScenery() {
   if (worldScenery) return;
   worldHasHighway = worldHasKit((kit) => kit.highway);
-  if (!worldHasKit((kit) => kit.kerb || kit.highway) && !worldMapSource) return;
+  if (!worldHasKit((kit) => kit.kerb || kit.highway) && !worldMapSource && !worldCarve) return;
+  const terrain = activeTerrain();
   worldScenery = new WorldScenery({
     kitAt: kitOf,
     layout: worldHasHighway ? SC_HIGHWAY_LAYOUT : null,
@@ -833,6 +895,7 @@ function initScenery() {
     featuresKey: () => (worldHasHighway ? 'hk' + HIGHWAY_KIT_VERSION + ':' + worldSeed.seed : ''),
     hand: handSign(),
     map: worldMapSource,
+    water: worldActive.map ? { carve: () => worldCarve, ground: terrain && terrain.heightmap ? terrain.heightmap.heightOffset : 0 } : null,
   });
 }
 initScenery();
@@ -878,6 +941,8 @@ function adoptMap(rt) {
   worldMap.runtime = rt;
   worldMap.ms = rt.ms;
   worldMap.state = 'ready';
+  worldCarve = buildCarve(rt);
+  worldBridgeEdges = new Set((((rt.pack && rt.pack.network) || {}).edges || []).filter((e) => e && e.bridge === true).map((e) => e.id));
   worldMapSource = planMapScenery(rt);
   initScenery();
   console.log('WorldRoads: map world ' + worldMap.name + ' checked in ' + rt.ms + ' ms (' + rt.nodes + ' table nodes, route ends at node ' + rt.routeEndNode + ', ' + rt.edges.length + ' edges)');
@@ -1025,7 +1090,7 @@ function adoptOpen(res) {
   // else the pack's own start.
   const saved = worldOpen.saved;
   worldOpen.metres0 = saved ? saved.metres : 0;
-  worldOpen.walls = { reports: 0, contacts: 0, edge: 0 };
+  worldOpen.walls = { reports: 0, contacts: 0, edge: 0, water: 0, rail: 0 };
   if (worldOpen.start && !openClear(index, worldOpen.start.x, worldOpen.start.z)) {
     // Outside the town or in a building: the nearest lane where a car may stand.
     console.warn('WorldRoads: openStart is outside the town or in a building; moved to the nearest street');
@@ -1190,7 +1255,8 @@ function describeOpen() {
     tile: OW_LIMITS.tile,
     town: ix ? { x0: openRound(ix.town.x0), z0: openRound(ix.town.z0), x1: openRound(ix.town.x1), z1: openRound(ix.town.z1) } : null,
     start: worldOpen.startPose ? { x: openRound(worldOpen.startPose.x), z: openRound(worldOpen.startPose.z), h: openRound(worldOpen.startPose.h, 1000), street: worldOpen.startPose.street || null, source: worldOpen.startSource, moved: !!worldOpen.startMoved } : null,
-    walls: worldOpen.index ? { solid: worldOpen.index.stats.solid, open: Object.assign({}, worldOpen.index.stats.open), reports: worldOpen.walls ? worldOpen.walls.reports : 0, contacts: worldOpen.walls ? worldOpen.walls.contacts : 0, edge: worldOpen.walls ? worldOpen.walls.edge : 0 } : null,
+    walls: worldOpen.index ? { solid: worldOpen.index.stats.solid, open: Object.assign({}, worldOpen.index.stats.open), reports: worldOpen.walls ? worldOpen.walls.reports : 0, contacts: worldOpen.walls ? worldOpen.walls.contacts : 0, edge: worldOpen.walls ? worldOpen.walls.edge : 0, water: worldOpen.walls ? worldOpen.walls.water : 0, rail: worldOpen.walls ? worldOpen.walls.rail : 0 } : null,
+    water: worldOpen.index && worldOpen.index.stats.waterWorks ? Object.assign({}, worldOpen.index.stats.waterWorks) : null,
     saved: worldOpen.saved ? { x: worldOpen.saved.x, z: worldOpen.saved.z, h: worldOpen.saved.h, metres: worldOpen.saved.metres } : null,
     placed: worldOpen.placed,
     car: describeOpenCar(),
@@ -1339,6 +1405,8 @@ function openWall(x, z, out, cx, cz, h, wheels) {
     // A contact: the engine meets the wall this step (wd >= 0 on the allowed side).
     if (wd >= 0) worldOpen.walls.contacts += 1;
     if (w.id === OW_EDGE_WALL) worldOpen.walls.edge += 1;
+    else if (typeof w.water === 'number') worldOpen.walls.water += 1;
+    else if (w.thin === 'rail') worldOpen.walls.rail += 1;
   }
   return true;
 }
@@ -1398,6 +1466,7 @@ function describeMap() {
     ms: worldMap.ms,
     error: worldMap.error ? Object.assign({}, worldMap.error) : null,
     draft: !!worldActive.map.draft,
+    water: worldCarve ? Object.assign({ version: worldCarve.version, ms: worldCarve.ms, level: WC_LIMITS.level, floor: WC_LIMITS.floor, bank: WC_LIMITS.bank }, worldCarve.stats) : null,
   };
 }
 
@@ -1654,10 +1723,13 @@ const WorldRoads = {
     }
     return engineDecoOf(node.i);
   },
-  _clearAt: (x, z) => worldClear.clearedAt(x, z) || worldBuilt.clearedAt(x, z),
-  _builtAt: (x, z) => worldBuilt.clearedAt(x, z),
-  _paves: () => WORLD_SUBURB,
-  _pavedAt: (x, z) => !!(worldSuburb && worldSuburb.pavedAt(x, z)),
+  _clearAt: (x, z) => worldClear.clearedAt(x, z) || worldBuilt.clearedAt(x, z) || carvedAt(x, z),
+  _builtAt: (x, z) => worldBuilt.clearedAt(x, z) || carvedAt(x, z),
+  _paves: () => WORLD_SUBURB || !!worldActive.map,
+  _pavedAt: (x, z) => !!(worldSuburb && worldSuburb.pavedAt(x, z)) || carvedAt(x, z),
+  _carveOn: () => !!worldActive.map,
+  _carve: (x, z) => (worldCarve ? wcDepth(worldCarve, x, z) : 0),
+  _bridge: (node) => bridgeNode(node),
   _apron: (k, w) => apronOf(k, w),
   _walls: (k, w) => wallsOf(k, w),
   _terrain: () => activeTerrain(),

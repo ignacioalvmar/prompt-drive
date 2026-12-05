@@ -16,9 +16,18 @@
 // terrain grids, and the scene's roadside, vegetation and sea (not the
 // weather, the sky or the lights).
 //
+// Water (WP23, Appendix AA): a tile a water zone reaches gets its ground at
+// OW_LIMITS.groundPxWater with the water cut out (alpha-tested), a water
+// quad OW_LIMITS.waterDepth below the ground in the engine's own sea material
+// (Zs, borrowed from the hidden sea: the engine updates its uniforms every
+// frame; a copy lifted by the water's height, water.js scLiftedSea), and its
+// water works (quays, decks, piers, portal frames) in the map layer's
+// material. The horizon writes no depth, so it never hides the water.
+//
 // Top-level names carry the SC_OPEN_ / scOpen prefix: world.js shares one scope.
 
 import { OW_LIMITS, OW_GROUND, owWanted, owTile, owTileOf, owTileId } from '../../../packages/world-plan/src/open/tiles.js';
+import { mkArrays, mkWaterWorksArrays } from '../../../packages/world-plan/src/mapkit/mesh.js';
 
 /** Tiles kept up to this Chebyshev distance from the car's tile (built ones; new ones to SC_OPEN_RING, plus ring + 1 ahead). */
 const SC_OPEN_KEEP = 3;
@@ -36,7 +45,10 @@ const SC_OPEN_HORIZON_SNAP = 50;
 function createOpenSource(index, opts) {
   const o = opts || {};
   const car = { x: 0, z: 0, h: 0, v: 0, set: false };
-  const st = { hidden: 0, hideChecks: 0, frames: 0, horizon: false, groundTextures: 0, groundMs: 0, wanted: 0 };
+  const st = { hidden: 0, hideChecks: 0, frames: 0, horizon: false, groundTextures: 0, groundMs: 0, wanted: 0, water: 0, seaMaterial: false, works: 0 };
+  // Live water meshes: they follow the engine's sea material if it is remade.
+  const waters = new Set();
+  let waterFallback = null;
   let horizon = null;
   let texClass = null;
   let hideCount = 0;
@@ -65,6 +77,95 @@ function createOpenSource(index, opts) {
     }
     st.hidden += n;
     st.hideChecks += 1;
+    if (seaMaterial(world)) {
+      for (const m of waters) {
+        const want = scWaterMaterial(world, m.userData.waterY, null);
+        if (want && m.material !== want) m.material = want;
+      }
+    }
+  }
+
+  /** The engine's sea material (Zs), or null. */
+  function seaMaterial(world) {
+    try {
+      const sea = world && world.scene && world.scene.sea;
+      const m = sea && sea.material;
+      return m && m.userData && m.userData.camPos ? m : null;
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  /** A water quad over the tile, OW_LIMITS.waterDepth below the ground. */
+  function waterMesh(sc, tile, y, ox, oz) {
+    const C = sc.three.classes;
+    const x0 = tile.x0 - ox;
+    const x1 = tile.x1 - ox;
+    const z0 = tile.z0 - oz;
+    const z1 = tile.z1 - oz;
+    const wy = y + tile.water.level;
+    const g = new C.BufferGeometry();
+    g.setAttribute('position', new C.BufferAttribute(new Float32Array([x0, wy, z0, x1, wy, z0, x1, wy, z1, x0, wy, z1]), 3));
+    g.setAttribute('normal', new C.BufferAttribute(new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]), 3));
+    g.setAttribute('uv', new C.BufferAttribute(new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]), 2));
+    // The sea shader's depth below the surface (WATER_DEPTH): deep water.
+    g.setAttribute('depth', new C.BufferAttribute(new Float32Array([-5, -5, -5, -5]), 1));
+    g.setIndex([0, 2, 1, 0, 3, 2]);
+    g.computeBoundingSphere();
+    let m = scWaterMaterial(sc.h && sc.h.world, wy, null);
+    st.seaMaterial = !!m;
+    if (!m) {
+      if (!waterFallback) {
+        waterFallback = new C.Lambert({ color: OW_GROUND.water });
+        waterFallback.name = 'world-open-water';
+      }
+      m = waterFallback;
+    }
+    const mesh = new C.Mesh(g, m);
+    mesh.name = 'world-open-water-' + tile.id;
+    mesh.userData.waterY = wy;
+    mesh.onBeforeRender = () => scLiftSync(mesh.material);
+    waters.add(mesh);
+    st.water += 1;
+    return {
+      mesh,
+      geometry: g,
+      dispose() {
+        waters.delete(mesh);
+      },
+    };
+  }
+
+  /** The tile's water works (quays, decks, piers, portals) in the map layer's material. */
+  function worksMesh(sc, layer, tile, heightAt, ox, oz) {
+    const w = tile.water;
+    if (!w || !(w.quays.length || w.decks.length || w.piers.length || w.portals.length)) return null;
+    if (!layer.material) return null;
+    const out = mkArrays();
+    const dims = {
+      quayFoot: OW_LIMITS.quayFoot,
+      deckTop: -0.03,
+      deckDepth: OW_LIMITS.deckDepth,
+      waterDepth: OW_LIMITS.waterDepth,
+      portalHeight: OW_LIMITS.portalHeight,
+      portalPillar: OW_LIMITS.portalPillar,
+      portalLintel: OW_LIMITS.portalLintel,
+    };
+    mkWaterWorksArrays(out, w, heightAt, { originX: ox, originZ: oz }, dims);
+    if (!out.indices.length) return null;
+    const C = sc.three.classes;
+    const g = new C.BufferGeometry();
+    g.setAttribute('position', new C.BufferAttribute(new Float32Array(out.positions), 3));
+    g.setAttribute('normal', new C.BufferAttribute(new Float32Array(out.normals), 3));
+    g.setAttribute('color', new C.BufferAttribute(new Float32Array(out.colours), 3));
+    g.setAttribute('uv', new C.BufferAttribute(new Float32Array(out.uvs), 2));
+    g.setIndex(out.indices);
+    g.computeBoundingSphere();
+    const mesh = new C.Mesh(g, layer.material);
+    mesh.name = 'world-open-works-' + tile.id;
+    mesh.receiveShadow = true;
+    st.works += 1;
+    return { mesh, geometry: g, dispose() {} };
   }
 
   function ensureHorizon(sc, y) {
@@ -78,6 +179,9 @@ function createOpenSource(index, opts) {
     g.computeBoundingSphere();
     const m = new C.Lambert({ color: OW_GROUND.base });
     m.name = 'world-open-horizon';
+    // Drawn first and writing no depth: it never hides what lies below the
+    // ground (the water).
+    m.depthWrite = false;
     m.polygonOffset = true;
     m.polygonOffsetFactor = 4;
     m.polygonOffsetUnits = 8;
@@ -149,12 +253,14 @@ function createOpenSource(index, opts) {
     /**
      * The ground mesh of `tile` (its land use painted on a canvas texture),
      * with its origin at (ox, oz): { mesh, geometry, dispose() }, or null
-     * without a document or a texture class.
+     * without a document or a texture class. A tile with water gives a list:
+     * its ground (water cut out), the water and its works.
      */
     ground(sc, layer, tile, heightAt, ox, oz) {
       if (typeof document === 'undefined') return null;
       const t0 = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
-      const px = OW_LIMITS.groundPx;
+      const wet = !!(tile.water && tile.water.wet);
+      const px = wet ? OW_LIMITS.groundPxWater : OW_LIMITS.groundPx;
       const canvas = document.createElement('canvas');
       canvas.width = px;
       canvas.height = px;
@@ -183,6 +289,8 @@ function createOpenSource(index, opts) {
       g.computeBoundingSphere();
       const m = new C.Lambert({ map: tex });
       m.name = 'world-open-ground';
+      // The water is cut out of the ground.
+      if (wet) m.alphaTest = 0.5;
       m.polygonOffset = true;
       m.polygonOffsetFactor = 1;
       m.polygonOffsetUnits = 4;
@@ -190,8 +298,7 @@ function createOpenSource(index, opts) {
       mesh.name = 'world-open-ground-' + tile.id;
       mesh.receiveShadow = true;
       st.groundTextures += 1;
-      st.groundMs += (typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) - t0;
-      return {
+      const ground = {
         mesh,
         geometry: g,
         dispose() {
@@ -203,6 +310,12 @@ function createOpenSource(index, opts) {
           }
         },
       };
+      const list = [ground];
+      if (wet) list.push(waterMesh(sc, tile, y, ox, oz));
+      const works = worksMesh(sc, layer, tile, heightAt, ox, oz);
+      if (works) list.push(works);
+      st.groundMs += (typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) - t0;
+      return list.length === 1 ? ground : list;
     },
 
     gapAt: () => false,
@@ -234,6 +347,10 @@ function createOpenSource(index, opts) {
         horizon: st.horizon,
         groundTextures: st.groundTextures,
         groundMs: Math.round(st.groundMs * 10) / 10,
+        water: st.water,
+        waterLive: waters.size,
+        seaMaterial: st.seaMaterial,
+        works: st.works,
         violations: 0,
       };
     },
@@ -249,13 +366,23 @@ function createOpenSource(index, opts) {
         }
         horizon = null;
       }
+      waters.clear();
+      if (waterFallback) {
+        try {
+          waterFallback.dispose();
+        } catch (_e) {
+          /* disposed anyway */
+        }
+        waterFallback = null;
+      }
     },
   };
 }
 
 /**
  * Paint tile `tile`'s land use on a px x px canvas (row 0 at z0): the base
- * colour, then the zones that reach into it, largest first, water last.
+ * colour, then the zones that reach into it, largest first, water last (cut
+ * out: transparent).
  */
 function scOpenPaintGround(ctx, tile, px) {
   const T = OW_LIMITS.tile;
@@ -268,6 +395,8 @@ function scOpenPaintGround(ctx, tile, px) {
   for (const z of zones) {
     const colour = Object.prototype.hasOwnProperty.call(OW_GROUND, z.kind) ? OW_GROUND[z.kind] : OW_GROUND.other;
     ctx.fillStyle = colour;
+    // Water: cut out of the ground (the water quad lies below it).
+    ctx.globalCompositeOperation = z.kind === 'water' ? 'destination-out' : 'source-over';
     ctx.beginPath();
     for (const ring of [z.outer].concat(z.holes)) {
       for (let i = 0; i + 1 < ring.length; i += 2) {
@@ -278,5 +407,6 @@ function scOpenPaintGround(ctx, tile, px) {
     }
     ctx.fill('evenodd');
   }
+  ctx.globalCompositeOperation = 'source-over';
   ctx.setTransform(1, 0, 0, 1, 0, 0);
 }

@@ -209,7 +209,7 @@ modules, no dependencies, no I/O. `scripts/build-world.js` also bundles
 `hwkit.js`, `synth/rng.js`, `synth/profile.js`, `synth/highway.js`,
 `synth/suburban.js`, `synth/urban.js`, `corridor/steer.js`, `pack/hash.js`,
 `pack/pack.js`, `chain/draft.js`, `projection.js`, `mapkit/plan.js`,
-`mapkit/mesh.js`, `suburb/plan.js`, `urban/plan.js` and `open/tiles.js` into `world.js`, in one scope with
+`mapkit/mesh.js`, `suburb/plan.js`, `urban/plan.js`, `open/tiles.js` and `water/carve.js` into `world.js`, in one scope with
 `src/world/`, so keep those files free of imports (except of each other:
 `pack/pack.js` and `chain/draft.js` import `pack/hash.js`, `suburb/plan.js` imports
 `mapkit/plan.js`, `synth/rng.js` and `pack/hash.js`, `synth/urban.js` imports
@@ -222,7 +222,7 @@ their top-level names distinct
 `SC_SUBURB_` / `scSuburb`, `source-open.js` `SC_OPEN_` / `scOpen`; `hwkit.js` uses `HK_` / `hk`; `synth/suburban.js`
 uses `SU_` / `su`; `suburb/plan.js` uses `SB_` / `sb`; `synth/urban.js` uses
 `UR_` / `ur`; `urban/plan.js` uses `UB_` / `ub`; `pack/` uses `pk` /
-`PK_`; `chain/draft.js` uses `DR_` / `dr`; `mapkit/` uses `MK_` / `mk`; `open/tiles.js` uses `OW_` / `ow`; `src/world/loader.js` uses `LD_` / `ld`). The API side
+`PK_`; `chain/draft.js` uses `DR_` / `dr`; `mapkit/` uses `MK_` / `mk`; `open/tiles.js` uses `OW_` / `ow`; `water/carve.js` uses `WC_` / `wc`; `src/world/loader.js` uses `LD_` / `ld`). The API side
 (`world.*` config keys, `PromptDrive.world.*`, world events) delegates to the
 facade: validation lives in `src/world/registry.js` (`WorldRoads.check`), not
 in `src/api/`. `stamps.js` reproduces the engine's `laneSync` /
@@ -274,7 +274,8 @@ it also opens the open world (`./?world=open:<pack>`), on a start picked
 on the map and snapped to a street with `owSnapPose` (`&openStart=x,z,h`).
 
 **Open worlds** (WP20 spike, worlds-plan Appendix X; WP21 open core,
-Appendix Y; WP22 walls, Appendix Z; WP23-WP26 planned):
+Appendix Y; WP22 walls, Appendix Z; WP23 water and bridges,
+Appendix AA; WP24-WP26 planned):
 `open:<pack>` (`?world=open:ingolstadt-01@2026.12`) drives every street of a
 world pack instead of one route. Only packs pinned in `WORLD_OPEN_PACKS`
 (`src/world/registry.js`, by the pack id) load; `test/world/open.test.js`
@@ -284,8 +285,8 @@ dummy 25 km west of the town (`WORLD_OPEN_DUMMY`, the world's `pose0`),
 which `source-open.js` hides (road, near and far grids, roadside, vegetation
 and sea; not the weather). `loader.js` `loadOpenWorld` fetches and checks
 the pack only, failing closed like a map, while `_defer` holds `generate()`.
-`packages/world-plan/src/open/tiles.js` is pure: `owIndex` (streets but
-tunnels, buildings, zones, an 8 m segment grid, the town box, junction pads
+`packages/world-plan/src/open/tiles.js` is pure: `owIndex` (streets,
+tunnels included, buildings, zones, an 8 m segment grid, the town box, junction pads
 and sidewalks), `owTile` (250 m tiles: ribbon pieces by segment midpoint,
 buildings by centroid, pads and walks, the zones reaching in; every segment
 and building in exactly one tile), `owWanted`, `owGround`, `owLocate`,
@@ -322,7 +323,21 @@ wall from the first `wd` it sees. So a wall new to a wheel is always
 handed over on the allowed side, and a wheel held beyond it gets the wall
 under a second id (`+10000000`). A start pose in a building or outside
 the town moves to the nearest clear street (`open().start.moved`).
-Bump `OPEN_VERSION` (now 3) and the counts
+**Water and bridges** (WP23): water zones lie `OW_LIMITS.waterDepth`
+(2.5 m) below the ground behind quay walls, and their shores are walls
+(`OW_WATER_WALL` less the zone's index) except on a bridge's span. A
+`bridge=true` street's stretch over water (`owWaterWorks`) gets a deck,
+piers and a parapet either side: a one-sided thin wall (`OW_THIN_WALL`
+less its index), none where it would stand on another bridge's
+carriageway. Tunnels are drivable streets with a portal frame (drawn
+only). `owTile` gives `tile.water` (`wet`, quays, decks, piers, portals)
+and a `rail` record; `mkWaterWorksArrays` (`mapkit/mesh.js`) draws the
+works, and `source-open.js` cuts the water out of a wet tile's ground
+(alpha-tested), lays a water quad in the engine's sea material (taken
+from the hidden `world.scene.sea`, as the lifted copy of
+`scenery/water.js`) and keeps the horizon from writing
+depth. `ground()` may return a list of meshes.
+Bump `OPEN_VERSION` (now 4) and the counts
 pinned in `packages/world-plan/test/open.test.js` when they give other
 content for the same pack. `ScMapLayer` streams a tile source (`src.tiles`) in its own
 order with `keep(c)`, a per-tile origin, a ground item (a third mesh with a
@@ -350,7 +365,7 @@ telemetry `road`, `info().open` and `health()` on a failed pack. The
 engine's heightmap cache threw once it overflowed without ever visiting
 cell (0, 0), which only a road far from the origin does. It adds the missing
 access record and is a no-op wherever the engine did not throw before.
-Known gaps (WP23+): water is painted flat ground, there is no autopilot or traffic, and content
+Known gaps (WP24+): tunnels have no roof, there is no autopilot or traffic, and content
 and the nav and map apps still follow the dummy road.
 
 **Map scenery** (WP16, worlds-plan Appendix S): a map world's buildings, side
@@ -374,6 +389,24 @@ of every return and square piece with no hole and no overlap): bump
 `MK_PLAN_VERSION` (now 3) and update those counts,
 and the bundle check in `test/world/map.test.js`, when the plan's output
 changes. Map worlds use the `flat` terrain profile.
+
+**Map water** (WP23 route half, worlds-plan AA.6): `adoptMap` builds a
+carve of the pack's water zones (`packages/world-plan/src/water/carve.js`,
+`WC_` / `wc`, pure: a sparse 2 m raster of signed shore distances, clipped
+1.5 km round the pack, `WORLD_CARVE_REACH`). The `WR_carve` seam wraps the
+S4 heightmap only when `WorldRoads._carveOn()` is true (a map world):
+`getXZ` subtracts `_carve(x, z)` for two-argument (terrain) calls only. The
+road's midline calls pass a third argument and keep the road's height,
+so never route a terrain call through three arguments or a road call
+through two. `WR_stamp` marks a node on a `bridge=true` edge over carved
+ground `node.bridge` + `node.wrDeck` (`_bridge`); the two `WorldRoads
+bridge deck` patches let the terrain stay below the road there.
+`scenery/water.js` (`ScWaterLayer`, `SC_` / `sc`) draws 50 m squares at
+the water line in a lifted copy of the engine's sea material
+(`scLiftedSea`). They are squares, not one big quad, because the engine
+fogs by vertex. The carve changes no file and no pin; bump `WC_VERSION`
+and the stats pinned in `packages/world-plan/test/carve.test.js` when its
+output changes.
 
 **OSM import and world packs** (WP12, worlds-plan Appendix O) are Node-only so
 far, in `packages/world-plan/src/`: `osm/` (Overpass query, parse, tag rules

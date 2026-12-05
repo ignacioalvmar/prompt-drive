@@ -3614,6 +3614,37 @@
     } catch (wrErr) {}
     return topo;
   };
+  // Water carved into a map world's terrain (WP23, worlds-plan AA.6): the
+  // heightmap answers its height less WorldRoads._carve(x, z) to the
+  // terrain's own calls, which pass two arguments. The road's midline calls
+  // pass a third (midlineDepth), so the road, the feelers and the car's start
+  // keep their height. Only a world that says it may carve (a map world) is
+  // wrapped; the carve itself is 0 until its map has loaded.
+  const WR_carve = hm => {
+    if (!WR_on() || !hm) return;
+    try {
+      const wr = WR_get();
+      if (!(wr._carveOn && wr._carveOn() === true && typeof wr._carve === "function")) return;
+      const carve = wr._carve;
+      const depth = (x, z) => {
+        try {
+          const d = carve(x, z);
+          return d > 0 ? d : 0;
+        } catch (wrErr) {
+          return 0;
+        }
+      };
+      const getXZ = hm.getXZ;
+      const getXZLayer = hm.getXZLayer;
+      hm.getXZ = function (e, t, i) {
+        const h = getXZ.call(this, e, t, i);
+        return arguments.length >= 3 ? h : h - depth(e, t);
+      };
+      hm.getXZLayer = function (e, t, i) {
+        return getXZLayer.call(this, e, t, i) - depth(e, t);
+      };
+    } catch (wrErr) {}
+  };
   // Lane stamps (seam S3). True when the world stamps every node's lanes
   // itself, so a LaneRoads change must leave the road alone. Constant for a
   // session.
@@ -3697,6 +3728,16 @@
     if (!WR_on()) return;
     try {
       WR_stampLanes(WR_get(), node);
+    } catch (wrErr) {}
+    try {
+      // A map world's bridge over water (WP23): the engine's bridge (deck
+      // sides, supports, no roadside signs) over ground the terrain does
+      // not hold at road level (wrDeck, patch "WorldRoads bridge deck").
+      const wr = WR_get();
+      if (wr._bridge && wr._bridge(node) === true) {
+        node.bridge = true;
+        node.wrDeck = true;
+      }
     } catch (wrErr) {}
     if (!WR_decoC()) return;
     try {
@@ -4471,7 +4512,9 @@
       i.ga = 1 - i.ga * i.ga;
       ai.rm = 4 + Math.min(0.75, Math.max(0.4, i.ga)) * 16;
       if (i.d < i.w + ai.rm) {
-        if (i.d < i.w && !i.n.bridge) {
+        if (i.n.wrDeck) {
+          ai.lh = Math.min(this.getHeight(e, t), i.y);
+        } else if (i.d < i.w && !i.n.bridge) {
           ai.lh = i.y;
         } else {
           ai.lt = Math.max(0, Math.min(1, (i.d - i.w) * 2 / ai.rm));
@@ -4499,7 +4542,9 @@
       i.ga = 1 - i.ga * i.ga;
       ai.rm = 4 + Math.min(0.75, Math.max(0.4, i.ga)) * 16;
       if (i.d < i.w + ai.rm) {
-        if (i.d < i.w && !i.n.bridge) {
+        if (i.n.wrDeck) {
+          n = Math.min(s(e, t), i.y);
+        } else if (i.d < i.w && !i.n.bridge) {
           n = i.y;
         } else {
           let a = Math.max(0, Math.min(1, (i.d - i.w) * 2 / ai.rm));
@@ -11645,6 +11690,7 @@
       delete this.heightmap;
       const wrTerrain = WR_terrain(Vs.topography[s]);
       this.heightmap = new wi(e, wrTerrain.heightmap);
+      WR_carve(this.heightmap);
       bt(wrTerrain.smoothWindow);
       Vt(wrTerrain.roadWidth);
       if (!Hs) {

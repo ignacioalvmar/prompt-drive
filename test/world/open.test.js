@@ -597,7 +597,28 @@ test('walls: a wheel near a building or the town edge gets the engine\'s wall fi
   const hit = WR._openWall(free.x, free.z, o4, free.x, free.z, free.h, wheels);
   assert.equal(o4.wSolid, hit);
   assert.ok(host(WR.open()).walls.reports >= 3);
-  assert.deepEqual(host(WR.open()).walls.open, { kind: 36, street: 40 });
+  assert.deepEqual(host(WR.open()).walls.open, { kind: 36, street: 50 });
+  // WP23: the Danube's shore is a wall too (off the bridges' spans).
+  const danube = ix.zones.find((z) => z.id === 'r2535285');
+  let wet = null;
+  for (let i = 0; i + 3 < danube.outer.length && !wet; i += 2) {
+    const mx = (danube.outer[i] + danube.outer[i + 2]) / 2;
+    const mz = (danube.outer[i + 1] + danube.outer[i + 3]) / 2;
+    for (const [dx, dz] of [[1.5, 0], [-1.5, 0], [0, 1.5], [0, -1.5]]) {
+      const w = T.owWall(ix, mx + dx, mz + dz);
+      if (w && w.water === danube.i && w.d < -1) {
+        wet = { x: mx + dx, z: mz + dz, w };
+        break;
+      }
+    }
+  }
+  assert.ok(wet, 'a point in the Danube by its shore');
+  const o5 = {};
+  assert.equal(WR._openWall(wet.x, wet.z, o5, wet.x, wet.z, 0, wheels), true);
+  assert.equal(o5.wi, T.OW_WATER_WALL - danube.i);
+  assert.equal(o5.wSolid, true);
+  assert.ok(host(WR.open()).walls.water >= 1);
+  assert.deepEqual(host(WR.open()).water, ix.stats.waterWorks);
 });
 
 test('a start in a building or outside the town moves to the nearest street where a car may stand', async () => {
