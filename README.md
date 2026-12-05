@@ -239,6 +239,12 @@ road with the ego vehicle. Design + engine integration map:
   scrape audio plays and the **driving-metrics collision counter records it**),
   pushes the vehicle, and marks it as a stopped hazard other traffic queues
   behind. Traffic vehicles clamp to the roadside barriers when shoved.
+- **Open worlds** — on `?world=open:…` the traffic drives the town's whole
+  street network: each vehicle picks its own turns, keeps its lane, follows
+  the vehicle ahead and takes junctions by street class, then turns across
+  oncoming traffic yield, then from the right. The autopilot follows and
+  yields too. Vehicles appear out of view or behind buildings and are
+  recycled 450 m away ([`worlds-plan.md`](worlds-plan.md) Appendix AD).
 - **Stopped-vehicle event** — spawn a stationary vehicle at a given distance
   ahead in a chosen lane, live: settings panel row, `RoadTraffic.spawnStopped(
   { distance, lane })`, or `PromptDrive.traffic.spawnStopped(...)` over any API

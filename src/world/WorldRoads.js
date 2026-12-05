@@ -285,7 +285,14 @@
  *                     car at (x, z), heading h, speed v steers to and how fast
  *                     it may go, { x, z, speed, d }, { reset: true } when the
  *                     car is lost or stuck, or null (brake) before the pack
- *                     is ready or with no street near
+ *                     is ready or with no street near; it drives no faster
+ *                     than the network traffic's cap (WP25: follow, yield)
+ *   _openTraffic      the network traffic's toolkit for RoadTraffic's
+ *                     network manager (WP25, Appendix AD): ready(),
+ *                     failed(), create(seed), step(dt, ego), spawnPoint,
+ *                     add, remove, eventPose(x, z, h, distance, lane),
+ *                     occluded(x0, z0, x1, z1), state(), sim(), limits,
+ *                     version
  */
 
 import { terrainProfile } from '../../packages/world-plan/src/terrain.js';
@@ -305,6 +312,7 @@ import { WORLD_DRAFT_KEY, decodeWorldDraft } from '../../packages/world-plan/src
 import { OPEN_VERSION, OW_LIMITS, OW_EDGE_WALL, owIndex, owGround, owNearest, owLocate, owStartPose, owSnapPose, owInside, owWall, owDividerRatio } from '../../packages/world-plan/src/open/tiles.js';
 import { OPEN_DRIVE_VERSION, OD_LIMITS, odCreate, odDriver, odStep, odPlace, odRoute, odCurrentArc, odFollow } from '../../packages/world-plan/src/open/drive.js';
 import { OPEN_PLACES_VERSION, opPlace, opId, opCarAt, opSearch, opReach, opPath, opLine } from '../../packages/world-plan/src/open/places.js';
+import { OPEN_TRAFFIC_VERSION, OT_LIMITS, otCreate, otAdd, otRemove, otStep, otSpawnPoint, otEventPose, otState } from '../../packages/world-plan/src/open/traffic.js';
 import { createProjection } from '../../packages/world-plan/src/projection.js';
 import { WC_LIMITS, wcBuild, wcDepth } from '../../packages/world-plan/src/water/carve.js';
 
@@ -1081,6 +1089,9 @@ const worldOpen = worldActive.open
     driveCtx: null,
     driveMs: null,
     drive: null,
+    // The network traffic (WP25): its simulation, made by RoadTraffic's
+    // network manager, and when it last stepped.
+    traffic: null,
   }
   : null;
 
@@ -1354,14 +1365,20 @@ function openDrive(x, z, h, v, dt) {
   }
   D.lostS = t.d > OPEN_DRIVE_LOST ? D.lostS + sec : 0;
   if (D.lostS > OPEN_DRIVE_LOST_S) return reset('lost');
-  D.stuckS = v < 0.3 && t.speed > 1 ? D.stuckS + sec : 0;
+  // The traffic's cap (WP25): follow the vehicle ahead, yield at a junction.
+  // Waiting behind one is not being stuck.
+  let speed = t.speed;
+  const cap = openTrafficCap();
+  if (cap && cap.speed < speed) speed = Math.max(0, cap.speed);
+  D.cap = cap && cap.speed < t.speed ? cap.why : null;
+  D.stuckS = v < 0.3 && speed > 1 ? D.stuckS + sec : 0;
   if (D.stuckS > OPEN_DRIVE_STUCK_S) return reset('stuck');
   if (t.done && !D.routeDone) {
     D.routeDone = true;
     const r = D.drv.route;
     emitWorld('driveEnd', { world: worldActive.id, length: r ? Math.round(r.length) : null, x: openRound(x), z: openRound(z), edge: worldOpen.loc ? worldOpen.loc.edge : null, name: worldOpen.loc ? worldOpen.loc.name : null });
   }
-  return { x: t.x, z: t.z, speed: t.speed, d: t.d };
+  return { x: t.x, z: t.z, speed, d: t.d };
 }
 
 /** The autopilot's state for open().drive. */
@@ -1383,6 +1400,7 @@ function describeOpenDrive() {
     seed: drv ? drv.seed : worldOpen.name,
     street: st ? { edge: st.id, name: st.name, cls: st.cls, core: !!ctx.core[arc] } : null,
     target: t ? { speed: openRound(t.speed), d: openRound(t.d) } : null,
+    cap: D && D.cap ? D.cap : null,
     route: r ? { length: Math.round(r.length), arcs: r.arcs.length, left: t && t.left != null ? Math.round(t.left) : null, done: D.routeDone } : null,
     resets: D ? D.resetLog.slice() : [],
     stats: S ? Object.assign({}, S, { seconds: Math.round(S.seconds * 10) / 10, metres: Math.round(S.metres), latMax: openRound(S.latMax), stepMsMax: openRound(S.stepMsMax, 1000) }) : null,
@@ -1558,6 +1576,93 @@ function openPath(ids, options) {
   return { ok: true, value: { length: Math.round(length * 10) / 10, legs, line: line.map((v) => Math.round(v * 100) / 100), arcs: arcs.length, drive: follow } };
 }
 
+/** How long the traffic's cap holds after its last step (ms): a stalled traffic never holds the car. */
+const OPEN_TRAFFIC_STALE_MS = 500;
+
+/** The traffic's speed cap on the autopilot, { speed, why, lead }, or null. */
+function openTrafficCap() {
+  const T = worldOpen && worldOpen.traffic;
+  if (!T || Date.now() - T.lastT > OPEN_TRAFFIC_STALE_MS) return null;
+  return T.sim.ego.cap;
+}
+
+/** The autopilot's driver while it drives (its line is the ego's path), else null. */
+function openTrafficDriver() {
+  const D = worldOpen && worldOpen.drive;
+  return D && D.lastT && Date.now() - D.lastT < 500 && D.drv.line ? D.drv : null;
+}
+
+/** The traffic's simulation on this pack, made once (seeded), or null until the pack is ready. */
+function openTrafficCreate(seed) {
+  if (!worldOpen || worldOpen.state !== 'ready' || !worldOpen.driveCtx) return null;
+  if (!worldOpen.traffic) worldOpen.traffic = { sim: otCreate(worldOpen.driveCtx, String(seed)), lastT: 0 };
+  return worldOpen.traffic.sim;
+}
+
+/**
+ * One traffic frame: the ego { x, z, h, v, length, width, cOff } (its rear
+ * axle's position, as Ae.position) rides the autopilot's line while it
+ * drives, else a ray ahead. Returns the fresh contacts.
+ */
+function openTrafficStep(dt, ego) {
+  const T = worldOpen && worldOpen.traffic;
+  if (!T) return [];
+  const e = ego ? Object.assign({}, ego, { drv: openTrafficDriver() }) : null;
+  const out = otStep(T.sim, dt, e);
+  T.lastT = Date.now();
+  return out;
+}
+
+/**
+ * Where a stopped-vehicle event stands, `distance` metres ahead of a car at
+ * (x, z, h) in lane `lane` (1 its own, outer lane, 2 ... further in, -1 ...
+ * the oncoming lanes): on the autopilot's line while it drives, else on the
+ * line a fresh driver plans from the car.
+ */
+function openTrafficEventPose(x, z, h, distance, lane) {
+  const T = worldOpen && worldOpen.traffic;
+  if (!T) return { ok: false, error: 'engine_rejected', message: 'the open world is still loading its pack' };
+  let drv = openTrafficDriver();
+  if (!drv) {
+    drv = odDriver(worldOpen.driveCtx, worldOpen.name + ':event');
+    drv.ahead = Math.max(OD_LIMITS.ahead, distance + 40);
+    if (!odPlace(drv, x, z, h) || !odStep(drv, x, z, h, 0)) return { ok: false, error: 'bad_value', message: 'the car is not on a street' };
+  }
+  return otEventPose(T.sim, drv.line, drv.chain, drv.at, distance, lane);
+}
+
+/**
+ * Whether a solid building stands between (x0, z0) (the camera) and (x1,
+ * z1): the sight line, from 10 m past the one to 10 m short of the other,
+ * passes 0.5 m or more inside one, sampled every 3 m. A traffic vehicle may
+ * appear where the camera looks if a building hides it.
+ */
+function openOccluded(x0, z0, x1, z1) {
+  const ix = worldOpen && worldOpen.index;
+  if (!ix || !finiteArgs(x0, z0, x1, z1)) return false;
+  const dx = x1 - x0;
+  const dz = z1 - z0;
+  const len = Math.hypot(dx, dz);
+  for (let s = 10; s < len - 10; s += 3) {
+    const w = owWall(ix, x0 + (dx * s) / len, z0 + (dz * s) / len);
+    if (w && w.building >= 0 && w.id > 0 && w.d < -0.5) return true;
+  }
+  return false;
+}
+
+/** The network traffic for open().traffic. */
+function describeOpenTraffic() {
+  const T = worldOpen.traffic;
+  if (!T) return null;
+  return {
+    version: OPEN_TRAFFIC_VERSION,
+    seed: T.sim.seed,
+    vehicles: T.sim.vehicles.length,
+    cap: T.sim.ego.cap ? Object.assign({}, T.sim.ego.cap) : null,
+    stats: Object.assign({}, T.sim.stats),
+  };
+}
+
 function describeOpen() {
   if (!worldOpen) return null;
   const ix = worldOpen.index;
@@ -1583,6 +1688,7 @@ function describeOpen() {
     car: describeOpenCar(),
     locateMs: openRound(worldOpen.locateMs, 1000),
     drive: describeOpenDrive(),
+    traffic: describeOpenTraffic(),
     places: OPEN_PLACES_VERSION,
     error: worldOpen.error ? Object.assign({}, worldOpen.error) : null,
   };
@@ -2214,6 +2320,21 @@ const WorldRoads = {
     return { dist: openOdometer(), wrongWay: worldOpen.wrongWay };
   },
   _openDrive: (x, z, h, v, dt) => openDrive(x, z, h, v, dt),
+  _openTraffic: {
+    version: OPEN_TRAFFIC_VERSION,
+    limits: OT_LIMITS,
+    ready: () => !!(worldOpen && worldOpen.state === 'ready' && worldOpen.driveCtx),
+    failed: () => (worldOpen && worldOpen.state === 'failed' ? Object.assign({}, worldOpen.error) : null),
+    create: (seed) => openTrafficCreate(seed),
+    step: (dt, ego) => openTrafficStep(dt, ego),
+    spawnPoint: (ego, hidden, oncoming) => (worldOpen && worldOpen.traffic ? otSpawnPoint(worldOpen.traffic.sim, ego, hidden, oncoming) : null),
+    add: (o) => (worldOpen && worldOpen.traffic ? otAdd(worldOpen.traffic.sim, o) : null),
+    remove: (id) => (worldOpen && worldOpen.traffic ? otRemove(worldOpen.traffic.sim, id) : false),
+    eventPose: (x, z, h, distance, lane) => openTrafficEventPose(x, z, h, distance, lane),
+    occluded: (x0, z0, x1, z1) => openOccluded(x0, z0, x1, z1),
+    state: () => (worldOpen && worldOpen.traffic ? otState(worldOpen.traffic.sim) : []),
+    sim: () => (worldOpen && worldOpen.traffic ? worldOpen.traffic.sim : null),
+  },
   _openLane() {
     const l = worldOpen && worldOpen.loc;
     if (!l || l.laneOffset === null || !(l.d < OW_LIMITS.reach)) return null;

@@ -4376,7 +4376,7 @@
   let trafficAttached = false;
   const trafficTick = (dt, controller) => {
     try {
-      if (typeof window === "undefined" || !window.RoadTraffic || WR_openC()) return;
+      if (typeof window === "undefined" || !window.RoadTraffic) return;
       if (!trafficAttached) {
         if (!si.vehicleNode || !controller) return; // world not live yet
         trafficAttached = true;

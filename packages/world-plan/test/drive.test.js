@@ -77,7 +77,7 @@ function drive(drv, pose, seconds, untilDone) {
 }
 
 test('the core: a strongly connected network of the town\'s through streets', () => {
-  assert.equal(OPEN_DRIVE_VERSION, 2);
+  assert.equal(OPEN_DRIVE_VERSION, 3);
   const { arcs, coreArcs, coreKm } = CTX.stats;
   assert.ok(arcs > 2000, 'arcs ' + arcs);
   assert.ok(coreArcs > 1000 && coreArcs < arcs, 'core arcs ' + coreArcs);

@@ -462,6 +462,59 @@ test('PromptDrive reports an open world whose pack failed its check', async () =
   assert.equal(host(page.PD.world.info()).value.open.error.code, 'fetch_failed');
 });
 
+test('network traffic (WP25): the autopilot follows a vehicle on its line, and a failed pack has no traffic', async () => {
+  const page = load();
+  const o = await settle(page.WR);
+  assert.equal(o.state, 'ready');
+  const K = page.WR._openTraffic;
+  assert.equal(K.ready(), true);
+  assert.equal(K.failed(), null);
+  assert.equal(K.sim(), null, 'made by the traffic manager, not at load');
+  const sim = K.create('test');
+  assert.ok(sim);
+  assert.equal(K.create('other'), sim, 'one simulation per page');
+  const s = o.start;
+  // The autopilot plans its line; with no traffic ahead it is not capped.
+  const t0 = page.WR._openDrive(s.x, s.z, s.h, 0, 1 / 60);
+  assert.ok(t0 && t0.speed > 3, 'free speed ' + (t0 && t0.speed));
+  const ego = { x: s.x, z: s.z, h: s.h, v: 0, length: 4.2, width: 1.8, cOff: 1.4 };
+  K.step(1 / 60, ego);
+  assert.equal(sim.ego.cap, null);
+  // A stopped vehicle 12 m ahead on the autopilot's own line.
+  const p = K.eventPose(s.x, s.z, s.h, 12, 1);
+  assert.equal(p.ok, true, p.message);
+  const v = K.add({ x: p.x, z: p.z, h: p.h, stopped: true });
+  assert.ok(v);
+  K.step(1 / 60, ego);
+  assert.equal(sim.ego.cap && sim.ego.cap.why, 'follow');
+  assert.equal(sim.ego.cap.lead, v.id);
+  const t1 = page.WR._openDrive(s.x, s.z, s.h, 0, 1 / 60);
+  assert.ok(t1.speed < t0.speed, 'capped: ' + t1.speed + ' < ' + t0.speed);
+  assert.equal(host(page.WR.open()).drive.cap, 'follow');
+  assert.equal(host(page.WR.open()).traffic.vehicles, 1);
+  assert.deepEqual(host(K.state()).map((q) => [q.id, q.mode]), [[v.id, 'stopped']]);
+  // A lane the street does not have.
+  assert.equal(K.eventPose(s.x, s.z, s.h, 30, 9).ok, false);
+  assert.equal(K.remove(v.id), true);
+  K.step(1 / 60, ego);
+  assert.equal(sim.ego.cap, null);
+
+  // A failed pack: no simulation, the failure named.
+  const bad = load({ fetch: repoFetch({ 'areas.json': { status: 404 } }) });
+  await settle(bad.WR);
+  const KB = bad.WR._openTraffic;
+  assert.equal(KB.ready(), false);
+  assert.equal(KB.failed().code, 'fetch_failed');
+  assert.equal(KB.create('test'), null);
+  assert.deepEqual(host(KB.state()), []);
+  assert.equal(KB.eventPose(0, 0, 0, 100, 1).ok, false);
+  // Not an open world: no traffic on the network.
+  const rural = load({ search: '?world=rural', fetch: () => new Promise(() => {}) });
+  assert.equal(rural.WR._openTraffic.ready(), false);
+  assert.equal(rural.WR._openTraffic.failed(), null);
+  assert.equal(rural.WR._openTraffic.create('test'), null);
+});
+
 test('the rural road and map worlds are not open worlds', () => {
   for (const search of ['', '?world=rural', '?map=' + PACK, '?world=urban', '?world=highway']) {
     const { WR } = load({ search, fetch: () => new Promise(() => {}) });

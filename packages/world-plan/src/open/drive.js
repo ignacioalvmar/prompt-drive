@@ -41,7 +41,7 @@ import { createSynthRng } from '../synth/rng.js';
 import { owLanes, owInside, owNearest, owWall } from './tiles.js';
 
 /** Bump when the drive (core, choices, line or speeds) changes for the same pack, seed and start. */
-export const OPEN_DRIVE_VERSION = 2;
+export const OPEN_DRIVE_VERSION = 3;
 
 export const OD_LIMITS = Object.freeze({
   // Planned lateral acceleration in a curve (m/s²); the acceptance bound is 3.
@@ -99,6 +99,11 @@ export const OD_LIMITS = Object.freeze({
   bodyFront: 4,
   wallShiftMax: 1.4,
   wallRamp: 0.12,
+  // On a two-way street the line (a joint's easing, a wall's push) comes
+  // only so near the divider between the two directions that the body
+  // stays this far on its own side (m): oncoming traffic keeps its lane
+  // (WP25, Appendix AD).
+  centreClear: 0.05,
 });
 
 /** Street classes the drive goes through. */
@@ -267,9 +272,13 @@ function odVmax(ctx, i) {
  * A driver on `ctx`: its seeded draws, the arcs it has planned (`chain`) and
  * the line over them. `seed` names the drive (any string).
  */
-export function odDriver(ctx, seed) {
+export function odDriver(ctx, seed, lane) {
   return {
     ctx,
+    // The lane the driver keeps (0 the outer one, at most the arc's last).
+    lane: lane > 0 ? Math.floor(lane) : 0,
+    // Metres planned ahead (0: OD_LIMITS.ahead).
+    ahead: 0,
     seed: String(seed == null ? 'open-drive' : seed),
     rng: createSynthRng(String(seed == null ? 'open-drive' : seed), 'open-drive-v' + OPEN_DRIVE_VERSION),
     chain: [],
@@ -352,10 +361,36 @@ function odNextArc(drv, i) {
   return opts[opts.length - 1];
 }
 
-/** Arc i's outer-lane offset (m, + to the driver's right of its centre line). */
-function odLaneC(ctx, i) {
+/** Arc i's offset of lane `lane` (0 the outer one, clamped to its lanes; m, + to the driver's right of its centre line). */
+function odLaneC(ctx, i, lane) {
   const ln = owLanes(ctx.streetOf[i], ctx.graph.arcs[i].dir, ctx.hand);
-  return ln.centres.length ? ln.centres[0] : 0;
+  if (!ln.centres.length) return 0;
+  return ln.centres[Math.min(ln.centres.length - 1, lane > 0 ? lane : 0)];
+}
+
+/** Whether arc i's street carries traffic both ways (its reverse is a lane too). */
+function odTwoWay(ctx, i) {
+  const s = ctx.streetOf[i];
+  return !!s && s.lanesF > 0 && s.lanesB > 0;
+}
+
+/**
+ * On a two-way street, the least offset the line may take on arc i so the
+ * body stays OD_LIMITS.centreClear on its own side of the divider (the
+ * line between the two directions' lanes, which lies off the centre line
+ * where the street has more lanes one way): measured toward the driver's
+ * right in right-hand traffic, toward the left in left-hand traffic (the
+ * side lane offsets take), never more than lane `lane`'s own offset. Null
+ * on a one-way street.
+ */
+function odLaneFloor(ctx, i, lane) {
+  if (!odTwoWay(ctx, i)) return null;
+  const s = ctx.streetOf[i];
+  const ln = owLanes(s, ctx.graph.arcs[i].dir, ctx.hand);
+  const side = ctx.hand < 0 ? 1 : -1;
+  const div = s.hw - ln.width * ln.mine;
+  const own = odLaneC(ctx, i, lane) * side;
+  return Math.min(own, div + OD_LIMITS.bodyHalf + OD_LIMITS.centreClear);
 }
 
 /**
@@ -364,7 +399,7 @@ function odLaneC(ctx, i) {
  * start / end, eased in from the lane's own over the OD_LIMITS.kerbTaper
  * metres next to that junction (where both apply, the smaller wins).
  */
-function odArcLine(ctx, i, cIn, cOut) {
+function odArcLine(ctx, i, cIn, cOut, lane) {
   const a = ctx.graph.arcs[i];
   const s = ctx.streetOf[i];
   const p = s.pts;
@@ -378,7 +413,7 @@ function odArcLine(ctx, i, cIn, cOut) {
     if (m && Math.hypot(x - pts[m - 2], z - pts[m - 1]) < 0.05) continue;
     pts.push(x, z);
   }
-  const c = odLaneC(ctx, i);
+  const c = odLaneC(ctx, i, lane);
   const m = pts.length / 2;
   const cs = new Float64Array(m).fill(c);
   if (cIn != null || cOut != null) {
@@ -397,6 +432,12 @@ function odArcLine(ctx, i, cIn, cOut) {
         if (Math.abs(w) < Math.abs(v)) v = w;
       }
       cs[k] = v;
+    }
+    // Never toward the oncoming lanes past the divider's clearance.
+    const lo = odLaneFloor(ctx, i, lane);
+    if (lo != null) {
+      const side = ctx.hand < 0 ? 1 : -1;
+      for (let k = 0; k < m; k++) if (cs[k] * side < lo) cs[k] = lo * side;
     }
   }
   return odOffset(pts, cs);
@@ -481,8 +522,8 @@ function odBuildLine(drv, stop) {
   // narrows or splits into carriageways), less on a turn toward the kerb
   // (right in right-hand traffic, left in left-hand; graph.turn is + right).
   const joint = (a, b) => {
-    const ca = odLaneC(ctx, a);
-    const cb = odLaneC(ctx, b);
+    const ca = odLaneC(ctx, a, drv.lane);
+    const cb = odLaneC(ctx, b, drv.lane);
     let c = Math.abs(ca) < Math.abs(cb) ? ca : cb;
     if (ctx.graph.turn(ctx.graph.arcs[a], ctx.graph.arcs[b]) * -ctx.hand > L.straight) c *= L.kerbTurn;
     return c;
@@ -490,13 +531,17 @@ function odBuildLine(drv, stop) {
   drv.chain.forEach((i, k) => {
     const cin = k > 0 ? joint(drv.chain[k - 1], i) : null;
     const cout = k + 1 < drv.chain.length ? joint(i, drv.chain[k + 1]) : null;
-    const p = odArcLine(ctx, i, cin, cout);
+    const p = odArcLine(ctx, i, cin, cout, drv.lane);
     let start = 0;
     if (X.length && p.length >= 4) {
       const m = X.length;
       const v = ctx.graph.vertices.get(ctx.graph.arcs[i].from);
       const q = m >= 2 ? odCross(X[m - 2], Z[m - 2], X[m - 1] - X[m - 2], Z[m - 1] - Z[m - 2], p[0], p[1], p[2] - p[0], p[3] - p[1]) : null;
-      if (q && Math.hypot(q[0] - v.x, q[1] - v.z) < 25) {
+      // The crossing joins them only if it lies ahead of the incoming
+      // segment's start and before the outgoing one's end; else the line
+      // would fold back on itself there.
+      const fwd = (q0, q1, ax, az, bx, bz) => (q0 - ax) * (bx - ax) + (q1 - az) * (bz - az) > 0;
+      if (q && Math.hypot(q[0] - v.x, q[1] - v.z) < 25 && fwd(q[0], q[1], X[m - 2], Z[m - 2], X[m - 1], Z[m - 1]) && fwd(q[0], q[1], p[2], p[3], p[0], p[1])) {
         X[m - 1] = q[0];
         Z[m - 1] = q[1];
       } else {
@@ -592,7 +637,15 @@ function odBuildLine(drv, stop) {
     dist += d;
   }
   const m = RX.length;
-  odWallShift(ctx.index, RX, RZ);
+  // How far each sample may move toward a two-way street's divider.
+  const cap = new Float64Array(m).fill(Infinity);
+  const side = ctx.hand < 0 ? 1 : -1;
+  for (let k = 0; k < m; k++) {
+    const i = drv.chain[RE[k]];
+    const lo = odLaneFloor(ctx, i, drv.lane);
+    if (lo != null) cap[k] = Math.max(0, odLaneC(ctx, i, drv.lane) * side - lo);
+  }
+  odWallShift(ctx.index, RX, RZ, cap, ctx.hand);
   // Curvature over ±curveSpan samples, peaked over ±curvePeak.
   const K = new Float64Array(m);
   const sp = L.curveSpan;
@@ -662,9 +715,11 @@ function odBuildLine(drv, stop) {
  * Each sample probes
  * owWall at the body's sides; the push it needs is spread over the samples
  * whose body reaches it (bodyBack behind, bodyFront ahead) and eased in and
- * out at wallRamp, at most wallShiftMax either way.
+ * out at wallRamp, at most wallShiftMax either way, and at most cap[k]
+ * toward the oncoming lanes, which lie to the driver's left in right-hand
+ * traffic (hand -1) and to the right in left-hand traffic.
  */
-function odWallShift(index, RX, RZ) {
+function odWallShift(index, RX, RZ, cap, hand) {
   const L = OD_LIMITS;
   const m = RX.length;
   if (m < 2 || !index) return;
@@ -713,7 +768,9 @@ function odWallShift(index, RX, RZ) {
     }
   }
   for (let k = 0; k < m; k++) {
-    const sh = Math.max(-L.wallShiftMax, Math.min(L.wallShiftMax, pos[k] - neg[k]));
+    let sh = Math.max(-L.wallShiftMax, Math.min(L.wallShiftMax, pos[k] - neg[k]));
+    // + moves right: toward the centre line in left-hand traffic.
+    if (cap && sh * (hand < 0 ? -1 : 1) > cap[k]) sh = cap[k] * (hand < 0 ? -1 : 1);
     if (sh === 0) continue;
     RX[k] += rx[k] * sh;
     RZ[k] += rz[k] * sh;
@@ -761,7 +818,7 @@ function odExtend(drv, x, z) {
   if (line && !changed) ahead = (line.n - 1 - drv.at) * L.step;
   else for (let k = cur; k < drv.chain.length; k++) ahead += ctx.graph.arcs[drv.chain[k]].len;
   let ended = drv.route ? drv.route.next >= drv.route.arcs.length : false;
-  while (ahead < L.ahead && !ended) {
+  while (ahead < (drv.ahead > 0 ? drv.ahead : L.ahead) && !ended) {
     const last = drv.chain[drv.chain.length - 1];
     const nx = odNextArc(drv, last);
     if (nx < 0) {

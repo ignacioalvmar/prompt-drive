@@ -1,6 +1,6 @@
 # Worlds plan — highway, suburban, urban and OpenStreetMap map worlds
 
-**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 (router and corridor) done on 2026-12-04, results in Appendix P. WP14 (Ingolstadt pack) done on 2026-12-04, results in Appendix Q. WP15 (map runtime) done on 2026-12-04, results in Appendix R. WP16 (map scenery, **Milestone B**) done on 2026-12-04, results in Appendix S. WP17 (content integration) done on 2026-12-04, results in Appendix T. WP18 (suburban) done on 2026-12-04, results in Appendix U. WP19 (urban, **Milestone C**) done on 2026-12-04, results in Appendix V. Every scheduled WP is done. After WP19: the world viewer and draft routes (2026-12-04), in Appendix W. WP20 (open-world spike: drive every street of a pack) done on 2026-12-05, results in Appendix X. WP21 (open core) done on 2026-12-05, results in Appendix Y. WP22 (edges and collisions) done on 2026-12-05, results in Appendix Z. WP23 (water and bridges) done on 2026-12-05 in both modes, results in Appendix AA. WP24 (network autopilot) done on 2026-12-05, results in Appendix AB. WP25's content half (content and the console apps on the open network) done on 2026-12-05, results in Appendix AC; WP25's traffic half and WP26 planned.
+**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 (router and corridor) done on 2026-12-04, results in Appendix P. WP14 (Ingolstadt pack) done on 2026-12-04, results in Appendix Q. WP15 (map runtime) done on 2026-12-04, results in Appendix R. WP16 (map scenery, **Milestone B**) done on 2026-12-04, results in Appendix S. WP17 (content integration) done on 2026-12-04, results in Appendix T. WP18 (suburban) done on 2026-12-04, results in Appendix U. WP19 (urban, **Milestone C**) done on 2026-12-04, results in Appendix V. Every scheduled WP is done. After WP19: the world viewer and draft routes (2026-12-04), in Appendix W. WP20 (open-world spike: drive every street of a pack) done on 2026-12-05, results in Appendix X. WP21 (open core) done on 2026-12-05, results in Appendix Y. WP22 (edges and collisions) done on 2026-12-05, results in Appendix Z. WP23 (water and bridges) done on 2026-12-05 in both modes, results in Appendix AA. WP24 (network autopilot) done on 2026-12-05, results in Appendix AB. WP25's content half (content and the console apps on the open network) done on 2026-12-05, results in Appendix AC. WP25's traffic half (traffic on the open network) done on 2026-12-05, results in Appendix AD. WP26 planned.
 **Audience:** AI coding agents implementing and verifying the work packages in §6. Every claim is anchored to a file (and line where load-bearing). `D` = `src-extracted/deobfuscated.js`. Verify anchors before patching — line numbers drift.
 
 Companion docs: [`AGENTS.md`](AGENTS.md) (build pipeline, extension pattern, engine symbol map), [`API.md`](API.md) (integration API), [`docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md`](docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md) (content packs; names `wgs84` / OSM as the future extension point).
@@ -447,7 +447,8 @@ Sizes are T-shirt sizes. Every WP ends with `npm run build`, the tests, and the 
 - **Depends on:** WP24, WP17.
 - **Acceptance:** as WP17 and the traffic acceptance of the rural road, on the network; a wrong world still fails closed.
 - **Scope agreed:** content first, then traffic, as two pushes. Junctions: class first, then priority to the right (from the left in left-hand worlds); left turners yield to oncoming traffic; a deadlock breaker lets one car go; no signals. The ego autopilot yields at junctions and follows (a `spawnStopped` vehicle is still not seen by it). Content places are edge positions (`<edge id>@<metres>`) with network distances, in a new content map pinned to the pack.
-- **As built (content half):** a content map of kind `open` (`ingolstadt-01-open@2026.12`) pinned to the pack id, derived from the pack (`world:open-content`, rebuilt by `world:check`): 1,686 edges and 954 slots. Places, network distances and paths are in `open/places.js`. The session's distances are metres by road, and `navigate_to` hands the way to the autopilot, which stops at the place (`odFollow`). The nav and map apps draw the pack's streets. Every content check passed in the browser, and a wrong world fails closed (AC.1). **Change from plan:** a WP24 bug in the line's chain entries at straight joints was fixed (`OPEN_DRIVE_VERSION` 2, AC.5). **Traffic is not built yet.**
+- **As built (content half):** a content map of kind `open` (`ingolstadt-01-open@2026.12`) pinned to the pack id, derived from the pack (`world:open-content`, rebuilt by `world:check`): 1,686 edges and 954 slots. Places, network distances and paths are in `open/places.js`. The session's distances are metres by road, and `navigate_to` hands the way to the autopilot, which stops at the place (`odFollow`). The nav and map apps draw the pack's streets. Every content check passed in the browser, and a wrong world fails closed (AC.1). **Change from plan:** a WP24 bug in the line's chain entries at straight joints was fixed (`OPEN_DRIVE_VERSION` 2, AC.5).
+- **As built (traffic half):** `open/traffic.js` (pure) simulates each vehicle as a driver of the network autopilot, with its own seeded turns and a lane of its own (AD.2). Vehicles follow along their own lines and take junctions by the agreed rules, with a queue rule and a deadlock breaker (AD.3). The traffic bundle's `NetTrafficManager` draws them, spawns them out of view or behind a building, and applies contacts to the ego (AD.4). The autopilot drives under the traffic's cap, following and yielding (AD.5). The drive takes a lane preference and keeps clear of the divider (`OPEN_DRIVE_VERSION` 3, AD.6). The rural acceptance held on the network, and a failed pack has no traffic (AD.1). **Change from plan:** the wall shift that might cross the centre line (AB.6) turned out to cross it only in turn fillets. It is now measured from the divider between the two directions and capped there, as is a joint's easing.
 
 ### WP26 — Scale — **M-L**
 
@@ -3303,10 +3304,10 @@ At the end of each arc, `odNextArc` draws the next arc from the core successors,
 
 **Known limits:**
 
-- **No traffic and no rules at junctions.** The car takes every junction at its corner speed, without yielding or stopping (WP25).
+- **No traffic and no rules at junctions.** The car takes every junction at its corner speed, without yielding or stopping. WP25 added traffic, and the autopilot now follows and yields (AD.5).
 - **Chain entries at straight joints** were credited to the arc before; fixed in WP25 (AC.5, `OPEN_DRIVE_VERSION` 2).
 - **Always the outer lane.** There are no lane changes, so a left turn from a multi-lane street starts from the outer lane.
-- **The wall shift may cross the centre line.** It moves the line up to 1.4 m, which on a narrow two-way street is the other lane. That is harmless without traffic; WP25 must look at it again.
+- **The wall shift may cross the centre line.** It moves the line up to 1.4 m, which on a narrow two-way street is the other lane. That is harmless without traffic. WP25 looked at it again: it is now capped at the divider (AD.6).
 - **The core is 79 of the pack's 166 km.** Service streets, living streets and the town's edges are never chosen. A planned route may use any routable arc. After it ends, `route(null)` takes the shortest way back onto the core.
 - **Corner contacts.** The wall-model refinement (AB.5) covers a corner standing clear of the body. Where the nearest wall point lies inside a wheel's quarter, the WP22 reach applies unchanged.
 - **`route.left`** is known only within the 400 m planned ahead (`null` before).
@@ -3383,3 +3384,87 @@ Because the drive changes for the same pack and seed, `OPEN_DRIVE_VERSION` is no
 
 - **Page and cleanup.** Run as in AB.7: the Worker-pumped `zz-test.html` (deleted afterwards). Console views were drawn with `CenterConsole.lastInstance._refreshData()` and `draw()`, and captured through an `<img>` overlay. `localStorage` was restored to its 35 baseline keys (removing `pd-open-pose:*`, `has-autodrive` and `pd-world-config`), and the preview server was stopped.
 - **Offline repro.** The stall was reproduced in Node with the kinematic bicycle of AB.7, from the pack's start to `e24537982_1@104`.
+
+## Appendix AD — WP25 results, traffic half (traffic on the open network)
+
+The second push of WP25. Traffic now drives the open world's whole street network. Each vehicle is a driver of the network autopilot (WP24) with its own seeded turns and lane. It follows the vehicle ahead and takes junctions by street class, then turns across oncoming traffic yield, then from the right (left in a left-hand world). There are no signals, and a deadlock breaker settles stand-offs. The autopilot follows and yields too. The rural road's traffic and the map worlds are unchanged.
+
+### AD.1 Summary
+
+| Check | Result |
+| --- | --- |
+| Defaults unaffected | **Pass.** Traffic stays off until enabled (`pd-traffic-config`), as on the rural road. On the rural road and on map worlds, `RoadTraffic._manager` is still the `TrafficManager`. The open world gets the `NetTrafficManager` at `_engineAttach` |
+| Lanes held | **Pass.** In the 300 s simulation test (16 vehicles), mid-street samples (more than 30 m from both ends of an arc) lie off their lane under 5% of the time. Each vehicle keeps the lane it drew (outer, second, third) along its line |
+| 60 fps with at most 16 vehicles | **Pass.** In the browser with 16 vehicles: the traffic step took 0.43–0.49 ms on average (max 18.8 ms, one frame while tiles were built), and the manager 0.64 ms per frame. In Node the step costs under 2 ms (test) |
+| A follower stops behind a stopped ego and resumes | **Pass.** Simulation test: a vehicle behind the stopped ego stops at least `minGap` behind it, then drives on once the ego moves |
+| A stopped event at 100 m | **Pass.** `spawnStopped({ distance: 100 })` placed the vehicle in the ego's lane, 99.7 m along the autopilot's line, and returned its `edge`. As agreed, the autopilot does not see it: it hit it (`trafficCollision`, ego at 10.7 m/s), and the stuck reset put the car back on the street 6 s later. A bad lane gives `bad_value` |
+| Reload persistence and seed reproducibility | **Pass.** The traffic seed is the scene seed + `:net-traffic`, so a reload gives the same simulation. The same seed gives the same traffic, and another seed differs (test). The config persists in `pd-traffic-config` as on the rural road |
+| `?autostart=1` | **Pass.** `?autostart=1&world=open:ingolstadt-01@2026.12` comes up with the network manager and 16 vehicles within 20 s. The autopilot was following one (`cap: 'follow'`), with 0 contacts, 0 resets and 0 off-street frames |
+| A wrong world fails closed | **Pass.** On a pack that failed to load, `_openTraffic.ready()` is false, `create` gives `null`, `state()` is `[]`, `eventPose` is not ok, and `spawnStopped` answers `engine_rejected`. On the rural road the toolkit is not ready and the road manager runs (facade test in `test/world/open.test.js`) |
+| Rural path and map worlds unchanged | **Pass.** `content.map.check('synth-town-01', '2026.11')` passes on seed `b4e6eba7` with no world. The Ingolstadt map world loads with `violations` 0, and `content.map.check('ingolstadt-01', '2026.12')` passes. `world:check`: 2 worlds and 3 maps identical |
+| Tests | `test:world` 353 pass. New: `packages/world-plan/test/traffic.test.js` (5 tests: pinned version and limits; 300 s with 16 vehicles; determinism; the follower; event poses) and the facade test above. `test:content` 52 pass, `test:build` 6 pass |
+
+Nine 600 s simulations with 16 vehicles (seeds `test` and `b` to `i`): the ego drove 4.0–5.6 km in each. No contact involved the ego. Three seeds had one contact between two vehicles (closing speed 3.1–8.6 m/s). The longest stand was 13–29 s in seven seeds, 79 s in seed `f` and 96 s in seed `e` (AD.7).
+
+### AD.2 The simulation
+
+`packages/world-plan/src/open/traffic.js` (`OT_` / `ot`, pure, `OPEN_TRAFFIC_VERSION` 1, limits in `OT_LIMITS`) is bundled into `world.js`.
+
+- `otCreate(ctx, seed)` builds a simulation on the drive's context (`odCreate`).
+- `otAdd` puts a vehicle at a spawn point with its own driver: `odDriver(ctx, seed, lane)`, so one-ways, `THETA_MAX`, turn restrictions and the core hold for it as for the autopilot. `otRemove` takes it away.
+- `otStep(sim, dt, ego)` moves every vehicle along its own line.
+- `otSpawnPoint` draws a point on a core arc: 140 m or more from the ego, and clear of every vehicle.
+- `otEventPose` gives the pose `distance` metres along a line in a chosen lane.
+- `otState` lists the vehicles.
+
+A vehicle follows along its own line: the lead is the nearest body ahead within 60 m whose box overlaps its path. It keeps a time headway of 1.5 s plus 2.5 m. It is never faster than lets it stop `minGap` behind the lead at 3 m/s², should the lead stop. A crashed vehicle drives on after 5 s.
+
+### AD.3 Junctions
+
+Every vehicle that will cross a junction's pad within its braking distance plus 8 m takes part in it. A vehicle with priority holds the other one if it is nearer than 12 m or due within 4.5 s. A vehicle in the junction holds it until its rear is 2 m past the pad. Priority goes:
+
+1. by street class;
+2. then turns across oncoming traffic yield;
+3. then from the right (from the left in a left-hand world).
+
+A vehicle that has to yield stops at the stop line, 2 m before the pad. Three rules came from the simulation runs:
+
+- **Queue.** A vehicle drops a grant it has not used while another vehicle waits between it and the stop line, unless that vehicle holds the junction. It then waits at the line, so a queue never takes a junction ahead of its head.
+- **Merges.** A merge (two lines meeting past a junction) is decided once for each pair. A vehicle never yields to one that already yields to it. A vehicle waiting at a stop line is the junction's to release, not a merge.
+- **Deadlocks.** A vehicle that has waited more than 3 s goes first if every vehicle it yields to is standing, none is in the junction, and none has waited longer.
+
+The ego takes part as id 0. Its state is `sim.ego`: `commits`, `waitS`, `lead` and `cap`.
+
+### AD.4 The manager
+
+`src/traffic/NetTrafficManager.js` has the `TrafficManager`'s contract (`update`, `state`, `spawnStopped`, `clear`, `egoLead`, the events). `RoadTraffic` picks it at `_engineAttach` when `WorldRoads._open()`, and `RoadTraffic._manager` names whichever manager is active (the API and the console read it).
+
+- **Spawning.** Every 0.25 s while below the density, the manager draws a point. It keeps the point only if the camera cannot see it: out of view, or behind a building (`_openTraffic.occluded`, which samples `owWall` along the sight line every 3 m). The fog only starts at 700 m, beyond the 450 m recycle, so without the occlusion test, traffic would only ever appear behind the car.
+- **Drawing.** Each vehicle is a `TrafficVehicle` with the rural bodies and colours, posed on the ground's height.
+- **Recycling.** A vehicle more than 450 m from the car is recycled.
+- **Contacts.** A contact with the ego fires `trafficCollision` and uses the controller's collision seam. The ego is pushed along the ego→vehicle axis, as on the rural road.
+- **Events.** `trafficSpawned`, `trafficRecycled` and `trafficCollision` are as on the rural road. `spawnStopped` places the event on the autopilot's line, or on a fresh plan from the car (`odDriver` with `ahead` reaching past the distance). It returns `edge` and has `nodeIndex: null`.
+
+### AD.5 The autopilot under traffic
+
+`openDrive` asks `openTrafficCap()`. While the traffic stepped within the last 500 ms, the autopilot's target speed is capped at `sim.ego.cap.speed`. `drive.cap` names the reason: `'follow'` (the lead's kinematic bound), `'yield'` (a stop line) or `null`. The simulation reads the autopilot's own driver, so the ego's junctions and lead come from the line it will drive. Waiting behind a vehicle or at a stop line is not being stuck: the stuck reset compares the car's speed with the capped target. A stopped event is not seen (AD.1), as on the rural road. In a 40 s browser sample taken every 250 ms, the cap was `follow` 10 times and `yield` 55 times.
+
+### AD.6 Drive v3 (`OPEN_DRIVE_VERSION` 3)
+
+- **Lane preference.** `odDriver(ctx, seed, lane)` takes a lane (0 = the outer lane). The autopilot keeps lane 0, and traffic draws its lane from the spawn shares.
+- **The divider clamp.** On a two-way street, the line never comes nearer the divider than `OD_LIMITS.centreClear` beyond the body (`odTwoWay`, `odLaneFloor`). A joint's easing and the WP24 wall shift both respect it. The shift crossed the centre line on 0.7% of mid-arc samples before, all in turn fillets.
+- **A fold guard.** A fillet whose offset line folds back on itself is dropped. Folds fell from 138 to 3 over the core.
+
+### AD.7 Not verified, known limits
+
+- **Contacts between vehicles.** In about one 10-minute run in three, two vehicles touch once at 3–9 m/s, mostly where two lines merge just past a junction. No run had a contact with the ego.
+- **Long stands.** In two of nine seeds, a vehicle stood 79 s and 96 s. In seed `e`, three vehicles and the ego wait at one junction, and one of them still holds a grant at the junction behind it. The deadlock breaker does not count a vehicle with a grant as standing, so it never fires there. The stand ends when the vehicles around it move. Easing that condition changed no seed's result, so it was left as it is.
+- **No lane changes.** A vehicle keeps its lane, and so does the autopilot.
+- **No left-hand pack.** The rule "from the left in a left-hand world" follows the hand sign but has not been driven: every open pack is right-handed.
+- **Manual driving.** The ego takes part as a manual vehicle when the autopilot is off. Others yield to it by the same rules, but this was only checked briefly in the browser.
+
+### AD.8 Harness notes
+
+- The browser runs used a copy of `index.html` with a Worker-driven frame pump (at most one frame per wake while visible), so evaluations were not starved. That copy is not committed.
+- Traffic was enabled through `localStorage['pd-traffic-config']`. Remove that key, `pd-open-pose:*` and `pd-world-config` after browser tests.
+- The seed sweeps ran the pure simulation in Node with the autopilot's driver as the ego, 600 s each at 30 Hz.

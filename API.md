@@ -410,7 +410,7 @@ sim starts, except `position()`.
 | `world.position()` | Where the car is along the road, or on an open world's network (below). `not_ready` until the car is on the road. |
 | `world.toLocal(lat, lon)` | Map and open worlds: WGS84 degrees → world metres `{ x, z }` (x east, z south; the height is the engine's terrain). Also takes `{ lat, lon }`. |
 | `world.toWgs84(x, z)` | Map and open worlds: world metres → `{ lat, lon }`. Also takes `{ x, z }`. |
-| `world.route(req?)` | Open worlds (WP24): `route({ waypoints, options })` (or `route([...])`) plans a route from the street the car drives, through `waypoints` (any via points, then the end; each `{ x, z }`, `{ lat, lon }` or `{ vertex }`, snapped to the network) with the router's `options`, never starting with a U-turn, and the autopilot follows it to its end, stops and fires `worldDriveEnd` → `{ length, arcs, turns, waypoints }`. `route(null)` drops the route and the autopilot drives on by its own choices → `null`. `route()` reads the drive: `{ version, core: { arcs, coreArcs, coreKm }, active, seed, street, target: { speed, d }, route: { length, arcs, left, done } \| null, stats: { frames, seconds, metres, resets, lost, stuck, offStreet, wrongWay, latMax, latOver, stepMsMax }, limits }`. Errors: `not_open`, `not_ready`, `bad_request`, `bad_waypoint`, `no_route`. |
+| `world.route(req?)` | Open worlds (WP24): `route({ waypoints, options })` (or `route([...])`) plans a route from the street the car drives, through `waypoints` (any via points, then the end; each `{ x, z }`, `{ lat, lon }` or `{ vertex }`, snapped to the network) with the router's `options`, never starting with a U-turn, and the autopilot follows it to its end, stops and fires `worldDriveEnd` → `{ length, arcs, turns, waypoints }`. `route(null)` drops the route and the autopilot drives on by its own choices → `null`. `route()` reads the drive: `{ version, core: { arcs, coreArcs, coreKm }, active, seed, street, target: { speed, d }, cap ('follow' \| 'yield' \| null: the traffic holds the car below its target, WP25), route: { length, arcs, left, done } \| null, stats: { frames, seconds, metres, resets, lost, stuck, offStreet, wrongWay, latMax, latOver, stepMsMax }, limits }`. Errors: `not_open`, `not_ready`, `bad_request`, `bad_waypoint`, `no_route`. |
 | `world.road(k?)` | Map worlds: the OpenStreetMap edge under road node `k` (default: the car's node) → `{ node, edge, dir, name, ref, cls, junctions }`, or `null` on the run-out after the route end. The lead-in before the start lies along the first street and reports its edge. `junctions` lists the OSM node ids of junctions the node crosses (or `null`). Open worlds have no road nodes: `road()` is the car's street and `road({ x, z, heading })` the street at any point (heading defaults to 0), both as `street` in `world.position()` with `ground`, or `null` more than 25 m from a street; a number answers `bad_value`. |
 
 The three geographic calls answer `not_ready` while a map world is still
@@ -623,6 +623,20 @@ PromptDrive.traffic.clear();  // remove all traffic vehicles
   a full stop — behind anything in their lane (other traffic, a stopped
   vehicle, or the ego). Ego↔traffic collisions play the engine's collision
   audio and count in the driving-metrics `collisions` events.
+- **Open worlds** (`?world=open:…`, worlds-plan WP25, Appendix AD): the same
+  calls drive traffic on the pack's street network. Each vehicle picks its own
+  turns and lane, follows along its own way, and takes junctions by street
+  class, then turns across oncoming traffic yield, then from the right (no
+  signals). The autopilot follows them and yields at junctions too
+  (`world.route().cap`: `'follow'`, `'yield'` or `null`), but does not see a
+  stopped event. `state().vehicles[]` carries `edge`, `x`, `z` and `waiting`
+  (`nodeIndex` is `null`) plus `network: true` and `version`;
+  `spawnStopped` places the vehicle `distance` metres along the autopilot's
+  line (or the way a fresh plan from the car takes) and returns its `edge`.
+  On a pack that failed to load, `spawnStopped` answers `engine_rejected` and
+  `state()` carries `error`. `world.info().open.traffic` gives the
+  simulation's version, seed, count, the autopilot's cap and its counters
+  (`spawned`, `recycled`, `contacts`, `egoContacts`, `deadlocks`, `yields`).
 - Lanes are read per road node, so the layout at the spawn point decides which
   lanes a vehicle can spawn in. Where a lane ends (a lane drop tapering in),
   its vehicles keep to the shrinking carriageway and zip-merge with the next

@@ -2287,18 +2287,6 @@ src = replaceOnce(
   'WorldRoads open odometer and wrong way',
 );
 
-// No traffic in an open world yet: it would drive the hidden dummy road.
-src = replaceOnce(
-  src,
-  `  const trafficTick = (dt, controller) => {
-    try {
-      if (typeof window === "undefined" || !window.RoadTraffic) return;`,
-  `  const trafficTick = (dt, controller) => {
-    try {
-      if (typeof window === "undefined" || !window.RoadTraffic || WR_openC()) return;`,
-  'WorldRoads open traffic off',
-);
-
 // The autopilot in an open world (WP24) drives the pack's network through
 // the facade's planner (WR_openAuto) instead of following the dummy road.
 src = replaceOnce(
