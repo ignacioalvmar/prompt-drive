@@ -67,6 +67,12 @@
  * takes no table, lanes, deco, pose or hand: its corridor.json brings them,
  * and the loader (loader.js) fetches it and checks it against the pins below
  * before the engine builds any road (worlds-plan.md WP15).
+ *
+ * One more map is not pinned: 'draft' (`map:draft`, `?map=draft`), the draft
+ * route the world viewer (world-viewer.html) stores in this browser
+ * (packages/world-plan/src/chain/draft.js). The facade registers it at boot
+ * (setWorldDraftPin); without one, `map:draft` answers no_draft. Its id
+ * names its corridor ('map:draft-<12 hex>'), so drafts never share progress.
  */
 
 import { TERRAIN_PROFILES } from '../../packages/world-plan/src/terrain.js';
@@ -124,7 +130,7 @@ const WORLD_SYNTHETIC = {
  * new version and new pins; test/world/map.test.js checks them against the
  * committed files.
  */
-const WORLD_MAPS = {
+export const WORLD_MAPS = {
   'ingolstadt-01@2026.12': {
     label: 'Ingolstadt: 3.05 km from Neuburger Straße round the north of the old town to Goethestraße (OpenStreetMap, right-hand traffic)',
     hand: 'right',
@@ -137,6 +143,42 @@ const WORLD_MAPS = {
 
 /** '<mapId>@<version>': lower-case id, version of letters, digits and . _ - */
 const WORLD_MAP_NAME = /^[a-z0-9][a-z0-9-]{0,63}@[0-9A-Za-z][0-9A-Za-z._-]{0,31}$/;
+
+/** The map name of the stored draft route (see the header). */
+const WORLD_DRAFT_MAP = 'draft';
+
+/** Pin of the stored draft, set by the facade at boot; null when none is stored. */
+let worldDraftPin = null;
+
+/**
+ * Register the stored draft (decodeWorldDraft's value) as map 'draft', or
+ * clear it (null). Its pin is made from the draft itself: the loader then
+ * checks the chain's links and the pack's hashes as for a pinned map.
+ */
+export function setWorldDraftPin(draft) {
+  if (!draft) {
+    worldDraftPin = null;
+    return;
+  }
+  const km = typeof draft.length === 'number' ? ', ' + (draft.length / 1000).toFixed(2) + ' km' : '';
+  worldDraftPin = {
+    label: (draft.label || 'Draft route on ' + draft.world + km) + ' (draft, not pinned)',
+    hand: draft.hand,
+    world: draft.world,
+    worldSha256: draft.worldSha256,
+    routeSha256: draft.routeSha256,
+    corridorSha256: draft.corridorSha256,
+    draft: true,
+    map: draft.map,
+    files: { 'route.json': draft.files['route.json'], 'corridor.json': draft.files['corridor.json'] },
+  };
+}
+
+/** Pin of map `name`: a pinned map, the registered draft, or null. */
+function worldMapPin(name) {
+  if (name === WORLD_DRAFT_MAP) return worldDraftPin;
+  return hasOwn(WORLD_MAPS, name) ? WORLD_MAPS[name] : null;
+}
 
 const WORLD_KIND_LABELS = {
   rural: 'Rural (native road)',
@@ -461,10 +503,11 @@ function normaliseWorld(input) {
   // learns that this map is missing rather than that no map loads at all.
   if (kind === 'map' && cfg.map != null) {
     if (typeof cfg.map !== 'string') return worldError('bad_config', 'map must be a string "<mapId>@<version>"');
-    if (!WORLD_MAP_NAME.test(cfg.map)) {
+    if (cfg.map === WORLD_DRAFT_MAP) {
+      if (!worldDraftPin) return worldError('no_draft', 'no draft route is stored in this browser; build one in world-viewer.html');
+    } else if (!WORLD_MAP_NAME.test(cfg.map)) {
       return worldError('bad_spec', 'a map is named <mapId>@<version>, e.g. ingolstadt-01@2027.01');
-    }
-    if (!hasOwn(WORLD_MAPS, cfg.map)) {
+    } else if (!hasOwn(WORLD_MAPS, cfg.map)) {
       const known = Object.keys(WORLD_MAPS);
       return worldError('unknown_map', 'no map world ' + cfg.map + ' in this build (' +
         (known.length ? 'known: ' + known.join(', ') : 'none ships yet') +
@@ -536,7 +579,10 @@ function normaliseWorld(input) {
 
 /** Traffic hand of a config: 'right' or 'left'. A map world's is pinned. */
 function worldHand(cfg) {
-  if (cfg && cfg.kind === 'map') return hasOwn(WORLD_MAPS, cfg.map) && WORLD_MAPS[cfg.map].hand === 'right' ? 'right' : 'left';
+  if (cfg && cfg.kind === 'map') {
+    const pin = worldMapPin(cfg.map);
+    return pin && pin.hand === 'right' ? 'right' : 'left';
+  }
   return cfg && cfg.hand === 'right' ? 'right' : 'left';
 }
 
@@ -558,7 +604,8 @@ function worldSpec(cfg) {
  */
 function worldId(cfg) {
   if (!cfg || cfg.kind === 'rural') return 'rural';
-  // A map's name pins its geometry and its hand.
+  // A map's name pins its geometry and its hand; a draft's corridor does.
+  if (cfg.kind === 'map' && cfg.map === WORLD_DRAFT_MAP) return 'map:draft-' + (worldDraftPin ? worldDraftPin.corridorSha256.slice(0, 12) : 'none');
   if (cfg.kind === 'map') return 'map:' + cfg.map;
   const hand = worldHand(cfg) === 'right' ? '/rh' : '';
   // A synthetic world is a function of the seed, which the progress key
@@ -574,7 +621,7 @@ function worldId(cfg) {
  * has none, so native progress keys are unchanged; every other world saves
  * under its own key and cannot resume a rural drive or be resumed by one.
  */
-function worldSuffix(cfg) {
+export function worldSuffix(cfg) {
   const id = worldId(cfg);
   return id === 'rural' ? '' : '_world-' + id.replace(/[^A-Za-z0-9_-]/g, '-');
 }
@@ -641,8 +688,8 @@ function resolveWorld(cfg) {
     // The road, lanes, roadside and start pose arrive with the corridor: the
     // facade fills them in from the loader's result (WorldRoads.js adoptMap)
     // before the engine builds any road. Until then the descriptor holds the
-    // pins.
-    const pin = WORLD_MAPS[cfg.map];
+    // pins. A draft's chain is named by its own corridor (draft.map).
+    const pin = worldMapPin(cfg.map);
     return {
       id: id,
       kind: 'map',
@@ -660,7 +707,7 @@ function resolveWorld(cfg) {
       pose0: null,
       suffix: worldSuffix(cfg),
       terrain: terrain,
-      map: { name: cfg.map, pin: Object.assign({}, pin) },
+      map: { name: pin.draft ? pin.map : cfg.map, pin: Object.assign({}, pin), draft: !!pin.draft },
     };
   }
   if (hasOwn(WORLD_SYNTHETIC, cfg.kind)) {
@@ -726,7 +773,9 @@ function listWorlds() {
     hands: WORLD_HANDS.slice(),
     terrains: Object.keys(TERRAIN_PROFILES).map((name) => ({ name: name, label: TERRAIN_PROFILES[name].label })),
     decoProfiles: Object.keys(DECO_PROFILES).map((name) => Object.assign({ name: name }, DECO_PROFILES[name])),
-    maps: Object.keys(WORLD_MAPS).map((name) => ({ spec: 'map:' + name, map: name, label: WORLD_MAPS[name].label, hand: WORLD_MAPS[name].hand, world: WORLD_MAPS[name].world })),
+    maps: Object.keys(WORLD_MAPS)
+      .map((name) => ({ spec: 'map:' + name, map: name, label: WORLD_MAPS[name].label, hand: WORLD_MAPS[name].hand, world: WORLD_MAPS[name].world }))
+      .concat(worldDraftPin ? [{ spec: 'map:' + WORLD_DRAFT_MAP, map: WORLD_DRAFT_MAP, label: worldDraftPin.label, hand: worldDraftPin.hand, world: worldDraftPin.world, draft: true }] : []),
     tests: Object.keys(WORLD_TEST_TABLES).map((name) => ({
       spec: 'test:' + name,
       label: WORLD_TEST_TABLES[name].label,

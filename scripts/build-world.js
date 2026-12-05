@@ -25,6 +25,7 @@ const files = [
   'packages/world-plan/src/corridor/steer.js',
   'packages/world-plan/src/pack/hash.js',
   'packages/world-plan/src/pack/pack.js',
+  'packages/world-plan/src/chain/draft.js',
   'packages/world-plan/src/projection.js',
   'packages/world-plan/src/mapkit/plan.js',
   'packages/world-plan/src/mapkit/mesh.js',

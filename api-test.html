@@ -106,7 +106,8 @@
       <div>
         <h1>Prompt Drive — API Test Console</h1>
         <p class="sub">Configuration &amp; telemetry only — drives a running sim over a <b>BroadcastChannel</b>.
-          Run the simulation at <a href="/" target="_blank">localhost:3000</a>.</p>
+          Run the simulation at <a href="/" target="_blank">localhost:3000</a>. To see a map world, build a draft
+          route or pick where the car starts, open the <a href="./world-viewer.html" target="_blank">World viewer ↗</a>.</p>
       </div>
       <div class="headright">
         <span class="badge waiting" id="badge">waiting for sim…</span>
@@ -1172,7 +1173,7 @@
     document.getElementById('s-world-hand-row').style.display = w === 'highway' || w === 'suburban' || w === 'urban' || w === 'test' ? '' : 'none';
     document.getElementById('s-world-spec-label').textContent = w === 'map' ? 'Map' : 'Spec';
     document.getElementById('s-world-spec').placeholder = w === 'map'
-      ? '<mapId>@<version>, e.g. ingolstadt-01@2027.01'
+      ? '<mapId>@<version>, e.g. ingolstadt-01@2026.12, or draft (the route stored by the World viewer)'
       : 'test:seg:40x0,3x-1.13;lanes:20x1+1;deco:20xurban;hand:right';
   }
   function renderWorldNow(a) {

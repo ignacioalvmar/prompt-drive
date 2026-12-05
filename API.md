@@ -467,6 +467,22 @@ file and offers *Drive the rural road instead* or *Try again*,
 top-left corner credits the map data ("Map data © OpenStreetMap
 contributors (ODbL)").
 
+**Draft routes.** The world viewer ([`world-viewer.html`](world-viewer.html))
+builds a route through any pack in the browser and stores it in this
+browser (`localStorage['pd-world-draft']`); `?map=draft` (or
+`world.map: 'draft'`) drives it. A draft is a map world whose pin is its
+own: the build pins no hash for it, so the page takes the route and
+corridor from storage and still fetches and checks the world pack against
+the pack id the corridor names (a draft cannot run on a changed pack).
+`world.get().active.id` is `map:draft-<12 hex of the corridor hash>` and
+the progress suffix `_world-map-draft-<12 hex>`, so each draft keeps its own
+saved progress. `world.info().map` says `draft: true` and names the draft's
+own map (`<id>@<ver>`), the game marks it "DRAFT ROUTE, NOT PINNED" beside
+the map credit, and content sessions refuse it (`map_mismatch`: no content
+map pins a draft). With no readable draft stored, `?map=draft` answers
+`no_draft`. To commit a draft, run the `world:route` command the viewer
+prints and pin the result in `WORLD_MAPS`.
+
 **Panel.** The in-game settings sidebar has a **world** section: the world
 running now, a kind / test table / map / custom spec picker for the next
 load (kinds this build cannot load are greyed out), a **Traffic** choice
@@ -1133,7 +1149,7 @@ Every field addressable via `get`/`set`, with its class. **S** = static (needs
 | `scene.antialias` | boolean | **S** | renderer init flag |
 | `world.kind` | enum | **S** | `rural`, `highway`, `suburban`, `urban`, `test`, `map`. `highway`, `suburban` and `urban` are laid out from `scene.seed` and take no other `world.*` key but `world.hand`. See [Worlds](#worlds--world). |
 | `world.test` | string | **S** | built-in test table (`basic`, `turns`, `loop`, `long`, `lanes`, `deco`); implies `world.kind: 'test'` |
-| `world.map` | string | **S** | `<mapId>@<version>`; implies `world.kind: 'map'`. This build has `ingolstadt-01@2026.12`; another name answers `unknown_map`. A map world takes no other `world.*` key (`bad_config`): its corridor brings the road, lanes, decoration, start pose and hand. |
+| `world.map` | string | **S** | `<mapId>@<version>`, or `draft` for the draft route the world viewer stored in this browser; implies `world.kind: 'map'`. This build has `ingolstadt-01@2026.12`; another name answers `unknown_map`, `draft` with no stored draft `no_draft`. A map world takes no other `world.*` key (`bad_config`): its corridor brings the road, lanes, decoration, start pose and hand. |
 | `world.hand` | enum | **S** | `left` (default), `right`: the traffic hand. `right` needs a highway, suburban, urban or test world (`bad_config` on rural). Alone, it re-stages the staged or stored world. See *Traffic hand* under [Guided worlds](#guided-worlds-preview). |
 | `world.spec` | string | **S** | the whole world as a spec string (`rural`, `highway`, `suburban`, `urban`, `test:<name>`, `test:seg:…[;lanes:…][;deco:…]`, `map:<mapId>@<version>`; a highway, suburban, urban or test spec may end in `;hand:right`); give it alone |
 | `lanes` | object | **S+D** | `{ forward 1–5, backward 0–5, width 2.4–3.75|null }`; live ±1/direction; `world_controlled` on a guided world with a lane table |
@@ -1384,7 +1400,8 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   `&worldPose=x,z,heading` places node 0. `?world=map:<mapId>@<version>`,
   or `?map=<mapId>@<version>` for short, names a map world
   (`?map=ingolstadt-01@2026.12`; another name answers `unknown_map`; with
-  both `?world=` and `?map=`, `?map=` is ignored).
+  both `?world=` and `?map=`, `?map=` is ignored). `?map=draft` drives the
+  draft route stored by the world viewer (`no_draft` without one).
   A valid `?world=` is persisted (`localStorage['pd-world-config']`) like
   `?seed=`; an invalid one is logged and the stored world is kept.
 - **Script:** `WorldRoads.set('test:basic')` → `{ ok, value }` or
@@ -1415,8 +1432,11 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   `steerErrors`, `clearCells`, `builtCells` (10 m cells a map world's
   buildings, a suburb's houses and cul-de-sacs, or a city's buildings and
   cross streets, keep clear), `edge`), `error()`,
-  `map()` (a map world's load state, as `world.info().map`; `null`
-  otherwise), `roadAt(k)`, `toLocal(lat, lon)` and `toWgs84(x, z)` (map
+  `map()` (a map world's load state, as `world.info().map`, with `draft`;
+  `null` otherwise), `draft()` (the stored draft route: `map`, `world`,
+  `worldSha256`, `hand`, `label`, `created`, `length`, `waypoints`,
+  `routeSha256`, `corridorSha256`; `null` if none is stored or it cannot be
+  read), `roadAt(k)`, `toLocal(lat, lon)` and `toWgs84(x, z)` (map
   worlds; `null` when not loaded or for bad arguments),
   `on('attach' | 'routeEnd' | 'reset' | 'steerError' | 'load' | 'loadError' | 'edge', fn)`,
   and `scenery` (see *Kerbs and sidewalks*).
@@ -1440,6 +1460,17 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   no table, lanes, decoration, pose or hand (`bad_config`). Its hand is the
   route's (right for Ingolstadt), its terrain `flat`, its progress key
   suffix `_world-map-<mapId>-<ver>` (dots become dashes).
+- **Draft routes:** `map:draft` runs the route `world-viewer.html` stored
+  under `localStorage['pd-world-draft']` (`prompt-drive/world-draft`
+  version 1: the route's `route.json` and `corridor.json` with a label and
+  date, read by `decodeWorldDraft` in
+  `packages/world-plan/src/chain/draft.js`). At boot the facade registers
+  the draft's own pin (its route and corridor hashes and the pack id its
+  corridor names); the loader then takes the two chain files from the pin
+  instead of fetching them, and checks the pack as for any map world. A
+  stored draft that cannot be read is logged and `map:draft` answers
+  `no_draft`: a `?map=draft` is refused and the stored world kept, and a
+  stored `map:draft` world whose draft is gone loads the native road.
 - **Terrain:** a guided world brings its own ground. The highway, suburban
   and test kinds use the `gentle` profile: rolling ground
   about 30-70 m high, with no water, sea walls or bridges, and road grades
@@ -1728,6 +1759,7 @@ All mutating calls return `{ ok, … }`. Failures carry an `error` code:
 | `unavailable` | A dependency (e.g. `LaneRoads`, `localStorage`) is missing. |
 | `world_controlled` | The guided world sets this itself: `lanes` while a world with a lane table is active (or, for `config.set`, stored). Includes `path`, `world` and `message`. See *Guided worlds*. |
 | `unknown_map` | `world.map` / `map:` names a map world this build does not pin (it has `ingolstadt-01@2026.12`). Content maps on the native road load with `content.map.apply`. |
+| `no_draft` | `world.map: 'draft'` / `?map=draft`, but this browser stores no readable draft route (build one in `world-viewer.html`). |
 | `kind_unavailable` | `world.kind` names a kind this build does not ship (this build ships every kind). |
 | `unknown_kind`, `unknown_test` | Not a world kind / not a built-in test table. |
 | `bad_spec`, `bad_table`, `bad_lanes`, `bad_deco`, `bad_pose`, `bad_config` | A world spec or config that does not parse or validate; `message` says why (e.g. `world.spec` given with other `world.*` keys, or the highway given a table, lanes, decoration or pose, is `bad_config`). |

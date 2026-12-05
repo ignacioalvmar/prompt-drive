@@ -18,6 +18,7 @@ Edit the **source**, then rebuild:
 | Dynamic lanes | `src/lanes/` | `npm run build:lanes` |
 | Traffic road actors | `src/traffic/` | `npm run build:traffic` |
 | Guided worlds (`?world=`) | `src/world/` (+ engine seams in `scripts/build-main.js`) | `npm run build:world` (+ `build:main`) |
+| World viewer (`world-viewer.html`) | `tools/world-viewer/` (imports `packages/world-plan/` and `src/world/registry.js` as they are) | nothing (served as is) |
 | Integration API | `src/api/` | `npm run build:api` |
 | Cabin feedback features (Cabina Abierta) | `src/feedback/` (one file per feature in `features/`) | `npm run build:feedback` |
 | Content layer / vehicle-tools runtime | `src/content/` + shared `packages/vehicle-content/` | `npm run build:content` |
@@ -189,10 +190,10 @@ modules, no dependencies, no I/O. `scripts/build-world.js` also bundles
 `packages/world-plan/src/terrain.js`, `stamps.js`, `deco.js`, `kits.js`,
 `hwkit.js`, `synth/rng.js`, `synth/profile.js`, `synth/highway.js`,
 `synth/suburban.js`, `synth/urban.js`, `corridor/steer.js`, `pack/hash.js`,
-`pack/pack.js`, `projection.js`, `mapkit/plan.js`, `mapkit/mesh.js`,
-`suburb/plan.js` and `urban/plan.js` into `world.js`, in one scope with
+`pack/pack.js`, `chain/draft.js`, `projection.js`, `mapkit/plan.js`,
+`mapkit/mesh.js`, `suburb/plan.js` and `urban/plan.js` into `world.js`, in one scope with
 `src/world/`, so keep those files free of imports (except of each other:
-`pack/pack.js` imports `pack/hash.js`, `suburb/plan.js` imports
+`pack/pack.js` and `chain/draft.js` import `pack/hash.js`, `suburb/plan.js` imports
 `mapkit/plan.js`, `synth/rng.js` and `pack/hash.js`, `synth/urban.js` imports
 `synth/rng.js`, `urban/plan.js` imports `mapkit/plan.js`, `synth/rng.js`,
 `synth/urban.js` and `pack/hash.js`, and the build strips every import) and
@@ -202,7 +203,7 @@ their top-level names distinct
 `SC_SUBURB_` / `scSuburb`; `hwkit.js` uses `HK_` / `hk`; `synth/suburban.js`
 uses `SU_` / `su`; `suburb/plan.js` uses `SB_` / `sb`; `synth/urban.js` uses
 `UR_` / `ur`; `urban/plan.js` uses `UB_` / `ub`; `pack/` uses `pk` /
-`PK_`; `mapkit/` uses `MK_` / `mk`; `src/world/loader.js` uses `LD_` / `ld`). The API side
+`PK_`; `chain/draft.js` uses `DR_` / `dr`; `mapkit/` uses `MK_` / `mk`; `src/world/loader.js` uses `LD_` / `ld`). The API side
 (`world.*` config keys, `PromptDrive.world.*`, world events) delegates to the
 facade: validation lives in `src/world/registry.js` (`WorldRoads.check`), not
 in `src/api/`. `stamps.js` reproduces the engine's `laneSync` /
@@ -233,6 +234,23 @@ pin, synchronously. The same fetch brings the pack's `network.json` and
 `areas.json`, decoded with `decodeWorldPack` against the pinned pack id
 (WP16); they fail closed like the chain. The map credit lives in
 `#game-main` (z-index 50, below the HUD bars).
+
+**World viewer and draft routes** (worlds-plan Appendix W).
+`world-viewer.html` with `tools/world-viewer/` (plain ES modules served as
+they are, no build; `scene.js` is pure and tested by
+`test/world/viewer.test.js`) draws a pack, builds routes in the browser with
+`chain/chain.js` and opens the game on a chosen node. It imports
+`WORLD_MAPS`, `setWorldDraftPin` and `worldSuffix` from
+`src/world/registry.js` (the `world.js` build strips their `export`). A
+**draft** is a map world the build does not pin: the viewer stores its
+`route.json` and `corridor.json` in `localStorage['pd-world-draft']`
+(`chain/draft.js`), `?map=draft` drives it, and the facade registers its own
+pin at boot. The loader takes the chain from the pin and still fetches and
+checks the pack, so a draft fails closed like any map. Its id
+(`map:draft-<12 hex>`) and progress suffix follow the corridor hash, so no
+content map matches it and drafts never share saved progress. The viewer
+opens the game at `./?map=…`, not `./index.html?…`: `npx serve` redirects
+`/index.html` and drops the query.
 
 **Map scenery** (WP16, worlds-plan Appendix S): a map world's buildings, side
 streets and junction mouths. The plan is pure, in
@@ -274,7 +292,9 @@ turns up to `THETA_MAX`, validated restrictions), `corridor/reference.js`
 engine road marched along it, one quantised steer per node) and
 `corridor/route-corridor.js` (tracking and self-proximity checks, lane and
 decoration stamps per node), and `chain/chain.js` (`route.json` +
-`corridor.json`, canonical JSON, pinned to the world pack's SHA-256). Bump
+`corridor.json`, canonical JSON, pinned to the world pack's SHA-256). The world viewer imports
+`chain/chain.js` and everything behind it in the browser, so keep them free
+of Node built-ins. Bump
 `WORLD_ROUTE_VERSION` whenever the router or corridor output for the same input
 changes; `world:check` then reports every committed map as built by an old
 router until it is rebuilt. The CLIs in `packages/world-plan/cli/` do the I/O:
@@ -436,4 +456,5 @@ is verified in the browser.**
 | `src-extracted/deobfuscated.js` | Deobfuscated engine; input to `build-main.js` patches |
 | `static/js/*.js` | **Generated** bundles (committed; never hand-edit) |
 | `api-test.html` | Local API test console |
+| `world-viewer.html`, `tools/world-viewer/` | World viewer: packs on a map, draft routes, the car's start node |
 | `README.md`, `API.md`, `*-plan.md` | Human docs, API reference, design plans |

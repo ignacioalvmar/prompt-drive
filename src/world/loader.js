@@ -27,6 +27,12 @@
  * decodeWorldPack, which re-checks the pack id): the map scenery stands its
  * buildings and side streets from them. They fail closed like the rest.
  *
+ * A draft route (`map:draft`, chain/draft.js) brings its route.json and
+ * corridor.json in its pin (`pin.files`, from this browser's storage); they
+ * are not fetched, and every check below still runs: the pin's hashes are the
+ * draft's own, so what a draft cannot fake is the pack, which is fetched and
+ * checked against the pack id the corridor names.
+ *
  * Bundled into world.js in one scope with registry.js (checkSegments,
  * checkPose, WORLD_LIMITS, worldLaneWidth, expandWorldSegments) and the
  * world-plan modules; top-level names are prefixed LD_ / ld.
@@ -294,6 +300,7 @@ function ldVerifyChain(name, pin, texts) {
     ok: true,
     map: Object.assign(dec.value, {
       name: name,
+      draft: !!pin.draft,
       hand: c.hand,
       world: { id: w.id, version: w.version, sha256: packSha },
       route: routeSha,
@@ -318,7 +325,7 @@ function loadMapWorld(name, pin, opts) {
   if (!fetchFn) return Promise.resolve(ldFail('fetch_failed', 'corridor.json', 'this page cannot fetch files'));
   const urls = ldUrls(name, pin, o.base == null ? './' : String(o.base));
   const names = Object.keys(urls);
-  const one = (f) =>
+  const fetchOne = (f) =>
     Promise.resolve()
       .then(() => fetchFn(urls[f]))
       .then((res) => {
@@ -326,6 +333,9 @@ function loadMapWorld(name, pin, opts) {
         return res.text().then((text) => ({ ok: true, text: text }));
       })
       .catch((e) => ldFail('fetch_failed', f, urls[f] + ': ' + (e && e.message ? e.message : e)));
+  // A draft's chain files travel in its pin.
+  const own = pin.files && typeof pin.files === 'object' ? pin.files : {};
+  const one = (f) => (typeof own[f] === 'string' ? Promise.resolve({ ok: true, text: own[f] }) : fetchOne(f));
   return Promise.all(names.map(one)).then((got) => {
     const texts = {};
     for (let i = 0; i < names.length; i++) {
@@ -421,13 +431,18 @@ function ldPlaceCredit() {
   if (el.parentElement !== parent) parent.appendChild(el);
 }
 
-function ldShowCredit(licence) {
+function ldShowCredit(licence, draft) {
   if (typeof document === 'undefined' || !document.body || document.getElementById(LD_CREDIT_ID)) return null;
   const lic = licence || {};
   const osm = lic.id === 'ODbL-1.0' && /OpenStreetMap/.test(String(lic.attribution || ''));
   const root = ldEl('div', 'position:absolute;left:6px;top:4px;font:11px/1.3 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;' +
     'color:rgba(255,255,255,0.82);text-shadow:0 0 3px rgba(0,0,0,0.9);pointer-events:none;user-select:none');
   root.id = LD_CREDIT_ID;
+  // A draft route is marked wherever the map credit shows.
+  if (draft) {
+    const tag = ldEl('span', 'display:inline-block;margin-right:6px;padding:0 4px;border-radius:3px;background:rgba(200,120,0,0.85);color:#fff;text-shadow:none;font-weight:600', 'DRAFT ROUTE, NOT PINNED');
+    root.append(tag);
+  }
   if (osm) {
     root.append('Map data © ');
     const a = ldEl('a', 'color:inherit;pointer-events:auto', 'OpenStreetMap contributors');
@@ -436,7 +451,7 @@ function ldShowCredit(licence) {
     a.rel = 'noopener noreferrer';
     root.append(a, ' (ODbL)');
   } else {
-    root.textContent = 'Map data: ' + (lic.attribution || 'see the world pack licence') + (lic.id ? ' (' + lic.id + ')' : '');
+    root.append('Map data: ' + (lic.attribution || 'see the world pack licence') + (lic.id ? ' (' + lic.id + ')' : ''));
   }
   document.body.appendChild(root);
   ldPlaceCredit();

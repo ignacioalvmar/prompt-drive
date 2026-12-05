@@ -1,6 +1,6 @@
 # Worlds plan — highway, suburban, urban and OpenStreetMap map worlds
 
-**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 (router and corridor) done on 2026-12-04, results in Appendix P. WP14 (Ingolstadt pack) done on 2026-12-04, results in Appendix Q. WP15 (map runtime) done on 2026-12-04, results in Appendix R. WP16 (map scenery, **Milestone B**) done on 2026-12-04, results in Appendix S. WP17 (content integration) done on 2026-12-04, results in Appendix T. WP18 (suburban) done on 2026-12-04, results in Appendix U. WP19 (urban, **Milestone C**) done on 2026-12-04, results in Appendix V. Every scheduled WP is done.
+**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 (router and corridor) done on 2026-12-04, results in Appendix P. WP14 (Ingolstadt pack) done on 2026-12-04, results in Appendix Q. WP15 (map runtime) done on 2026-12-04, results in Appendix R. WP16 (map scenery, **Milestone B**) done on 2026-12-04, results in Appendix S. WP17 (content integration) done on 2026-12-04, results in Appendix T. WP18 (suburban) done on 2026-12-04, results in Appendix U. WP19 (urban, **Milestone C**) done on 2026-12-04, results in Appendix V. Every scheduled WP is done. After WP19: the world viewer and draft routes (2026-12-04), in Appendix W.
 **Audience:** AI coding agents implementing and verifying the work packages in §6. Every claim is anchored to a file (and line where load-bearing). `D` = `src-extracted/deobfuscated.js`. Verify anchors before patching — line numbers drift.
 
 Companion docs: [`AGENTS.md`](AGENTS.md) (build pipeline, extension pattern, engine symbol map), [`API.md`](API.md) (integration API), [`docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md`](docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md) (content packs; names `wgs84` / OSM as the future extension point).
@@ -2372,3 +2372,60 @@ Added after a first look at the city. The kit's kerb ended square at a cross str
   - `c9bc7dfc34babd599dd3c3b4bf0ea046f3f7d48c452e10c089a134b7a9c8d6bf`
 
   Chunks 0-40 joined by commas hash to `4958873e12719d985fd57758ee813d1fd65f79eac51daa97e3f693131674ff77`.
+
+## Appendix W — World viewer and draft routes
+
+Added after WP19, to see what an import holds and to choose where the car starts. Before this, a pack could only be read as JSON, and a route needed the CLI, a pin and a rebuild before it could be driven.
+
+### W.1 What changed
+
+- **`world-viewer.html`** (repo root, beside `api-test.html`, linked from it) with **`tools/world-viewer/`**: plain ES modules served as they are, no build and no bundle.
+  - `scene.js` is pure: the decoded pack in metres with grids for hit tests (`buildScene`, `nearestEdge`, `buildingAt`, `zoneAt`, `nearestRoutableVertex`), route and corridor geometry (`routeGeometry`; `corridorRoad` replays the corridor with the engine recurrence, run-out included), the start node (`startNodeParam`), the draft build (`buildDraftChain`) and its outputs (`cliCommand`, `pinSnippet`).
+  - `viewer.js` is the page: a canvas map (pan, zoom, layers, roads coloured by class, lanes, speed limit or where each tag came from), hover and click inspection with OpenStreetMap links, the route tools, the Drive section and the live car.
+- **Draft routes** (`map:draft`, `?map=draft`).
+  - `packages/world-plan/src/chain/draft.js` (bundled into `world.js`; `DR_` / `dr` names) encodes and decodes the stored text: `prompt-drive/world-draft` version 1, the route's `route.json` and `corridor.json` with a label and a date, at most 2 MB, in `localStorage['pd-world-draft']`. Decoding names the chain by its own hashes (the corridor's LF text, and the route hash the corridor pins) and refuses anything else (`bad_draft`, `unsupported_version`).
+  - `src/world/registry.js`: `setWorldDraftPin` registers the draft's pin at boot, and `normaliseWorld` accepts `map: 'draft'` only with one (`no_draft` otherwise). The draft's id is `map:draft-<12 hex of the corridor hash>` and its progress suffix `_world-map-draft-<12 hex>`, so two drafts never share saved progress. `WORLD_MAPS`, `setWorldDraftPin` and `worldSuffix` are exported for the viewer (the bundle strips `export`).
+  - `src/world/loader.js` takes the chain files from the pin when it carries them, fetches only the pack and checks it as for any map world. The credit adds "DRAFT ROUTE, NOT PINNED".
+  - `src/world/WorldRoads.js`: `draft()`, `map().draft`, and the boot read of the stored draft (an unreadable one is logged and ignored).
+- **Docs:** README (World viewer), API.md (Draft routes, `world.map: 'draft'`, `no_draft`, `draft()`), and the `world.map` description in `src/api/config.js`.
+
+### W.2 Routing in the browser
+
+The viewer imports `buildMapChain` from `chain/chain.js`, with the router and corridor modules behind it, unchanged. A click snaps to the nearest routable vertex within the snap distance (`--snap-max`). The build runs twice: once on the clicked positions, then on the snapped vertex ids. So the request it records gives the same files byte for byte as the `world:route` command it prints (`--wp v<id>` per waypoint; `--hand`, `--turn-penalty` and `--snap-max` only when they differ from the defaults). A rejected route shows the router's code and message and marks `where` with a cross.
+
+### W.3 The start node
+
+The engine keeps the car 5 nodes past the first node it builds (`finalise()` at head + 5), and a fresh map load stands on `spawnNode` (5). The viewer turns a chosen node k into `?node=k-5` (no parameter at the spawn node). Before it opens the game it removes that world's `<seed>_<scene>_<topo><suffix>_node` keys, so saved progress does not override the choice.
+
+The game opens at `./?map=…&node=…&autostart=1`: the directory, not `index.html`, because `npx serve` redirects `/index.html` to `/index` and drops the query on the way. `window.open` with `noopener` cannot tell whether a popup was blocked, so the URL also stays as a link under the button.
+
+### W.4 Live car
+
+The viewer listens on the API's BroadcastChannel (`promptdrive`). `tick` events place the car (`posX`, `posZ`, `road.node`, `road.name`), and `world.info` says which pack and route the game runs, so the car is drawn only on the pack it drives. The arrow uses the engine's forward, (sin heading, cos heading) in x, z (`Ae.fwd`, D:19529), and falls back to the direction of travel.
+
+### W.5 Acceptance
+
+| Check | Result |
+| --- | --- |
+| Node tests | `packages/world-plan/test/draft.test.js`: round trip, hashes, 15 refusals. `test/world/viewer.test.js`: scene counts and bounds, hit tests, route geometry, the corridor road against the recurrence, start node, progress keys. `test/world/draft.test.js`: the committed Ingolstadt chain rebuilt byte for byte from clicks nudged off its waypoints, with its CLI command and pin; rejected routes; `?map=draft` from storage, fetching only the pack; `no_draft`, an unreadable draft, the fallback to rural; a tampered route, another pack and a missing pack fail closed. `test:world` 291 pass, `test:content` 47, `test:build` 6, `world:check` clean |
+| Pack in the browser | Ingolstadt checked in 252-648 ms (375 ms on the first load): 2,243 vertices, 2,819 edges, 5,828 buildings, 418 zones. `fixture-town@2026.12` through **Other pack…** in 444 ms, credited by its own licence (MIT), "no (drafts only)" |
+| Draft | A start on Hindenburgstraße and a destination on Asamstraße: 3.68 km, 366 nodes, sharpest turn 102.1°, tightest radius 15.17 m, tracking within 0.848 m, 0 self-proximity violations, built in 63 ms. The printed command, run in Node, wrote a corridor and a route with the hashes in the viewer's pin snippet (`e57475bf…`, `ad07df1c…`) |
+| Drive | Car start picked on the map at node 279 (2.73 km, Südliche Ringstraße), opened with `&node=274`: `map:draft-e57475bf9a4a` ready in 818 ms, "DRAFT ROUTE, NOT PINNED" shown, the car on node 279 and on the road |
+| Content | `content.map.check('ingolstadt-01', '2026.12')` answers `map_mismatch` (expected world `map:ingolstadt-01@2026.12`, loaded `map:draft-e57475bf9a4a`) |
+| Live car | The viewer shows the car on node 279 on Südliche Ringstraße, pointing along the road |
+
+Found and fixed during the browser check:
+
+- Placing the start armed the destination, and the **Set destination** button then disarmed it. The buttons now arm their mode, and Esc cancels.
+- The game opened through `/index.html` lost its query (W.3).
+- A parked car pointed east.
+- The router's ignored turn restrictions showed as bare codes; they now read as `world:route` prints them.
+
+### W.6 Not verified, known limits
+
+- A draft lives in one browser's storage (2 MB at most) and is not a content map. Committing it means running the printed command and pinning the result.
+- The viewer needs a web server (ES modules and `fetch`); it does not work from `file://`.
+- Committed chains the build does not pin (such as `maps/fixture-town-01/`) are not listed as routes.
+- The router ignores two turn restrictions in the Ingolstadt pack (`ways_not_at_via`) on every route; the viewer and the CLI both report them.
+- The live car needs the game in the same browser and origin (BroadcastChannel). While the game's tab is hidden, its ticks pause with the engine.
+- The game logs one 404 at load, for an image with a `null` source. The same request appears on a build without these changes, so it predates them.

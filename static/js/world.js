@@ -3209,6 +3209,135 @@ function decodeWorldPack(files, opts) {
 }
 
 
+/* --- draft.js --- */
+/**
+ * Draft routes: an unpinned map chain kept in the browser (world-viewer.html).
+ *
+ * The world viewer routes through a world pack in the page, with the same
+ * router and corridor builder as `world:route` (chain/chain.js), and stores
+ * the resulting route.json and corridor.json texts as one draft under
+ * localStorage key WORLD_DRAFT_KEY. The game drives it with `?map=draft`
+ * (world `map:draft`): the loader takes the two chain files from the draft
+ * instead of fetching them, and still fetches the pack and checks every link,
+ * the pack's own hashes included. A draft is not pinned by this build
+ * (WORLD_MAPS), so it is a development tool: content sessions refuse it and
+ * the page marks it. Committing it means running `world:route` and pinning the
+ * result like any other map.
+ *
+ * Stored text (JSON):
+ *   { format: WORLD_DRAFT_FORMAT, format_version: 1, created, label,
+ *     files: { 'route.json': <text>, 'corridor.json': <text> } }
+ *
+ * Plain ES module, no I/O. Bundled into world.js in one scope with
+ * src/world/ and the other world-plan modules: top-level names are
+ * WORLD_DRAFT_* / *WorldDraft, internals DR_ / dr.
+ */
+const WORLD_DRAFT_FORMAT = 'prompt-drive/world-draft';
+const WORLD_DRAFT_FORMAT_VERSION = 1;
+
+/** localStorage key of the one draft a browser keeps. */
+const WORLD_DRAFT_KEY = 'pd-world-draft';
+
+/** Largest draft text accepted (a 30 km route is about 0.1 MB). */
+const WORLD_DRAFT_MAX_BYTES = 2 * 1024 * 1024;
+
+const DR_SHA_RE = /^[0-9a-f]{64}$/;
+const DR_MAP_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const DR_VERSION_RE = /^\d{4}\.\d{2}(\.\d+)?$/;
+
+function drFail(code, message) {
+  return { ok: false, code: code, message: message };
+}
+
+function drParse(text, what) {
+  try {
+    return { ok: true, value: JSON.parse(text) };
+  } catch (e) {
+    return drFail('bad_draft', what + ' is not JSON (' + (e && e.message ? e.message : e) + ')');
+  }
+}
+
+/**
+ * Draft text of a built chain. `input` = `{ files: { 'route.json',
+ * 'corridor.json' }, label?, created? }` (files as buildMapChain returns them).
+ */
+function encodeWorldDraft(input) {
+  const inp = input || {};
+  const files = inp.files || {};
+  return JSON.stringify({
+    format: WORLD_DRAFT_FORMAT,
+    format_version: WORLD_DRAFT_FORMAT_VERSION,
+    created: typeof inp.created === 'string' ? inp.created : null,
+    label: typeof inp.label === 'string' ? inp.label : null,
+    files: { 'route.json': String(files['route.json']), 'corridor.json': String(files['corridor.json']) },
+  });
+}
+
+/**
+ * Read a draft text. Returns `{ ok: true, value }` or `{ ok: false, code:
+ * 'bad_draft' | 'unsupported_version', message }`. `value` = `{ label,
+ * created, map: '<id>@<ver>', world: '<id>@<ver>', worldSha256, hand,
+ * routeSha256, corridorSha256, length, waypoints, files }`: what the loader
+ * needs to check and drive the chain as it would a pinned one. The links
+ * between the files (route hash, pack hash, origin) are left to the loader,
+ * which checks them for every map.
+ */
+function decodeWorldDraft(text) {
+  if (typeof text !== 'string' || !text) return drFail('bad_draft', 'no draft');
+  if (text.length > WORLD_DRAFT_MAX_BYTES) return drFail('bad_draft', 'the draft is larger than ' + WORLD_DRAFT_MAX_BYTES + ' bytes');
+  const p = drParse(text, 'the draft');
+  if (!p.ok) return p;
+  const d = p.value;
+  if (!d || typeof d !== 'object' || d.format !== WORLD_DRAFT_FORMAT) return drFail('bad_draft', 'not a ' + WORLD_DRAFT_FORMAT + ' text');
+  if (d.format_version !== WORLD_DRAFT_FORMAT_VERSION) {
+    return drFail('unsupported_version', 'draft format_version ' + d.format_version + ' (this build reads ' + WORLD_DRAFT_FORMAT_VERSION + ')');
+  }
+  const files = d.files && typeof d.files === 'object' ? d.files : {};
+  const routeText = files['route.json'];
+  const corridorText = files['corridor.json'];
+  if (typeof routeText !== 'string' || typeof corridorText !== 'string') return drFail('bad_draft', 'the draft holds no route.json and corridor.json');
+  const cp = drParse(corridorText, 'corridor.json');
+  if (!cp.ok) return cp;
+  const rp = drParse(routeText, 'route.json');
+  if (!rp.ok) return rp;
+  const c = cp.value || {};
+  const r = rp.value || {};
+  if (c.format !== 'prompt-drive/corridor') return drFail('bad_draft', 'corridor.json is not a prompt-drive/corridor file');
+  if (r.format !== 'prompt-drive/route') return drFail('bad_draft', 'route.json is not a prompt-drive/route file');
+  const map = c.map || {};
+  const world = c.world || {};
+  if (!DR_MAP_RE.test(String(map.id)) || !DR_VERSION_RE.test(String(map.version))) return drFail('bad_draft', 'corridor.json names no map <id>@<version>');
+  if (!DR_MAP_RE.test(String(world.id)) || !DR_VERSION_RE.test(String(world.version)) || !DR_SHA_RE.test(String(world.sha256))) {
+    return drFail('bad_draft', 'corridor.json names no world pack <id>@<version> and its SHA-256');
+  }
+  if (c.hand !== 'left' && c.hand !== 'right') return drFail('bad_draft', 'corridor.json names no traffic hand');
+  if (!DR_SHA_RE.test(String(c.route))) return drFail('bad_draft', 'corridor.json names no route hash');
+  const route = r.route || {};
+  const request = r.request || {};
+  return {
+    ok: true,
+    value: {
+      label: typeof d.label === 'string' ? d.label : null,
+      created: typeof d.created === 'string' ? d.created : null,
+      map: map.id + '@' + map.version,
+      world: world.id + '@' + world.version,
+      worldSha256: world.sha256,
+      hand: c.hand,
+      routeSha256: c.route,
+      corridorSha256: pkSha256Hex(corridorText.replace(/\r\n/g, '\n')),
+      length: typeof route.length === 'number' ? route.length : null,
+      waypoints: Array.isArray(request.waypoints) ? request.waypoints.length : null,
+      files: { 'route.json': routeText, 'corridor.json': corridorText },
+    },
+  };
+}
+
+/** SHA-256 of a route.json text as a corridor pins it (canonical JSON). */
+function worldDraftRouteSha(routeText) {
+  return pkSha256Hex(pkCanonicalJson(JSON.parse(routeText)));
+}
+
+
 /* --- projection.js --- */
 // Local metric projection between WGS84 and the engine's world frame.
 //
@@ -7317,6 +7446,12 @@ function createUrbanPlan(opts) {
  * takes no table, lanes, deco, pose or hand: its corridor.json brings them,
  * and the loader (loader.js) fetches it and checks it against the pins below
  * before the engine builds any road (worlds-plan.md WP15).
+ *
+ * One more map is not pinned: 'draft' (`map:draft`, `?map=draft`), the draft
+ * route the world viewer (world-viewer.html) stores in this browser
+ * (packages/world-plan/src/chain/draft.js). The facade registers it at boot
+ * (setWorldDraftPin); without one, `map:draft` answers no_draft. Its id
+ * names its corridor ('map:draft-<12 hex>'), so drafts never share progress.
  */
 
 
@@ -7387,6 +7522,42 @@ const WORLD_MAPS = {
 
 /** '<mapId>@<version>': lower-case id, version of letters, digits and . _ - */
 const WORLD_MAP_NAME = /^[a-z0-9][a-z0-9-]{0,63}@[0-9A-Za-z][0-9A-Za-z._-]{0,31}$/;
+
+/** The map name of the stored draft route (see the header). */
+const WORLD_DRAFT_MAP = 'draft';
+
+/** Pin of the stored draft, set by the facade at boot; null when none is stored. */
+let worldDraftPin = null;
+
+/**
+ * Register the stored draft (decodeWorldDraft's value) as map 'draft', or
+ * clear it (null). Its pin is made from the draft itself: the loader then
+ * checks the chain's links and the pack's hashes as for a pinned map.
+ */
+function setWorldDraftPin(draft) {
+  if (!draft) {
+    worldDraftPin = null;
+    return;
+  }
+  const km = typeof draft.length === 'number' ? ', ' + (draft.length / 1000).toFixed(2) + ' km' : '';
+  worldDraftPin = {
+    label: (draft.label || 'Draft route on ' + draft.world + km) + ' (draft, not pinned)',
+    hand: draft.hand,
+    world: draft.world,
+    worldSha256: draft.worldSha256,
+    routeSha256: draft.routeSha256,
+    corridorSha256: draft.corridorSha256,
+    draft: true,
+    map: draft.map,
+    files: { 'route.json': draft.files['route.json'], 'corridor.json': draft.files['corridor.json'] },
+  };
+}
+
+/** Pin of map `name`: a pinned map, the registered draft, or null. */
+function worldMapPin(name) {
+  if (name === WORLD_DRAFT_MAP) return worldDraftPin;
+  return hasOwn(WORLD_MAPS, name) ? WORLD_MAPS[name] : null;
+}
 
 const WORLD_KIND_LABELS = {
   rural: 'Rural (native road)',
@@ -7711,10 +7882,11 @@ function normaliseWorld(input) {
   // learns that this map is missing rather than that no map loads at all.
   if (kind === 'map' && cfg.map != null) {
     if (typeof cfg.map !== 'string') return worldError('bad_config', 'map must be a string "<mapId>@<version>"');
-    if (!WORLD_MAP_NAME.test(cfg.map)) {
+    if (cfg.map === WORLD_DRAFT_MAP) {
+      if (!worldDraftPin) return worldError('no_draft', 'no draft route is stored in this browser; build one in world-viewer.html');
+    } else if (!WORLD_MAP_NAME.test(cfg.map)) {
       return worldError('bad_spec', 'a map is named <mapId>@<version>, e.g. ingolstadt-01@2027.01');
-    }
-    if (!hasOwn(WORLD_MAPS, cfg.map)) {
+    } else if (!hasOwn(WORLD_MAPS, cfg.map)) {
       const known = Object.keys(WORLD_MAPS);
       return worldError('unknown_map', 'no map world ' + cfg.map + ' in this build (' +
         (known.length ? 'known: ' + known.join(', ') : 'none ships yet') +
@@ -7786,7 +7958,10 @@ function normaliseWorld(input) {
 
 /** Traffic hand of a config: 'right' or 'left'. A map world's is pinned. */
 function worldHand(cfg) {
-  if (cfg && cfg.kind === 'map') return hasOwn(WORLD_MAPS, cfg.map) && WORLD_MAPS[cfg.map].hand === 'right' ? 'right' : 'left';
+  if (cfg && cfg.kind === 'map') {
+    const pin = worldMapPin(cfg.map);
+    return pin && pin.hand === 'right' ? 'right' : 'left';
+  }
   return cfg && cfg.hand === 'right' ? 'right' : 'left';
 }
 
@@ -7808,7 +7983,8 @@ function worldSpec(cfg) {
  */
 function worldId(cfg) {
   if (!cfg || cfg.kind === 'rural') return 'rural';
-  // A map's name pins its geometry and its hand.
+  // A map's name pins its geometry and its hand; a draft's corridor does.
+  if (cfg.kind === 'map' && cfg.map === WORLD_DRAFT_MAP) return 'map:draft-' + (worldDraftPin ? worldDraftPin.corridorSha256.slice(0, 12) : 'none');
   if (cfg.kind === 'map') return 'map:' + cfg.map;
   const hand = worldHand(cfg) === 'right' ? '/rh' : '';
   // A synthetic world is a function of the seed, which the progress key
@@ -7891,8 +8067,8 @@ function resolveWorld(cfg) {
     // The road, lanes, roadside and start pose arrive with the corridor: the
     // facade fills them in from the loader's result (WorldRoads.js adoptMap)
     // before the engine builds any road. Until then the descriptor holds the
-    // pins.
-    const pin = WORLD_MAPS[cfg.map];
+    // pins. A draft's chain is named by its own corridor (draft.map).
+    const pin = worldMapPin(cfg.map);
     return {
       id: id,
       kind: 'map',
@@ -7910,7 +8086,7 @@ function resolveWorld(cfg) {
       pose0: null,
       suffix: worldSuffix(cfg),
       terrain: terrain,
-      map: { name: cfg.map, pin: Object.assign({}, pin) },
+      map: { name: pin.draft ? pin.map : cfg.map, pin: Object.assign({}, pin), draft: !!pin.draft },
     };
   }
   if (hasOwn(WORLD_SYNTHETIC, cfg.kind)) {
@@ -7976,7 +8152,9 @@ function listWorlds() {
     hands: WORLD_HANDS.slice(),
     terrains: Object.keys(TERRAIN_PROFILES).map((name) => ({ name: name, label: TERRAIN_PROFILES[name].label })),
     decoProfiles: Object.keys(DECO_PROFILES).map((name) => Object.assign({ name: name }, DECO_PROFILES[name])),
-    maps: Object.keys(WORLD_MAPS).map((name) => ({ spec: 'map:' + name, map: name, label: WORLD_MAPS[name].label, hand: WORLD_MAPS[name].hand, world: WORLD_MAPS[name].world })),
+    maps: Object.keys(WORLD_MAPS)
+      .map((name) => ({ spec: 'map:' + name, map: name, label: WORLD_MAPS[name].label, hand: WORLD_MAPS[name].hand, world: WORLD_MAPS[name].world }))
+      .concat(worldDraftPin ? [{ spec: 'map:' + WORLD_DRAFT_MAP, map: WORLD_DRAFT_MAP, label: worldDraftPin.label, hand: worldDraftPin.hand, world: worldDraftPin.world, draft: true }] : []),
     tests: Object.keys(WORLD_TEST_TABLES).map((name) => ({
       spec: 'test:' + name,
       label: WORLD_TEST_TABLES[name].label,
@@ -8116,6 +8294,12 @@ class WorldStore {
  * fetch and are checked against the manifest verified here (pack.js
  * decodeWorldPack, which re-checks the pack id): the map scenery stands its
  * buildings and side streets from them. They fail closed like the rest.
+ *
+ * A draft route (`map:draft`, chain/draft.js) brings its route.json and
+ * corridor.json in its pin (`pin.files`, from this browser's storage); they
+ * are not fetched, and every check below still runs: the pin's hashes are the
+ * draft's own, so what a draft cannot fake is the pack, which is fetched and
+ * checked against the pack id the corridor names.
  *
  * Bundled into world.js in one scope with registry.js (checkSegments,
  * checkPose, WORLD_LIMITS, worldLaneWidth, expandWorldSegments) and the
@@ -8384,6 +8568,7 @@ function ldVerifyChain(name, pin, texts) {
     ok: true,
     map: Object.assign(dec.value, {
       name: name,
+      draft: !!pin.draft,
       hand: c.hand,
       world: { id: w.id, version: w.version, sha256: packSha },
       route: routeSha,
@@ -8408,7 +8593,7 @@ function loadMapWorld(name, pin, opts) {
   if (!fetchFn) return Promise.resolve(ldFail('fetch_failed', 'corridor.json', 'this page cannot fetch files'));
   const urls = ldUrls(name, pin, o.base == null ? './' : String(o.base));
   const names = Object.keys(urls);
-  const one = (f) =>
+  const fetchOne = (f) =>
     Promise.resolve()
       .then(() => fetchFn(urls[f]))
       .then((res) => {
@@ -8416,6 +8601,9 @@ function loadMapWorld(name, pin, opts) {
         return res.text().then((text) => ({ ok: true, text: text }));
       })
       .catch((e) => ldFail('fetch_failed', f, urls[f] + ': ' + (e && e.message ? e.message : e)));
+  // A draft's chain files travel in its pin.
+  const own = pin.files && typeof pin.files === 'object' ? pin.files : {};
+  const one = (f) => (typeof own[f] === 'string' ? Promise.resolve({ ok: true, text: own[f] }) : fetchOne(f));
   return Promise.all(names.map(one)).then((got) => {
     const texts = {};
     for (let i = 0; i < names.length; i++) {
@@ -8511,13 +8699,18 @@ function ldPlaceCredit() {
   if (el.parentElement !== parent) parent.appendChild(el);
 }
 
-function ldShowCredit(licence) {
+function ldShowCredit(licence, draft) {
   if (typeof document === 'undefined' || !document.body || document.getElementById(LD_CREDIT_ID)) return null;
   const lic = licence || {};
   const osm = lic.id === 'ODbL-1.0' && /OpenStreetMap/.test(String(lic.attribution || ''));
   const root = ldEl('div', 'position:absolute;left:6px;top:4px;font:11px/1.3 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;' +
     'color:rgba(255,255,255,0.82);text-shadow:0 0 3px rgba(0,0,0,0.9);pointer-events:none;user-select:none');
   root.id = LD_CREDIT_ID;
+  // A draft route is marked wherever the map credit shows.
+  if (draft) {
+    const tag = ldEl('span', 'display:inline-block;margin-right:6px;padding:0 4px;border-radius:3px;background:rgba(200,120,0,0.85);color:#fff;text-shadow:none;font-weight:600', 'DRAFT ROUTE, NOT PINNED');
+    root.append(tag);
+  }
   if (osm) {
     root.append('Map data © ');
     const a = ldEl('a', 'color:inherit;pointer-events:auto', 'OpenStreetMap contributors');
@@ -8526,7 +8719,7 @@ function ldShowCredit(licence) {
     a.rel = 'noopener noreferrer';
     root.append(a, ' (ODbL)');
   } else {
-    root.textContent = 'Map data: ' + (lic.attribution || 'see the world pack licence') + (lic.id ? ' (' + lic.id + ')' : '');
+    root.append('Map data: ' + (lic.attribution || 'see the world pack licence') + (lic.id ? ' (' + lic.id + ')' : ''));
   }
   document.body.appendChild(root);
   ldPlaceCredit();
@@ -11242,7 +11435,13 @@ function scBoxArrays(size) {
  *                                    sha256 }, route, corridor (SHA-256s),
  *                                    origin { lat, lon }, nodes, routeEndNode,
  *                                    edges, junctions, licence, osmBase, ms,
- *                                    error { code, file, message } }, or null
+ *                                    error { code, file, message }, draft },
+ *                                    or null; draft is true on map:draft
+ *   WorldRoads.draft()            -> the draft route stored in this browser
+ *                                    (world-viewer.html), driven as map:draft:
+ *                                    { map, world, worldSha256, hand, label,
+ *                                    created, length, waypoints, routeSha256,
+ *                                    corridorSha256 }, or null
  *   WorldRoads.roadAt(k)          -> the OpenStreetMap edge under node k of a
  *                                    loaded map world { node, edge, dir, name,
  *                                    ref, cls, junctions (OSM node ids crossed
@@ -11364,6 +11563,7 @@ function scBoxArrays(size) {
 
 
 
+
 /**
  * The seed the engine will use, read as it reads it at load (localStorage
  * 'seed', overridden by a raw ?seed=), or null. Only a fallback: the engine
@@ -11445,7 +11645,7 @@ function bootWorld(store) {
   }
   const world = resolveWorld(store.get());
   if (world.map) {
-    console.log('WorldRoads: map world ' + world.map.name + ' (loading its corridor; the road waits for it)');
+    console.log('WorldRoads: map world ' + world.map.name + (world.map.draft ? ' (a draft route from this browser, not pinned; loading it; the road waits for it)' : ' (loading its corridor; the road waits for it)'));
   } else if (world.guided && world.generator) {
     console.log('WorldRoads: guided world ' + world.id + ' (endless, laid out from the scene seed by ' + world.generator.kind + ' v' + world.generator.version + ')');
   } else if (world.guided) {
@@ -11481,6 +11681,29 @@ function setWorld(input) {
   return res;
 }
 
+/**
+ * The draft route stored in this browser (world-viewer.html), registered as
+ * map 'draft' before the stored world is read; null when none is stored or
+ * it cannot be read (map:draft then answers no_draft).
+ */
+function readWorldDraft() {
+  let text = null;
+  try {
+    text = typeof localStorage !== 'undefined' ? localStorage.getItem(WORLD_DRAFT_KEY) : null;
+  } catch (_e) {
+    return null;
+  }
+  if (text == null) return null;
+  const res = decodeWorldDraft(text);
+  if (!res.ok) {
+    console.warn('WorldRoads: the stored draft route cannot be read (' + res.code + ': ' + res.message + '); map:draft is unavailable');
+    return null;
+  }
+  setWorldDraftPin(res.value);
+  return res.value;
+}
+
+const worldDraft = readWorldDraft();
 const worldStore = new WorldStore();
 const worldBoot = bootWorld(worldStore);
 const worldActive = worldBoot.world;
@@ -11929,7 +12152,7 @@ function adoptMap(rt) {
   worldMapSource = planMapScenery(rt);
   initScenery();
   console.log('WorldRoads: map world ' + worldMap.name + ' checked in ' + rt.ms + ' ms (' + rt.nodes + ' table nodes, route ends at node ' + rt.routeEndNode + ', ' + rt.edges.length + ' edges)');
-  ldShowCredit(rt.licence);
+  ldShowCredit(rt.licence, rt.draft);
   emitWorld('load', describeMap());
   const run = worldMap.run;
   worldMap.run = null;
@@ -11992,6 +12215,7 @@ function describeMap() {
     osmBase: rt ? rt.osmBase : null,
     ms: worldMap.ms,
     error: worldMap.error ? Object.assign({}, worldMap.error) : null,
+    draft: !!worldActive.map.draft,
   };
 }
 
@@ -12136,6 +12360,12 @@ const WorldRoads = {
   },
   /** A map world's chain and load state (see header), or null. */
   map: () => describeMap(),
+  /** The draft route stored in this browser (see header), or null. */
+  draft() {
+    if (!worldDraft) return null;
+    const d = worldDraft;
+    return { map: d.map, world: d.world, worldSha256: d.worldSha256, hand: d.hand, label: d.label, created: d.created, length: d.length, waypoints: d.waypoints, routeSha256: d.routeSha256, corridorSha256: d.corridorSha256 };
+  },
   /** The OpenStreetMap edge under node k of a loaded map world, or null. */
   roadAt: (k) => roadAtNode(Number(k)),
   /** WGS84 degrees -> world { x, z } metres, or null without a geographic reference. */

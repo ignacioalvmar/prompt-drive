@@ -55,6 +55,7 @@ npm run build
 | `src/api/`                                  | Integration API (`window.PromptDrive`) — see [`API.md`](API.md) |
 | `worlds/`, `maps/`                          | OpenStreetMap world packs and routes through them (see below) |
 | `api-test.html`                             | Local API test console                      |
+| `world-viewer.html`, `tools/world-viewer/`  | World viewer: see a world pack, build a draft route, pick where the car starts |
 | `src-extracted/deobfuscated.js`             | Deobfuscated game bundle; input for patches |
 | `scripts/build-*.js`                        | Build pipeline                              |
 | `static/js/main.ca6b3355.chunk.original.js` | Minified upstream bundle for re-extraction  |
@@ -451,6 +452,28 @@ npm run world:import -- --id <id> --version <ver> --bbox <s,w,n,e> --keep-raw --
 npm run world:route  -- --world <id>@<ver> --map <id>@<ver> --wp v<vertex> --wp v<vertex>
 npm run world:check     # re-imports every pack from its kept source and rebuilds every map, offline
 ```
+
+**World viewer.** [`world-viewer.html`](world-viewer.html) (served beside the
+sim, e.g. `http://localhost:3000/world-viewer.html`, and linked from the API
+console) draws what a pack holds on a 2D map: roads by class, lanes, speed
+limit or where each tag came from, one-way arrows, buildings, land use,
+signals and turn restrictions, the import area and the pinned routes with the
+engine road that follows them. Hover or click anything to inspect it, with a
+link to the OpenStreetMap way. **Other pack…** opens any pack under
+`worlds/`, pinned or not, after checking every file against its manifest.
+
+Click a start, a destination and optional stops anywhere on the network: the
+viewer routes in the browser with the same router and corridor code as
+`world:route`, shows the route, its length, turns and checks, or why it was
+rejected, and prints the `world:route` command that writes the same files
+byte for byte, with the `WORLD_MAPS` pin to commit them. Pick where the car
+starts on any route (on the map or with a slider), then **Drive in the
+simulation**: a pinned route opens with `?map=<id>@<ver>&node=…`, a draft is
+stored in this browser and opens with `?map=draft`. A draft drives exactly
+like a pinned map (the pack is still checked against its hashes) but is
+marked "DRAFT ROUTE, NOT PINNED" in the game, keeps its own saved progress,
+and is not a content map, so content sessions refuse it. While the sim runs
+in another tab of the same browser, the viewer shows the car on the map.
 
 Committed so far:
 

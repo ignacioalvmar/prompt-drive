@@ -114,7 +114,13 @@
  *                                    sha256 }, route, corridor (SHA-256s),
  *                                    origin { lat, lon }, nodes, routeEndNode,
  *                                    edges, junctions, licence, osmBase, ms,
- *                                    error { code, file, message } }, or null
+ *                                    error { code, file, message }, draft },
+ *                                    or null; draft is true on map:draft
+ *   WorldRoads.draft()            -> the draft route stored in this browser
+ *                                    (world-viewer.html), driven as map:draft:
+ *                                    { map, world, worldSha256, hand, label,
+ *                                    created, length, waypoints, routeSha256,
+ *                                    corridorSha256 }, or null
  *   WorldRoads.roadAt(k)          -> the OpenStreetMap edge under node k of a
  *                                    loaded map world { node, edge, dir, name,
  *                                    ref, cls, junctions (OSM node ids crossed
@@ -235,6 +241,7 @@ import { URBAN_STREAM, URBAN_RULES, urbanFeatureSource } from '../../packages/wo
 import { SUBURB_CHUNK } from '../../packages/world-plan/src/suburb/plan.js';
 import { URBAN_CHUNK } from '../../packages/world-plan/src/urban/plan.js';
 import { createSteerCorridor } from '../../packages/world-plan/src/corridor/steer.js';
+import { WORLD_DRAFT_KEY, decodeWorldDraft } from '../../packages/world-plan/src/chain/draft.js';
 
 /**
  * The seed the engine will use, read as it reads it at load (localStorage
@@ -317,7 +324,7 @@ function bootWorld(store) {
   }
   const world = resolveWorld(store.get());
   if (world.map) {
-    console.log('WorldRoads: map world ' + world.map.name + ' (loading its corridor; the road waits for it)');
+    console.log('WorldRoads: map world ' + world.map.name + (world.map.draft ? ' (a draft route from this browser, not pinned; loading it; the road waits for it)' : ' (loading its corridor; the road waits for it)'));
   } else if (world.guided && world.generator) {
     console.log('WorldRoads: guided world ' + world.id + ' (endless, laid out from the scene seed by ' + world.generator.kind + ' v' + world.generator.version + ')');
   } else if (world.guided) {
@@ -353,6 +360,29 @@ function setWorld(input) {
   return res;
 }
 
+/**
+ * The draft route stored in this browser (world-viewer.html), registered as
+ * map 'draft' before the stored world is read; null when none is stored or
+ * it cannot be read (map:draft then answers no_draft).
+ */
+function readWorldDraft() {
+  let text = null;
+  try {
+    text = typeof localStorage !== 'undefined' ? localStorage.getItem(WORLD_DRAFT_KEY) : null;
+  } catch (_e) {
+    return null;
+  }
+  if (text == null) return null;
+  const res = decodeWorldDraft(text);
+  if (!res.ok) {
+    console.warn('WorldRoads: the stored draft route cannot be read (' + res.code + ': ' + res.message + '); map:draft is unavailable');
+    return null;
+  }
+  setWorldDraftPin(res.value);
+  return res.value;
+}
+
+const worldDraft = readWorldDraft();
 const worldStore = new WorldStore();
 const worldBoot = bootWorld(worldStore);
 const worldActive = worldBoot.world;
@@ -801,7 +831,7 @@ function adoptMap(rt) {
   worldMapSource = planMapScenery(rt);
   initScenery();
   console.log('WorldRoads: map world ' + worldMap.name + ' checked in ' + rt.ms + ' ms (' + rt.nodes + ' table nodes, route ends at node ' + rt.routeEndNode + ', ' + rt.edges.length + ' edges)');
-  ldShowCredit(rt.licence);
+  ldShowCredit(rt.licence, rt.draft);
   emitWorld('load', describeMap());
   const run = worldMap.run;
   worldMap.run = null;
@@ -864,6 +894,7 @@ function describeMap() {
     osmBase: rt ? rt.osmBase : null,
     ms: worldMap.ms,
     error: worldMap.error ? Object.assign({}, worldMap.error) : null,
+    draft: !!worldActive.map.draft,
   };
 }
 
@@ -1008,6 +1039,12 @@ const WorldRoads = {
   },
   /** A map world's chain and load state (see header), or null. */
   map: () => describeMap(),
+  /** The draft route stored in this browser (see header), or null. */
+  draft() {
+    if (!worldDraft) return null;
+    const d = worldDraft;
+    return { map: d.map, world: d.world, worldSha256: d.worldSha256, hand: d.hand, label: d.label, created: d.created, length: d.length, waypoints: d.waypoints, routeSha256: d.routeSha256, corridorSha256: d.corridorSha256 };
+  },
   /** The OpenStreetMap edge under node k of a loaded map world, or null. */
   roadAt: (k) => roadAtNode(Number(k)),
   /** WGS84 degrees -> world { x, z } metres, or null without a geographic reference. */
