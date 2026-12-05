@@ -1,0 +1,26 @@
+{
+  "version": 0.6,
+  "generator": "prompt-drive world-plan test fixture",
+  "osm3s": {
+    "timestamp_osm_base": "2026-01-01T00:00:00Z",
+    "copyright": "Synthetic test data for Prompt Drive. Not OpenStreetMap data."
+  },
+  "elements": [
+    {"type":"node","id":10,"lat":48.7651,"lon":11.4209795},
+    {"type":"node","id":11,"lat":48.7651,"lon":11.4223397},
+    {"type":"node","id":12,"lat":48.7651,"lon":11.4237,"tags":{"highway":"traffic_signals"}},
+    {"type":"node","id":13,"lat":48.7651,"lon":11.4250603},
+    {"type":"node","id":14,"lat":48.7642008,"lon":11.4237},
+    {"type":"node","id":17,"lat":48.7633015,"lon":11.4237},
+    {"type":"node","id":22,"lat":48.7659992,"lon":11.4237},
+    {"type":"node","id":23,"lat":48.7668985,"lon":11.4237},
+    {"type":"way","id":201,"nodes":[10,11],"tags":{"highway":"secondary","name":"Ost-West-Straße"}},
+    {"type":"way","id":202,"nodes":[11,12,13],"tags":{"highway":"secondary","name":"Ost-West-Straße"}},
+    {"type":"way","id":203,"nodes":[12,14],"tags":{"highway":"tertiary"}},
+    {"type":"way","id":204,"nodes":[12,22],"tags":{"highway":"tertiary"}},
+    {"type":"way","id":205,"nodes":[22,23],"tags":{"highway":"tertiary","maxspeed":"30"}},
+    {"type":"way","id":206,"nodes":[14,17],"tags":{"highway":"tertiary"}},
+    {"type":"relation","id":2001,"members":[{"type":"way","ref":204,"role":"from"},{"type":"node","ref":12,"role":"via"},{"type":"way","ref":202,"role":"to"}],"tags":{"type":"restriction","restriction":"no_left_turn"}},
+    {"type":"relation","id":2002,"members":[{"type":"way","ref":201,"role":"from"},{"type":"node","ref":11,"role":"via"},{"type":"way","ref":202,"role":"to"}],"tags":{"type":"restriction","restriction":"only_straight_on"}}
+  ]
+}

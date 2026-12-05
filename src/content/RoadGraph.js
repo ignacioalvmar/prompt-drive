@@ -196,6 +196,13 @@ export class RoadGraph {
     this.minI = idx[0];
     this.maxI = idx[idx.length - 1];
     this._seedRange = [this.minI, this.maxI];
+    // Nodes already recorded past the committed extent carry on the chain (a
+    // map world's graph ends at its route end; the car may drive on). They
+    // lie outside _seedRange, so a replaced road drops them (_resetLive).
+    for (let i = this.maxI + 1; prev.has(i); i++) {
+      this.nodes.set(i, prev.get(i));
+      this.maxI = i;
+    }
     this.seeded = { map_id: graph.map_id, map_version: graph.map_version };
     this.mismatches = [];
     // Re-check everything recorded from the live road so far against the seed.

@@ -13,6 +13,17 @@
  * `PromptDrive.content.map.exportGraph()` in the console (or the API), save the
  * JSON under maps/, run `node scripts/content/export-slots.js`, and paste the
  * printed fingerprint here.
+ *
+ * Map worlds (worlds-plan.md WP17) are pinned differently: `world` names the
+ * map world the engine must run (WorldRoads, `map:<id>@<version>`), and `pins`
+ * repeat its WORLD_MAPS pins (src/world/registry.js): the corridor.json text
+ * hash and the world-pack id. Their road-graph.json and slots.json are not
+ * captured but derived from the chain by `npm run world:route`, and
+ * `npm run world:check` rebuilds them byte for byte. The seed and topography
+ * play no part in a map world, so the scene pins only the scene name and the
+ * start node; the fingerprint is the graph's own nodes (the live road equals
+ * the corridor replay, WP15). Rebuilding the chain changes the pins: update
+ * both registries in the same commit.
  */
 
 export const CONTENT_MAPS = [
@@ -35,6 +46,28 @@ export const CONTENT_MAPS = [
       ],
     },
   },
+  {
+    map_id: 'ingolstadt-01',
+    map_version: '2026.12',
+    label: 'Ingolstadt 01: 3.05 km round the north of the old town (map world, OpenStreetMap, right-hand traffic)',
+    // The map world the engine must run, and its pins (= WORLD_MAPS).
+    world: 'map:ingolstadt-01@2026.12',
+    pins: {
+      world_sha256: 'c01be2d55429cd3b525376edc12075ba5ba7293f75ed782f2094617c42ae07f2',
+      corridor_sha256: '99072e1afd3fbd192082263432b1af6c2e57a13a1dbf035b263299750101b5d2',
+    },
+    hand: 'right',
+    scene: { sceneName: 'Hills', startNode: 0 },
+    start_node: 'n_5',
+    // Nodes of the committed road-graph.json (the corridor replay).
+    fingerprint: {
+      tolerance_m: 0.5,
+      points: [
+        [0, -1298.9, -383.75], [50, -853.78, -266.9], [100, -582.44, -677.65], [150, -126.25, -861.02],
+        [200, 342.93, -794.18], [250, 714.67, -540.2], [300, 1132.64, -741.29],
+      ],
+    },
+  },
 ];
 
 export function mapsPath(entry, file) {
@@ -44,6 +77,29 @@ export function mapsPath(entry, file) {
 export function findContentMap(mapId, mapVersion) {
   return CONTENT_MAPS.find((m) => m.map_id === mapId && (mapVersion == null || m.map_version === mapVersion)) || null;
 }
+
+/** Id of the world this page runs (WorldRoads), 'rural' when none is loaded. */
+function activeWorldId() {
+  try {
+    const wr = typeof window !== 'undefined' ? window.WorldRoads : null;
+    const a = wr && wr.active ? wr.active() : null;
+    return a && typeof a.id === 'string' ? a.id : 'rural';
+  } catch (_e) {
+    return 'rural';
+  }
+}
+
+/** The map world WorldRoads runs ({ state, world, corridor, error, ... }), or null. */
+function liveMapWorld() {
+  try {
+    const wr = typeof window !== 'undefined' ? window.WorldRoads : null;
+    return wr && wr.map ? wr.map() : null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+const short = (sha) => (typeof sha === 'string' ? sha.slice(0, 12) : String(sha));
 
 /** Compare the live scene config + road against a registry entry. */
 export function checkLiveMap(entry, handles, roadGraph) {
@@ -63,6 +119,41 @@ export function checkLiveMap(entry, handles, roadGraph) {
         ok: false,
         code: 'map_mismatch',
         message: `Map ${entry.map_id} ${entry.map_version} expected (${k} "${entry.scene[k]}"), loaded ${k} "${live[k]}"`,
+      };
+    }
+  }
+  // A map is pinned on the native rural road (no `world` field) or on one map
+  // world. Any other world builds a different road; say so at once.
+  const wantWorld = entry.world || 'rural';
+  const liveWorld = activeWorldId();
+  if (liveWorld !== wantWorld) {
+    return {
+      ok: false,
+      code: 'map_mismatch',
+      message: `Map ${entry.map_id} ${entry.map_version} expected world "${wantWorld}", loaded world "${liveWorld}"`,
+    };
+  }
+  // A map world must have loaded, and loaded the chain this entry pins.
+  if (entry.pins) {
+    const mw = liveMapWorld();
+    if (!mw || mw.state === 'loading') return { ok: false, code: 'map_pending', message: `Map world ${wantWorld} is still loading` };
+    if (mw.state !== 'ready') {
+      const err = mw.error || {};
+      return {
+        ok: false,
+        code: 'map_load_failed',
+        message: `Map world ${wantWorld} failed to load` + (err.code ? ` (${err.code}${err.file ? ' in ' + err.file : ''})` : ''),
+        detail: mw.error ? Object.assign({}, mw.error) : null,
+      };
+    }
+    const live = { world_sha256: mw.world ? mw.world.sha256 : null, corridor_sha256: mw.corridor };
+    if (live.world_sha256 !== entry.pins.world_sha256 || live.corridor_sha256 !== entry.pins.corridor_sha256) {
+      return {
+        ok: false,
+        code: 'map_mismatch',
+        message: `Map ${entry.map_id} ${entry.map_version} pins corridor ${short(entry.pins.corridor_sha256)} on pack ${short(entry.pins.world_sha256)}, ` +
+          `the map world runs corridor ${short(live.corridor_sha256)} on pack ${short(live.world_sha256)}`,
+        detail: { expected: Object.assign({}, entry.pins), live },
       };
     }
   }

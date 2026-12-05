@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<link rel="icon" href="./favicon_circle.svg" />
+<title>Prompt Drive — World Viewer</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #181b22; --panel2: #1f232c; --line: #2a2f3a;
+    --txt: #e6e9ef; --dim: #9aa3b2; --accent: #4da3ff; --ok: #46d18b; --warn: #ffcf5c; --err: #ff6b6b;
+    --draft: #ff8a1f;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 13px/1.45 system-ui, sans-serif; background: var(--bg); color: var(--txt); height: 100vh; overflow: hidden; }
+  .app { display: grid; grid-template-rows: auto 1fr; height: 100vh; }
+  .head { padding: 10px 16px 8px; border-bottom: 1px solid var(--line); display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+  h1 { font-size: 15px; margin: 0 0 2px; letter-spacing: .3px; }
+  .sub { color: var(--dim); font-size: 11.5px; margin: 0; }
+  .sub a, .head a { color: var(--accent); }
+  .headright { display: flex; gap: 12px; white-space: nowrap; font-size: 12px; }
+  .main { display: grid; grid-template-columns: 380px 1fr; min-height: 0; }
+  aside { overflow-y: auto; border-right: 1px solid var(--line); padding: 10px; display: flex; flex-direction: column; gap: 10px; }
+  .group { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+  .group > h3 { font-size: 11.5px; text-transform: uppercase; letter-spacing: .5px; color: var(--dim); margin: 0; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+  .group .body { padding: 8px 12px 10px; }
+  .row { display: grid; grid-template-columns: 112px 1fr; gap: 8px; align-items: center; margin: 5px 0; }
+  .row label { color: var(--dim); font-size: 12px; }
+  input, select, button, textarea { font: inherit; color: var(--txt); }
+  input, select { background: #11141a; border: 1px solid var(--line); border-radius: 6px; padding: 4px 7px; width: 100%; }
+  input[type=checkbox] { width: auto; margin: 0 6px 0 0; vertical-align: -2px; }
+  input[type=range] { padding: 0; }
+  button { background: var(--accent); color: #06121f; border: 0; border-radius: 6px; padding: 5px 11px; cursor: pointer; font-weight: 600; }
+  button.sec { background: #2b313d; color: var(--txt); }
+  button.go { background: var(--ok); color: #03210f; }
+  button.danger { background: #3a2226; color: var(--err); }
+  button.mode.active { outline: 2px solid var(--warn); outline-offset: 1px; }
+  button:disabled { opacity: .4; cursor: not-allowed; }
+  .btnrow { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+  .setrow { display: flex; gap: 6px; }
+  .setrow input, .setrow select { flex: 1; }
+  .setrow button { flex: 0 0 auto; }
+  .hint { color: var(--dim); font-size: 11px; margin: 6px 0 0; }
+  .hint b { color: var(--txt); font-weight: 600; }
+  .status { font-size: 12px; margin-top: 6px; }
+  .status.err { color: var(--err); }
+  .status.warn { color: var(--warn); }
+  .status.ok { color: var(--ok); }
+  .kv { display: grid; grid-template-columns: 112px 1fr; gap: 2px 8px; font-size: 12px; margin: 4px 0; }
+  .kv dt { color: var(--dim); }
+  .kv dd { margin: 0; overflow-wrap: anywhere; }
+  .layers { display: grid; grid-template-columns: 1fr 1fr; gap: 3px 8px; font-size: 12px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 11px; color: var(--dim); margin-top: 6px; }
+  .legend i { display: inline-block; width: 18px; height: 6px; border-radius: 3px; margin-right: 4px; vertical-align: 1px; }
+  ol.wps { margin: 6px 0 0; padding: 0; list-style: none; }
+  ol.wps li { display: grid; grid-template-columns: 22px 1fr auto; gap: 6px; align-items: center; padding: 3px 0; border-bottom: 1px dashed var(--line); font-size: 12px; }
+  ol.wps li:last-child { border-bottom: 0; }
+  ol.wps .tag { display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; font-weight: 700; font-size: 11px; color: #fff; }
+  ol.wps .meta { color: var(--dim); font-size: 11px; }
+  ol.wps button { padding: 1px 7px; background: #2b313d; color: var(--dim); }
+  pre { font: 11.5px/1.4 var(--mono); background: #11141a; border: 1px solid var(--line); border-radius: 6px; padding: 7px 8px; margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow: auto; }
+  details > summary { cursor: pointer; color: var(--dim); font-size: 12px; margin-top: 6px; }
+  .draftbadge { display: inline-block; padding: 0 6px; border-radius: 4px; background: var(--draft); color: #1a0d00; font-weight: 700; font-size: 11px; }
+  #mapwrap { position: relative; min-width: 0; min-height: 0; background: #e9e6e0; }
+  #map { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; }
+  #map.placing { cursor: crosshair; }
+  #map.panning { cursor: grabbing; }
+  .overlay { position: absolute; pointer-events: none; font: 11px/1.3 system-ui, sans-serif; color: #222; }
+  #credit { right: 0; bottom: 0; background: rgba(255,255,255,.85); padding: 2px 6px; pointer-events: auto; }
+  #credit a { color: #0b5cad; }
+  #coords { left: 8px; bottom: 26px; background: rgba(255,255,255,.85); padding: 2px 6px; border-radius: 3px; font-family: var(--mono); }
+  #scale { left: 8px; bottom: 6px; }
+  #scale .bar { height: 6px; border: 2px solid #333; border-top: 0; }
+  #help { left: 50%; top: 8px; transform: translateX(-50%); background: rgba(20,22,28,.82); color: #fff; padding: 4px 10px; border-radius: 12px; font-size: 12px; }
+  #help:empty { display: none; }
+  #tip { background: rgba(20,22,28,.9); color: #fff; padding: 3px 7px; border-radius: 4px; font-size: 11.5px; white-space: nowrap; display: none; }
+  #busy { right: 8px; top: 8px; background: rgba(20,22,28,.82); color: #fff; padding: 3px 9px; border-radius: 10px; display: none; }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="head">
+    <div>
+      <h1>Prompt Drive — World Viewer</h1>
+      <p class="sub">What an OpenStreetMap world pack holds, the routes driven through it, and where the car starts.
+        Routes are built here with the same router and corridor code as <code>npm run world:route</code>.</p>
+    </div>
+    <div class="headright">
+      <a href="./index.html" target="_blank" rel="noopener">Simulation ↗</a>
+      <a href="./api-test.html" target="_blank" rel="noopener">API test console ↗</a>
+    </div>
+  </div>
+
+  <div class="main">
+    <aside>
+      <div class="group">
+        <h3>World pack</h3>
+        <div class="body">
+          <div class="setrow">
+            <select id="pack-select"></select>
+            <button id="pack-load">Load</button>
+          </div>
+          <div class="setrow" id="pack-other-row" style="margin-top:6px;display:none">
+            <input id="pack-other" placeholder="&lt;world-id&gt;@&lt;version&gt;, e.g. fixture-town@2026.12" spellcheck="false" />
+          </div>
+          <p class="hint">A pack is <code>worlds/&lt;id&gt;/&lt;version&gt;/</code>, written by <code>npm run world:import</code>.
+            Choose <b>Other pack…</b> to view one this build does not pin yet.</p>
+          <div id="pack-status" class="status"></div>
+          <dl class="kv" id="pack-info"></dl>
+          <details id="pack-report-wrap"><summary>Import report (manifest.json)</summary><pre id="pack-report"></pre></details>
+        </div>
+      </div>
+
+      <div class="group">
+        <h3>Layers</h3>
+        <div class="body">
+          <div class="layers" id="layers"></div>
+          <div class="row" style="margin-top:8px">
+            <label for="color-mode">Colour roads by</label>
+            <select id="color-mode"></select>
+          </div>
+          <div class="legend" id="legend"></div>
+        </div>
+      </div>
+
+      <div class="group">
+        <h3>Route</h3>
+        <div class="body">
+          <div class="btnrow" style="margin-top:0">
+            <button class="mode sec" id="mode-start" title="S">Set start</button>
+            <button class="mode sec" id="mode-stop" title="A">Add stop</button>
+            <button class="mode sec" id="mode-end" title="D">Set destination</button>
+            <button class="danger" id="route-clear">Clear</button>
+          </div>
+          <p class="hint">Click a button, then the map. Positions snap to the nearest vertex the route can use.
+            Drag a marker to move it; right-click it to remove it.</p>
+          <ol class="wps" id="wp-list"></ol>
+          <div class="row"><label for="hand">Traffic hand</label>
+            <select id="hand"><option value="right">right-hand (continental Europe)</option><option value="left">left-hand</option></select></div>
+          <div class="row"><label for="turn-penalty">Turn penalty</label>
+            <div class="setrow"><input id="turn-penalty" type="number" min="0" step="1" /><span class="hint" style="margin:0;align-self:center">m / 90°</span></div></div>
+          <div class="row"><label for="snap-max">Snap within</label>
+            <div class="setrow"><input id="snap-max" type="number" min="1" max="1000" step="1" /><span class="hint" style="margin:0;align-self:center">m</span></div></div>
+          <div id="route-result" class="status"></div>
+          <dl class="kv" id="route-info"></dl>
+        </div>
+      </div>
+
+      <div class="group">
+        <h3>Drive</h3>
+        <div class="body">
+          <div class="row"><label for="drive-route">Route</label><select id="drive-route"></select></div>
+          <div class="row"><label for="start-node">Car starts at</label>
+            <input id="start-node" type="range" min="0" max="0" step="1" value="0" /></div>
+          <div id="start-label" class="hint" style="margin-top:0"></div>
+          <div class="btnrow">
+            <button class="mode sec" id="mode-car" title="C">Pick start on map</button>
+            <button class="sec" id="start-reset">Route start</button>
+          </div>
+          <label class="hint" style="display:block;margin-top:8px"><input type="checkbox" id="autostart" />Skip the splash screen (<code>?autostart=1</code>)</label>
+          <div class="btnrow"><button class="go" id="drive">Drive in the simulation ↗</button></div>
+          <div id="drive-link" class="status"></div>
+          <p class="hint">Opens the game in a new tab on this route, with the car on the chosen node. It forgets that
+            route's saved progress in this browser, and the game keeps the world until you pick another
+            (<code>?world=rural</code> goes back to the native road).</p>
+          <div id="draft-status" class="status"></div>
+          <div class="btnrow" id="draft-actions" style="display:none"><button class="danger" id="draft-remove">Remove the stored draft</button></div>
+        </div>
+      </div>
+
+      <div class="group" id="open-group" style="display:none">
+        <h3>Open world</h3>
+        <div class="body">
+          <p class="hint" style="margin-top:0">This build drives this pack as an open world (<code id="open-spec"></code>): every street,
+            turning wherever you like.</p>
+          <div id="open-label" class="hint"></div>
+          <div class="btnrow">
+            <button class="mode sec" id="mode-open" title="O">Pick start on map</button>
+            <button class="sec" id="open-flip">Other way</button>
+            <button class="sec" id="open-clear">Clear</button>
+          </div>
+          <div class="btnrow"><button class="go" id="drive-open">Drive the open world ↗</button></div>
+          <div id="open-link" class="status"></div>
+          <p class="hint">With a start picked the game opens there (<code>&amp;openStart=x,z,h</code>, never stored).
+            Without one it resumes where the car was last in this browser, or starts at the pack's start.
+            The splash checkbox above applies here too.</p>
+        </div>
+      </div>
+
+      <div class="group">
+        <h3>Commit a draft</h3>
+        <div class="body">
+          <div class="row"><label for="map-id">Map id</label><input id="map-id" spellcheck="false" /></div>
+          <div class="row"><label for="map-ver">Map version</label><input id="map-ver" spellcheck="false" /></div>
+          <p class="hint">A draft drives without a pin, in this browser only. To commit it, run this command; it writes
+            <code>maps/&lt;id&gt;/&lt;version&gt;/</code> byte for byte as the draft was built here:</p>
+          <pre id="cli">Build a route first.</pre>
+          <div class="btnrow"><button class="sec" id="copy-cli">Copy command</button></div>
+          <p class="hint">Then pin it in <code>WORLD_MAPS</code> (<code>src/world/registry.js</code>), run
+            <code>npm run build:world</code> and commit the map with the rebuilt bundle:</p>
+          <pre id="pin">—</pre>
+          <div class="btnrow"><button class="sec" id="copy-pin">Copy pin</button></div>
+        </div>
+      </div>
+
+      <div class="group">
+        <h3>Inspect</h3>
+        <div class="body"><div id="inspect" class="hint" style="margin:0">Click a road, a building or an area.</div></div>
+      </div>
+
+      <div class="group">
+        <h3>Live car</h3>
+        <div class="body">
+          <div id="live-status" class="hint" style="margin:0">Waiting for a simulation tab (same origin)…</div>
+          <label class="hint" style="display:block"><input type="checkbox" id="follow" />Follow the car</label>
+        </div>
+      </div>
+    </aside>
+
+    <div id="mapwrap">
+      <canvas id="map"></canvas>
+      <div class="overlay" id="help"></div>
+      <div class="overlay" id="busy">routing…</div>
+      <div class="overlay" id="tip"></div>
+      <div class="overlay" id="coords"></div>
+      <div class="overlay" id="scale"><div class="bar"></div><span></span></div>
+      <div class="overlay" id="credit"></div>
+    </div>
+  </div>
+</div>
+<script type="module" src="./tools/world-viewer/viewer.js"></script>
+</body>
+</html>

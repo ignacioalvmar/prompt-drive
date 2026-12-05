@@ -59,9 +59,25 @@ function navSamples(handles) {
   return samples.length >= 4 ? samples : null;
 }
 
-// Signed-lat point: positive lat = ego/forward side, applied along -n.
+// Traffic hand, constant for a page: 1 left-hand traffic (the ego's side is
+// -n), -1 in a right-hand guided world (+n; worlds-plan WP11).
+let navHandCache = 0;
+function navHand() {
+  if (navHandCache === 0) {
+    navHandCache = 1;
+    try {
+      const wr = typeof window !== 'undefined' ? window.WorldRoads : null;
+      if (wr && typeof wr._hand === 'function' && wr._hand() === -1) navHandCache = -1;
+    } catch (_e) {}
+  }
+  return navHandCache;
+}
+
+// Signed-lat point: positive lat = ego/forward side, applied along -n (+n in
+// right-hand traffic).
 function navLatPoint(sample, lat) {
-  return { x: sample.x - sample.nx * lat, z: sample.z - sample.nz * lat };
+  const l = lat * navHand();
+  return { x: sample.x - sample.nx * l, z: sample.z - sample.nz * l };
 }
 
 // Integer lane counts from a node's stamps (fractional mid-taper).

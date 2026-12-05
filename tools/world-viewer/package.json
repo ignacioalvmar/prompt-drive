@@ -1,0 +1,6 @@
+{
+  "name": "@hcis/world-viewer",
+  "private": true,
+  "description": "The world viewer page (world-viewer.html): plain ES modules served as they are, no build.",
+  "type": "module"
+}

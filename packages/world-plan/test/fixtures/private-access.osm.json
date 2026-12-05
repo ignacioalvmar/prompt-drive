@@ -1,0 +1,24 @@
+{
+  "version": 0.6,
+  "generator": "prompt-drive world-plan test fixture",
+  "osm3s": {
+    "timestamp_osm_base": "2026-01-01T00:00:00Z",
+    "copyright": "Synthetic test data for Prompt Drive. Not OpenStreetMap data."
+  },
+  "elements": [
+    {"type":"node","id":10001,"lat":48.7651,"lon":11.4223397},
+    {"type":"node","id":10002,"lat":48.7651,"lon":11.4237},
+    {"type":"node","id":10003,"lat":48.7651,"lon":11.4250603},
+    {"type":"node","id":10004,"lat":48.7659992,"lon":11.4237},
+    {"type":"node","id":10005,"lat":48.7642008,"lon":11.4237},
+    {"type":"node","id":10006,"lat":48.7633015,"lon":11.4237},
+    {"type":"node","id":10008,"lat":48.7659992,"lon":11.4209794},
+    {"type":"node","id":10009,"lat":48.7659992,"lon":11.4223397},
+    {"type":"way","id":1001,"nodes":[10001,10002],"tags":{"highway":"residential"}},
+    {"type":"way","id":1002,"nodes":[10002,10003],"tags":{"highway":"residential","access":"private"}},
+    {"type":"way","id":1003,"nodes":[10002,10004],"tags":{"highway":"service"}},
+    {"type":"way","id":1004,"nodes":[10002,10005],"tags":{"highway":"residential","access":"no","motor_vehicle":"yes"}},
+    {"type":"way","id":1005,"nodes":[10005,10006],"tags":{"highway":"residential","motor_vehicle":"private"}},
+    {"type":"way","id":1006,"nodes":[10008,10009],"tags":{"highway":"residential","access":"destination"}}
+  ]
+}

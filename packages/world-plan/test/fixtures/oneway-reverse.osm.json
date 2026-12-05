@@ -1,0 +1,15 @@
+{
+  "version": 0.6,
+  "generator": "prompt-drive world-plan test fixture",
+  "osm3s": {
+    "timestamp_osm_base": "2026-01-01T00:00:00Z",
+    "copyright": "Synthetic test data for Prompt Drive. Not OpenStreetMap data."
+  },
+  "elements": [
+    {"type":"node","id":92,"lat":48.7651,"lon":11.4223397},
+    {"type":"node","id":93,"lat":48.7651,"lon":11.4237},
+    {"type":"node","id":94,"lat":48.7651,"lon":11.4250603},
+    {"type":"way","id":701,"nodes":[92,93],"tags":{"highway":"secondary","oneway":"-1","lanes:backward":"2","maxspeed":"50","maxspeed:backward":"30"}},
+    {"type":"way","id":702,"nodes":[93,94],"tags":{"highway":"secondary"}}
+  ]
+}

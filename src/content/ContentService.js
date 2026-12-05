@@ -157,7 +157,9 @@ export class ContentService {
           this._resetDriveProgress();
           return this._fail('map_start_offset', live.message + '. Saved progress was reset: reload the page and load the session again.', live.detail);
         }
-        if (!live.ok) return this._fail(live.code === 'map_pending' || live.code === 'map_not_loaded' ? 'map_not_loaded' : 'map_mismatch', live.message, live.detail);
+        // A map world that failed its load (WorldRoads) never builds a road: not loaded.
+        const notLoaded = live.code === 'map_pending' || live.code === 'map_not_loaded' || live.code === 'map_load_failed';
+        if (!live.ok) return this._fail(notLoaded ? 'map_not_loaded' : 'map_mismatch', live.message, live.detail);
         this.road.seed(graph);
         const again = checkLiveMap(entry, this.h, this.road);
         if (!again.ok) return this._fail('map_mismatch', again.message, again.detail);

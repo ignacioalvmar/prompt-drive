@@ -1,0 +1,20 @@
+{
+  "version": 0.6,
+  "generator": "prompt-drive world-plan test fixture",
+  "osm3s": {
+    "timestamp_osm_base": "2026-01-01T00:00:00Z",
+    "copyright": "Synthetic test data for Prompt Drive. Not OpenStreetMap data."
+  },
+  "elements": [
+    {"type":"way","id":802,"nodes":[11,12,13,14,11],"geometry":[{"lat":48.7650101,"lon":11.4242441},{"lat":48.7651899,"lon":11.4242441},{"lat":48.7651899,"lon":11.4245162},{"lat":48.7650101,"lon":11.4245162},{"lat":48.7650101,"lon":11.4242441}],"tags":{"building":"yes","height":"9.5"}},
+    {"type":"way","id":803,"nodes":[21,22,23,24,25,26,21],"geometry":[{"lat":48.7650101,"lon":11.4228838},{"lat":48.7650101,"lon":11.4231559},{"lat":48.7651,"lon":11.4231559},{"lat":48.7651,"lon":11.4230199},{"lat":48.7651899,"lon":11.4230199},{"lat":48.7651899,"lon":11.4228838},{"lat":48.7650101,"lon":11.4228838}],"tags":{"building":"house"}},
+    {"type":"way","id":804,"nodes":[31,32,33,33,34,35,31],"geometry":[{"lat":48.7654597,"lon":11.4241081},{"lat":48.7654597,"lon":11.4241761},{"lat":48.7654597,"lon":11.4242441},{"lat":48.7654597,"lon":11.4242441},{"lat":48.7655496,"lon":11.4242441},{"lat":48.7655496,"lon":11.4241081},{"lat":48.7654597,"lon":11.4241081}],"tags":{"building":"garage"}},
+    {"type":"way","id":810,"nodes":[41,42,43,44,41],"geometry":[{"lat":48.7654597,"lon":11.4246522},{"lat":48.7654597,"lon":11.4246658},{"lat":48.7654687,"lon":11.4246658},{"lat":48.7654687,"lon":11.4246522},{"lat":48.7654597,"lon":11.4246522}],"tags":{"building":"shed"}},
+    {"type":"way","id":808,"nodes":[51,52,53],"geometry":[{"lat":48.7654597,"lon":11.4232919},{"lat":48.7654597,"lon":11.4234279},{"lat":48.7655496,"lon":11.4234279}],"tags":{"building":"yes"}},
+    {"type":"way","id":806,"nodes":[71,72,73,74,71],"geometry":[{"lat":48.7659992,"lon":11.4250603},{"lat":48.7659992,"lon":11.4257404},{"lat":48.7664488,"lon":11.4257404},{"lat":48.7664488,"lon":11.4250603},{"lat":48.7659992,"lon":11.4250603}],"tags":{"leisure":"park"}},
+    {"type":"way","id":807,"nodes":[81,82,83,81],"geometry":[{"lat":48.7660892,"lon":11.4251963},{"lat":48.7660891,"lon":11.4254684},{"lat":48.766269,"lon":11.4253324},{"lat":48.7660892,"lon":11.4251963}],"tags":{"natural":"water"}},
+    {"type":"relation","id":801,"members":[{"type":"way","ref":8011,"role":"outer","geometry":[{"lat":48.7649202,"lon":11.4234279},{"lat":48.7649202,"lon":11.4239721},{"lat":48.7652798,"lon":11.4239721}]},{"type":"way","ref":8012,"role":"outer","geometry":[{"lat":48.7652798,"lon":11.4239721},{"lat":48.7652798,"lon":11.4234279},{"lat":48.7649202,"lon":11.4234279}]},{"type":"way","ref":8013,"role":"inner","geometry":[{"lat":48.7650281,"lon":11.4235912},{"lat":48.7650281,"lon":11.4238088},{"lat":48.7651719,"lon":11.4238088},{"lat":48.7651719,"lon":11.4235912},{"lat":48.7650281,"lon":11.4235912}]}],"tags":{"type":"multipolygon","building":"apartments","building:levels":"4","roof:shape":"flat"}},
+    {"type":"relation","id":809,"members":[{"type":"way","ref":8091,"role":"outer","geometry":[{"lat":48.7654597,"lon":11.4232919},{"lat":48.7654597,"lon":11.4234279}]},{"type":"way","ref":8092,"role":"outer","geometry":[{"lat":48.7654597,"lon":11.4234279},{"lat":48.7655496,"lon":11.4234279}]}],"tags":{"type":"multipolygon","building":"yes"}},
+    {"type":"relation","id":805,"members":[{"type":"way","ref":8051,"role":"","geometry":[{"lat":48.7633015,"lon":11.4209796},{"lat":48.7633015,"lon":11.4264204},{"lat":48.7668984,"lon":11.4264206},{"lat":48.7668984,"lon":11.4209794},{"lat":48.7633015,"lon":11.4209796}]}],"tags":{"type":"multipolygon","landuse":"residential"}}
+  ]
+}
