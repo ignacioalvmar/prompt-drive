@@ -8188,6 +8188,642 @@ function createUrbanPlan(opts) {
 }
 
 
+/* --- tiles.js --- */
+// Open worlds (worlds-plan.md WP20, Appendix X): the pure side of driving
+// every street of a world pack instead of one route.
+//
+// owIndex(world) indexes a decoded pack (pack/pack.js decodeWorldPack's
+// `world`): its streets (every network edge but tunnels) with their
+// half-widths, as mapkit/plan.js draws side streets; its buildings and land
+// use zones; a grid of street segments for ground and nearest-street queries;
+// and the pack's data box (its Overpass bbox) on the world plane.
+//
+// The world is cut into square tiles of OW_LIMITS.tile metres, addressed by
+// (ix, iz) = floor(x / tile), floor(z / tile). owTile(index, ix, iz) gives a
+// tile's content: each street's ribbon pieces whose segments have their
+// midpoint in the tile (a piece runs on to the first point of the next tile,
+// and its end cross-sections are computed with the neighbouring points, so
+// pieces of neighbouring tiles meet edge to edge), the buildings whose
+// centroid is in the tile, and the land use zones that reach into it. Every
+// street segment and every building is in exactly one tile.
+//
+// owGround(index, x, z) says what the wheels are on: 0 a carriageway, 1 the
+// verge band beside one (OW_LIMITS.band, the engine's own), 2 the ground.
+// owLocate finds the street under or near the car and its lane; owStartPose
+// and owSnapPose place the car on a street.
+//
+// Plain ES module, no I/O. Top-level names carry the OW_ / ow prefix:
+// static/js/world.js bundles this file in one scope with src/world/.
+
+
+
+
+/** Bump when owIndex / owTile give other content for the same pack. */
+const OPEN_VERSION = 1;
+const OW_LIMITS = Object.freeze({
+  // Tile side (m).
+  tile: 250,
+  // Cell of the street segment grid (m).
+  cell: 8,
+  // Verge band beyond a carriageway's edge (m): the engine's Ut.
+  band: 0.4,
+  // Nearest street the car is localised on, at most this far (m).
+  reach: 25,
+  // Resampling step of a street's centre line (m), as the map scenery's.
+  step: MK_LIMITS.streetStep,
+  // The town: the pack's data box inset by this (m).
+  inset: 100,
+  // Ground texture: pixels per tile side.
+  groundPx: 128,
+  // Street ribbons lie this much higher per class rank (m), so where two
+  // overlap at a junction the more important one is drawn on top.
+  liftStep: 0.01,
+});
+
+// Street classes and their rank (draw order at junctions; which street the
+// car is localised on when two overlap). Unknown classes rank 0.
+const OW_RANK = Object.freeze({
+  motorway: 10, trunk: 9, primary: 8, secondary: 7, tertiary: 6,
+  motorway_link: 5, trunk_link: 5, primary_link: 5, secondary_link: 5, tertiary_link: 5,
+  unclassified: 4, residential: 3, living_street: 2, road: 1, service: 0,
+});
+
+// Classes whose ribbons carry lane markings (mapkit/plan.js MK_STREET_MARKED).
+const OW_MARKED = Object.freeze({
+  motorway: true, trunk: true, primary: true, secondary: true, tertiary: true,
+  motorway_link: true, trunk_link: true, primary_link: true, secondary_link: true, tertiary_link: true,
+});
+
+// Classes the car may start on (owStartPose).
+const OW_START = Object.freeze({ primary: true, secondary: true, tertiary: true });
+
+// Land use colours of the ground texture (sRGB), and the base colour (grass).
+const OW_GROUND = Object.freeze({
+  base: '#6b8a48',
+  residential: '#86897a',
+  commercial: '#8c877f',
+  industrial: '#7f7f7c',
+  rural: '#97a05a',
+  forest: '#3e6632',
+  green: '#5e8d42',
+  other: '#7a8866',
+  water: '#3b6c8c',
+});
+
+function owKey(ix, iz) {
+  return (ix + 32768) * 65536 + (iz + 32768);
+}
+
+/** Numeric id of tile (ix, iz) (the map layer's chunk id). */
+function owTileId(ix, iz) {
+  return (ix + 512) * 1024 + (iz + 512);
+}
+
+/** Tile (ix, iz) of a tile id. */
+function owTileOf(id) {
+  return { ix: Math.floor(id / 1024) - 512, iz: (id % 1024) - 512 };
+}
+
+/** Half-width (m) of a street of an edge, as mapkit/plan.js mkStreetCandidate. */
+function owHalfWidth(e) {
+  const lanes = Math.max(1, (e.lanesF || 0) + (e.lanesB || 0));
+  const laneW = Number.isInteger(e.laneW) && e.laneW > 0 ? e.laneW / 10 : 3;
+  let hw = (lanes * laneW) / 2;
+  if (e.cls === 'service') hw = Math.min(hw, 2.5);
+  return Math.max(1.5, Math.min(9, hw));
+}
+
+function owRingArea(r) {
+  let a = 0;
+  const n = r.length >> 1;
+  for (let i = 0, j = n - 1; i < n; j = i++) a += r[2 * j] * r[2 * i + 1] - r[2 * i] * r[2 * j + 1];
+  return Math.abs(a) / 2;
+}
+
+function owBox(flat) {
+  let x0 = Infinity;
+  let z0 = Infinity;
+  let x1 = -Infinity;
+  let z1 = -Infinity;
+  for (let i = 0; i + 1 < flat.length; i += 2) {
+    if (flat[i] < x0) x0 = flat[i];
+    if (flat[i] > x1) x1 = flat[i];
+    if (flat[i + 1] < z0) z0 = flat[i + 1];
+    if (flat[i + 1] > z1) z1 = flat[i + 1];
+  }
+  return { x0, z0, x1, z1 };
+}
+
+/** The pack's Overpass bbox on the world plane, or the streets' box. */
+function owDataBox(world, streets) {
+  const bb = world && world.source && world.source.bbox;
+  const o = world && world.projection && world.projection.origin;
+  if (bb && o && [bb.south, bb.west, bb.north, bb.east].every((v) => typeof v === 'number' && isFinite(v))) {
+    const pr = createProjection(o);
+    const corners = [pr.toLocal(bb.south, bb.west), pr.toLocal(bb.south, bb.east), pr.toLocal(bb.north, bb.west), pr.toLocal(bb.north, bb.east)];
+    return owBox(corners.reduce((a, p) => a.concat([p.x, p.z]), []));
+  }
+  let box = { x0: Infinity, z0: Infinity, x1: -Infinity, z1: -Infinity };
+  for (const s of streets) {
+    const b = owBox(s.pts);
+    box = { x0: Math.min(box.x0, b.x0), z0: Math.min(box.z0, b.z0), x1: Math.max(box.x1, b.x1), z1: Math.max(box.z1, b.z1) };
+  }
+  return box;
+}
+
+/**
+ * Index a decoded world pack (see header). Returns
+ * { version, streets, buildings, zones, grid, tiles, box, data, town, stats }.
+ */
+function owIndex(world) {
+  const L = OW_LIMITS;
+  const net = (world && world.network) || {};
+  const areas = (world && world.areas) || {};
+  const streets = [];
+  for (const e of net.edges || []) {
+    if (!e || !Array.isArray(e.geom) || e.geom.length < 4 || e.tunnel === true) continue;
+    const pts = e.geom.map((v) => v / 10);
+    const hw = owHalfWidth(e);
+    const rank = Object.prototype.hasOwnProperty.call(OW_RANK, e.cls) ? OW_RANK[e.cls] : 0;
+    // Resampled centre line, its arc length, and its tile runs (filled below).
+    const rs = mkResample(pts, L.step);
+    const cum = [0];
+    for (let i = 2; i < rs.length; i += 2) cum.push(cum[cum.length - 1] + Math.hypot(rs[i] - rs[i - 2], rs[i + 1] - rs[i - 1]));
+    streets.push({
+      i: streets.length,
+      id: e.id,
+      cls: e.cls,
+      name: typeof e.name === 'string' ? e.name : null,
+      ref: typeof e.ref === 'string' ? e.ref : null,
+      hw,
+      lanesF: e.lanesF || 0,
+      lanesB: e.lanesB || 0,
+      oneway: e.oneway === true,
+      vmaxF: typeof e.vmaxF === 'number' ? e.vmaxF : null,
+      vmaxB: typeof e.vmaxB === 'number' ? e.vmaxB : null,
+      routable: e.routable !== false,
+      bridge: e.bridge === true,
+      layer: typeof e.layer === 'number' ? e.layer : 0,
+      rank,
+      marked: !!OW_MARKED[e.cls],
+      pts,
+      rs,
+      cum,
+      length: cum[cum.length - 1],
+    });
+  }
+
+  // Grid of segments (of the original geometry) by the cells their
+  // carriageway and verge band reach.
+  const grid = new Map();
+  const cell = L.cell;
+  let segments = 0;
+  for (const s of streets) {
+    const r = s.hw + L.band;
+    const p = s.pts;
+    for (let j = 0; j + 3 < p.length; j += 2) {
+      segments += 1;
+      const cx0 = Math.floor((Math.min(p[j], p[j + 2]) - r) / cell);
+      const cx1 = Math.floor((Math.max(p[j], p[j + 2]) + r) / cell);
+      const cz0 = Math.floor((Math.min(p[j + 1], p[j + 3]) - r) / cell);
+      const cz1 = Math.floor((Math.max(p[j + 1], p[j + 3]) + r) / cell);
+      for (let a = cx0; a <= cx1; a++) {
+        for (let b = cz0; b <= cz1; b++) {
+          // Only cells the capsule reaches (long diagonal segments).
+          const qx = Math.max(a * cell, Math.min((a + 1) * cell, (p[j] + p[j + 2]) / 2));
+          const qz = Math.max(b * cell, Math.min((b + 1) * cell, (p[j + 1] + p[j + 3]) / 2));
+          if (owSegDist(p, j, qx, qz).d > r + cell * Math.SQRT2) continue;
+          const key = owKey(a, b);
+          let list = grid.get(key);
+          if (!list) grid.set(key, (list = []));
+          list.push(s.i, j);
+        }
+      }
+    }
+  }
+
+  // Tiles: street runs by segment midpoint, buildings by centroid, zones by box.
+  const tiles = new Map();
+  const T = L.tile;
+  const tileOf = (x, z) => owTileId(Math.floor(x / T), Math.floor(z / T));
+  const tileRec = (id) => {
+    let t = tiles.get(id);
+    if (!t) tiles.set(id, (t = { runs: [], buildings: [], zones: [] }));
+    return t;
+  };
+  for (const s of streets) {
+    const rs = s.rs;
+    const n = rs.length >> 1;
+    let run = null;
+    for (let j = 0; j + 1 < n; j++) {
+      const id = tileOf((rs[2 * j] + rs[2 * j + 2]) / 2, (rs[2 * j + 1] + rs[2 * j + 3]) / 2);
+      if (run && run.tile === id) {
+        run.b = j + 1;
+        continue;
+      }
+      run = { tile: id, s: s.i, a: j, b: j + 1 };
+      tileRec(id).runs.push(run);
+    }
+  }
+  const buildings = [];
+  for (const b of areas.buildings || []) {
+    if (!b || !Array.isArray(b.outer) || b.outer.length < 6) continue;
+    const outer = b.outer.map((v) => v / 10);
+    let cx = 0;
+    let cz = 0;
+    const nv = outer.length >> 1;
+    for (let i = 0; i < nv; i++) {
+      cx += outer[2 * i];
+      cz += outer[2 * i + 1];
+    }
+    cx /= nv;
+    cz /= nv;
+    const rec = { i: buildings.length, src: b, outer, cx, cz };
+    buildings.push(rec);
+    tileRec(tileOf(cx, cz)).buildings.push(rec.i);
+  }
+  let box = { x0: Infinity, z0: Infinity, x1: -Infinity, z1: -Infinity };
+  for (const s of streets) {
+    const b = owBox(s.pts);
+    box = { x0: Math.min(box.x0, b.x0), z0: Math.min(box.z0, b.z0), x1: Math.max(box.x1, b.x1), z1: Math.max(box.z1, b.z1) };
+  }
+  const tileRange = { ix0: Math.floor(box.x0 / T), ix1: Math.floor(box.x1 / T), iz0: Math.floor(box.z0 / T), iz1: Math.floor(box.z1 / T) };
+  const zones = [];
+  for (const z of areas.zones || []) {
+    if (!z || !Array.isArray(z.outer) || z.outer.length < 6) continue;
+    const outer = z.outer.map((v) => v / 10);
+    const holes = (z.holes || []).map((h) => h.map((v) => v / 10));
+    const zb = owBox(outer);
+    const rec = { i: zones.length, id: z.id, kind: z.kind, outer, holes, box: zb, area: owRingArea(outer) };
+    zones.push(rec);
+    // Only tiles the streets reach: the map streams no others.
+    const a0 = Math.max(tileRange.ix0, Math.floor(zb.x0 / T));
+    const a1 = Math.min(tileRange.ix1, Math.floor(zb.x1 / T));
+    const b0 = Math.max(tileRange.iz0, Math.floor(zb.z0 / T));
+    const b1 = Math.min(tileRange.iz1, Math.floor(zb.z1 / T));
+    for (let a = a0; a <= a1; a++) {
+      for (let b = b0; b <= b1; b++) tileRec(owTileId(a, b)).zones.push(rec.i);
+    }
+  }
+
+  const data = owDataBox(world, streets);
+  const town = { x0: data.x0 + L.inset, z0: data.z0 + L.inset, x1: data.x1 - L.inset, z1: data.z1 - L.inset };
+  let length = 0;
+  for (const s of streets) length += s.length;
+  return {
+    version: OPEN_VERSION,
+    streets,
+    buildings,
+    zones,
+    grid,
+    tiles,
+    box,
+    data,
+    town,
+    tileRange,
+    stats: {
+      streets: streets.length,
+      segments,
+      streetKm: Math.round(length) / 1000,
+      buildings: buildings.length,
+      zones: zones.length,
+      water: zones.filter((z) => z.kind === 'water').length,
+      tiles: tiles.size,
+      cells: grid.size,
+    },
+  };
+}
+
+/** Distance from (x, z) to segment j of flat polyline p: { d, u, qx, qz }. */
+function owSegDist(p, j, x, z) {
+  const ax = p[j];
+  const az = p[j + 1];
+  const dx = p[j + 2] - ax;
+  const dz = p[j + 3] - az;
+  const l2 = dx * dx + dz * dz;
+  let u = l2 > 0 ? ((x - ax) * dx + (z - az) * dz) / l2 : 0;
+  u = u < 0 ? 0 : u > 1 ? 1 : u;
+  const qx = ax + u * dx;
+  const qz = az + u * dz;
+  return { d: Math.hypot(x - qx, z - qz), u, qx, qz };
+}
+
+/** What (x, z) is: 0 a carriageway, 1 the verge band beside one, 2 the ground. */
+function owGround(index, x, z) {
+  const list = index.grid.get(owKey(Math.floor(x / OW_LIMITS.cell), Math.floor(z / OW_LIMITS.cell)));
+  if (!list) return 2;
+  let code = 2;
+  const band = OW_LIMITS.band;
+  for (let n = 0; n < list.length; n += 2) {
+    const s = index.streets[list[n]];
+    const j = list[n + 1];
+    const p = s.pts;
+    // Inline owSegDist (hot: every wheel, every physics step).
+    const ax = p[j];
+    const az = p[j + 1];
+    const dx = p[j + 2] - ax;
+    const dz = p[j + 3] - az;
+    const l2 = dx * dx + dz * dz;
+    let u = l2 > 0 ? ((x - ax) * dx + (z - az) * dz) / l2 : 0;
+    u = u < 0 ? 0 : u > 1 ? 1 : u;
+    const d = Math.hypot(x - ax - u * dx, z - az - u * dz);
+    if (d < s.hw) return 0;
+    if (d < s.hw + band) code = 1;
+  }
+  return code;
+}
+
+/**
+ * Nearest street to (x, z) within `reach` metres (default OW_LIMITS.reach):
+ * { s, j, u, d, qx, qz, tx, tz, along } (s the street, j the segment, (qx,
+ * qz) the nearest centre-line point, (tx, tz) the unit direction of the
+ * street's geometry there, `along` metres from the street's start), or null.
+ * Where carriageways overlap (a junction), the one the point is on with the
+ * highest rank wins, then the nearest; `prefer` (a street index) wins ties so
+ * the car keeps its street through a junction.
+ */
+function owNearest(index, x, z, reach, prefer) {
+  const R = typeof reach === 'number' && reach > 0 ? reach : OW_LIMITS.reach;
+  const cell = OW_LIMITS.cell;
+  const r = Math.ceil(R / cell);
+  const cx = Math.floor(x / cell);
+  const cz = Math.floor(z / cell);
+  let best = null;
+  let bestKey = Infinity;
+  for (let a = cx - r; a <= cx + r; a++) {
+    for (let b = cz - r; b <= cz + r; b++) {
+      const list = index.grid.get(owKey(a, b));
+      if (!list) continue;
+      for (let n = 0; n < list.length; n += 2) {
+        const s = index.streets[list[n]];
+        const j = list[n + 1];
+        const q = owSegDist(s.pts, j, x, z);
+        if (q.d > R) continue;
+        // On a carriageway: rank first (the preferred street on a tie), then
+        // distance; off every carriageway: distance alone.
+        const on = q.d < s.hw;
+        const key = on ? -1e6 - (s.rank + (s.i === prefer ? 0.5 : 0)) * 1e3 + q.d : q.d;
+        if (key < bestKey) {
+          bestKey = key;
+          best = { s, j, q };
+        }
+      }
+    }
+  }
+  if (!best) return null;
+  const p = best.s.pts;
+  const j = best.j;
+  const dx = p[j + 2] - p[j];
+  const dz = p[j + 3] - p[j + 1];
+  const l = Math.hypot(dx, dz) || 1;
+  let along = 0;
+  for (let i = 0; i < j; i += 2) along += Math.hypot(p[i + 2] - p[i], p[i + 3] - p[i + 1]);
+  along += best.q.u * l;
+  return { s: best.s, j, u: best.q.u, d: best.q.d, qx: best.q.qx, qz: best.q.qz, tx: dx / l, tz: dz / l, along };
+}
+
+/**
+ * Lanes of street s for a car travelling with (dir = 1) or against (-1) its
+ * geometry, in traffic hand `hand` (1 left, -1 right), as lateral offsets to
+ * the driver's right of the street's centre line: { mine, total, width,
+ * centres }, centres[0] the outer lane (nearest the kerb on the traffic side).
+ */
+function owLanes(s, dir, hand) {
+  const total = Math.max(1, s.lanesF + s.lanesB);
+  const width = (2 * s.hw) / total;
+  let mine = dir > 0 ? s.lanesF : s.lanesB;
+  if (s.lanesF + s.lanesB === 0) mine = 1;
+  const centres = [];
+  // A one-way street (lanes in one direction only) spans the whole carriageway.
+  const side = hand < 0 ? 1 : -1;
+  for (let k = 0; k < mine; k++) centres.push(side * (s.hw - width * (k + 0.5)));
+  return { mine, total, width, centres };
+}
+
+/**
+ * Where the car at (x, z), heading h (forward = (sin h, cos h)), is on the
+ * network: { street, edge, name, ref, cls, dir ('forward' | 'backward'),
+ * wrongWay, along, lateral (m to the driver's right of the centre line), lane
+ * (1 = outer), lanes (mine), laneOffset (m right of the lane's centre),
+ * laneHalf, vmaxKmh, d } or null when no street is within reach.
+ */
+function owLocate(index, x, z, h, hand, prefer) {
+  const n = owNearest(index, x, z, OW_LIMITS.reach, prefer);
+  if (!n) return null;
+  const fx = Math.sin(h);
+  const fz = Math.cos(h);
+  const dir = fx * n.tx + fz * n.tz >= 0 ? 1 : -1;
+  // The driver's right of the travel direction (dx, dz) is (-dz, dx).
+  const rx = -n.tz * dir;
+  const rz = n.tx * dir;
+  const lateral = (x - n.qx) * rx + (z - n.qz) * rz;
+  const s = n.s;
+  const ln = owLanes(s, dir, hand);
+  let lane = 0;
+  let off = Infinity;
+  for (let k = 0; k < ln.centres.length; k++) {
+    const o = lateral - ln.centres[k];
+    if (Math.abs(o) < Math.abs(off)) {
+      off = o;
+      lane = k + 1;
+    }
+  }
+  const wrongWay = ln.mine === 0 || (dir > 0 ? s.lanesF === 0 && s.lanesB > 0 : s.lanesB === 0 && s.lanesF > 0);
+  return {
+    street: s.i,
+    edge: s.id,
+    name: s.name,
+    ref: s.ref,
+    cls: s.cls,
+    dir: dir > 0 ? 'forward' : 'backward',
+    wrongWay,
+    along: Math.round(n.along * 100) / 100,
+    lateral: Math.round(lateral * 1000) / 1000,
+    lane: lane || null,
+    lanes: ln.mine,
+    laneOffset: off === Infinity ? null : Math.round(off * 1000) / 1000,
+    laneHalf: ln.width / 2,
+    vmaxKmh: dir > 0 ? s.vmaxF : s.vmaxB,
+    d: Math.round(n.d * 1000) / 1000,
+  };
+}
+
+/** Pose { x, z, h } in the outer lane of street s at segment j, fraction u, travelling `dir`. */
+function owLanePose(s, j, u, dir, hand) {
+  const p = s.pts;
+  const dx = p[j + 2] - p[j];
+  const dz = p[j + 3] - p[j + 1];
+  const l = Math.hypot(dx, dz) || 1;
+  const tx = (dx / l) * dir;
+  const tz = (dz / l) * dir;
+  const ln = owLanes(s, dir, hand);
+  const c = ln.centres.length ? ln.centres[0] : 0;
+  const qx = p[j] + u * dx;
+  const qz = p[j + 1] + u * dz;
+  return { x: qx - tz * c, z: qz + tx * c, h: Math.atan2(tx, tz), street: s.id };
+}
+
+/** The legal direction of street s nearest to `want` (1 / -1). */
+function owLegalDir(s, want) {
+  if (want > 0 && (s.lanesF > 0 || s.lanesB === 0)) return 1;
+  if (want < 0 && (s.lanesB > 0 || s.lanesF === 0)) return -1;
+  return -want;
+}
+
+/**
+ * Start pose: the outer lane of the routable street of a start class
+ * (primary, secondary, tertiary) nearest to (x, z) (default the origin), on a
+ * segment at least 20 m long, mid-segment, in its legal direction.
+ */
+function owStartPose(index, hand, x, z) {
+  const px = typeof x === 'number' ? x : 0;
+  const pz = typeof z === 'number' ? z : 0;
+  let best = null;
+  for (const s of index.streets) {
+    if (!s.routable || !OW_START[s.cls]) continue;
+    const p = s.pts;
+    for (let j = 0; j + 3 < p.length; j += 2) {
+      const l = Math.hypot(p[j + 2] - p[j], p[j + 3] - p[j + 1]);
+      if (l < 20) continue;
+      const d = Math.hypot((p[j] + p[j + 2]) / 2 - px, (p[j + 1] + p[j + 3]) / 2 - pz);
+      if (!best || d < best.d) best = { s, j, d };
+    }
+  }
+  if (!best) return null;
+  return owLanePose(best.s, best.j, 0.5, owLegalDir(best.s, 1), hand);
+}
+
+/**
+ * The car back on a street (Reset): the outer lane of the nearest street to
+ * (x, z) (searched out to 2 km), in its legal direction nearest heading h.
+ */
+function owSnapPose(index, x, z, h, hand) {
+  let n = null;
+  for (const R of [OW_LIMITS.reach, 100, 400, 2000]) {
+    n = owNearest(index, x, z, R);
+    if (n) break;
+  }
+  if (!n) return owStartPose(index, hand);
+  const want = Math.sin(h) * n.tx + Math.cos(h) * n.tz >= 0 ? 1 : -1;
+  return owLanePose(n.s, n.j, n.u, owLegalDir(n.s, want), hand);
+}
+
+/** Whether (x, z) is inside the town (the data box inset by OW_LIMITS.inset). */
+function owInside(index, x, z) {
+  const t = index.town;
+  return x >= t.x0 && x <= t.x1 && z >= t.z0 && z <= t.z1;
+}
+
+/**
+ * Content of tile (ix, iz): { id, ix, iz, x0, z0, x1, z1, streets, buildings,
+ * zones }, where streets are map-layer streets ({ id, marked, lanes, hw,
+ * oneway, lift, pieces: [{ left, right }], walks: [] }, mesh.js
+ * mkStreetArrays), buildings planned like the map scenery's ({ id, kind,
+ * outer, holes, tris, area, profile, form }) and zones the land use zones
+ * reaching into the tile (index records).
+ */
+function owTile(index, ix, iz, opts) {
+  const o = opts || {};
+  const T = OW_LIMITS.tile;
+  const id = owTileId(ix, iz);
+  const rec = index.tiles.get(id) || { runs: [], buildings: [], zones: [] };
+  const streets = [];
+  for (const run of rec.runs) {
+    const s = index.streets[run.s];
+    const rs = s.rs;
+    const n = rs.length >> 1;
+    // The run's points with one neighbour each side for the end tangents.
+    const a0 = Math.max(0, run.a - 1);
+    const b1 = Math.min(n - 1, run.b + 1);
+    const secs = mkSections(rs.slice(2 * a0, 2 * b1 + 2), s.hw, 0);
+    const base = s.cum[a0];
+    const left = [];
+    const right = [];
+    for (let k = run.a - a0; k <= run.b - a0; k++) {
+      const c = secs[k];
+      left.push(c.lx, c.lz, c.v + base);
+      right.push(c.rx, c.rz, c.v + base);
+    }
+    streets.push({
+      id: s.id + '@' + run.a,
+      street: s.i,
+      cls: s.cls,
+      // Marked as the map scenery marks side streets: centred lanes only.
+      marked: s.marked && (s.oneway || s.lanesF === s.lanesB),
+      lanes: Math.max(1, s.lanesF + s.lanesB),
+      hw: s.hw,
+      oneway: s.oneway,
+      lift: s.rank * OW_LIMITS.liftStep,
+      pieces: [{ left, right }],
+      walks: [],
+    });
+  }
+  const buildings = [];
+  for (const bi of rec.buildings) {
+    const r = index.buildings[bi];
+    const b = r.src;
+    const holes = (b.holes || []).map((h) => h.map((v) => v / 10));
+    const area = owRingArea(r.outer);
+    const profile = o.profile || 'urban';
+    buildings.push({
+      id: b.id,
+      kind: b.kind,
+      outer: r.outer,
+      holes,
+      tris: mkTriCoords(r.outer, holes, b.tri || []),
+      area,
+      profile,
+      form: mkBuildingForm(b, profile, area),
+    });
+  }
+  return {
+    id,
+    ix,
+    iz,
+    x0: ix * T,
+    z0: iz * T,
+    x1: (ix + 1) * T,
+    z1: (iz + 1) * T,
+    streets,
+    buildings,
+    zones: rec.zones.map((i) => index.zones[i]),
+  };
+}
+
+/**
+ * Tiles the car at (x, z), heading h, speed v (m/s) wants, best first: every
+ * tile within `ring` (Chebyshev) of its own, plus the tiles of the next ring
+ * whose centre lies within ±60° of the heading; only tiles in the index's
+ * tile range. Each { id, ix, iz, key } with key the build priority (smaller
+ * first): distance, less half of how far ahead the tile lies, so tiles ahead
+ * come before tiles beside and behind.
+ */
+function owWanted(index, x, z, h, v, ring) {
+  const T = OW_LIMITS.tile;
+  const R = Number.isInteger(ring) && ring >= 0 ? ring : 2;
+  const cx = Math.floor(x / T);
+  const cz = Math.floor(z / T);
+  const fx = Math.sin(h);
+  const fz = Math.cos(h);
+  const tr = index.tileRange;
+  const out = [];
+  for (let a = cx - R - 1; a <= cx + R + 1; a++) {
+    for (let b = cz - R - 1; b <= cz + R + 1; b++) {
+      if (a < tr.ix0 || a > tr.ix1 || b < tr.iz0 || b > tr.iz1) continue;
+      const mx = (a + 0.5) * T - x;
+      const mz = (b + 0.5) * T - z;
+      const dist = Math.hypot(mx, mz);
+      const ahead = mx * fx + mz * fz;
+      const cheb = Math.max(Math.abs(a - cx), Math.abs(b - cz));
+      if (cheb > R && !(ahead > 0 && ahead >= dist * 0.5)) continue;
+      out.push({ id: owTileId(a, b), ix: a, iz: b, key: dist - 0.5 * Math.max(0, ahead) });
+    }
+  }
+  out.sort((p, q) => p.key - q.key || p.id - q.id);
+  return out;
+}
+
+
 /* --- registry.js --- */
 /**
  * World registry: the kinds of world, which of them this build can load, and
@@ -8264,6 +8900,15 @@ function createUrbanPlan(opts) {
  * (packages/world-plan/src/chain/draft.js). The facade registers it at boot
  * (setWorldDraftPin); without one, `map:draft` answers no_draft. Its id
  * names its corridor ('map:draft-<12 hex>'), so drafts never share progress.
+ *
+ * An open world (worlds-plan.md WP20, Appendix X) drives every street of a
+ * pinned OpenStreetMap pack, not one route: { kind: 'open', pack:
+ * 'ingolstadt-01@2026.12' }, string form 'open:ingolstadt-01@2026.12'. Only
+ * packs in WORLD_OPEN_PACKS load (another well-formed name answers
+ * unknown_pack). It takes no table, lanes, deco, pose or hand. The engine's
+ * own road becomes an idle straight dummy far from the town, hidden; the
+ * facade streams the pack's streets, buildings and land use in tiles round
+ * the car and tells the engine's physics what ground the wheels are on.
  */
 
 
@@ -8274,13 +8919,13 @@ function createUrbanPlan(opts) {
 
 
 /** Every kind the design knows about (worlds-plan.md §4.4). */
-const WORLD_KINDS = ['rural', 'highway', 'suburban', 'urban', 'map', 'test'];
+const WORLD_KINDS = ['rural', 'highway', 'suburban', 'urban', 'map', 'open', 'test'];
 
 /** Traffic hands: the side of the road traffic keeps to (see header). */
 const WORLD_HANDS = ['left', 'right'];
 
 /** Kinds this build can load (every kind since WP19). */
-const WORLD_AVAILABLE = { rural: true, highway: true, suburban: true, urban: true, map: true, test: true };
+const WORLD_AVAILABLE = { rural: true, highway: true, suburban: true, urban: true, map: true, open: true, test: true };
 
 /**
  * Synthetic kinds: laid out from the scene seed by a generator, endless, with
@@ -8332,6 +8977,28 @@ const WORLD_MAPS = {
   },
 };
 
+/**
+ * World packs an open world may drive (WP20), pinned like a map world's pack:
+ * `world` names worlds/<id>/<version>/, `worldSha256` is the pack id (the
+ * SHA-256 of its canonical manifest), `hand` its traffic hand.
+ * test/world/open.test.js checks the pins against the committed files.
+ */
+const WORLD_OPEN_PACKS = {
+  'ingolstadt-01@2026.12': {
+    label: 'Ingolstadt: every street of the 3 x 3 km pack round the old town (OpenStreetMap, right-hand traffic)',
+    hand: 'right',
+    world: 'ingolstadt-01@2026.12',
+    worldSha256: 'c01be2d55429cd3b525376edc12075ba5ba7293f75ed782f2094617c42ae07f2',
+  },
+};
+
+/**
+ * Pose of an open world's dummy engine road (node 0): 25 km west of the
+ * pack's origin, heading west, away from the town. The engine builds its road
+ * there and never sees the car come near it.
+ */
+const WORLD_OPEN_DUMMY = Object.freeze({ x: -25000, z: 0, a: Math.PI });
+
 /** '<mapId>@<version>': lower-case id, version of letters, digits and . _ - */
 const WORLD_MAP_NAME = /^[a-z0-9][a-z0-9-]{0,63}@[0-9A-Za-z][0-9A-Za-z._-]{0,31}$/;
 
@@ -8377,6 +9044,7 @@ const WORLD_KIND_LABELS = {
   suburban: 'Suburban',
   urban: 'Urban',
   map: 'Map (OpenStreetMap pack)',
+  open: 'Open world (every street of an OpenStreetMap pack)',
   test: 'Test steer table (development)',
 };
 
@@ -8394,6 +9062,7 @@ const WORLD_KIND_TERRAIN = {
   suburban: 'gentle',
   urban: 'flat',
   map: 'flat',
+  open: 'flat',
   test: 'gentle',
 };
 
@@ -8629,6 +9298,7 @@ function parseWorldBody(spec) {
   const kind = (colon < 0 ? spec : spec.slice(0, colon)).toLowerCase();
   const rest = colon < 0 ? '' : spec.slice(colon + 1);
   if (kind === 'map' && rest) return { ok: true, value: { kind: 'map', map: rest.trim() } };
+  if (kind === 'open' && rest) return { ok: true, value: { kind: 'open', pack: rest.trim() } };
   if (kind !== 'test') {
     if (rest) return worldError('bad_spec', 'world "' + kind + '" takes no parameter');
     return { ok: true, value: { kind: kind } };
@@ -8662,7 +9332,7 @@ function parseWorldBody(spec) {
 /**
  * Turn a spec string or a config object into a canonical config, or an error
  * { ok: false, code, message } with code one of bad_spec, unknown_kind,
- * kind_unavailable, unknown_map, unknown_test, bad_table, bad_lanes,
+ * kind_unavailable, unknown_map, unknown_pack, unknown_test, bad_table, bad_lanes,
  * bad_deco, bad_pose, bad_config.
  */
 function normaliseWorld(input) {
@@ -8682,13 +9352,23 @@ function normaliseWorld(input) {
   if (cfg.map != null && kind !== 'map') {
     return worldError('bad_config', 'only a map world takes map');
   }
+  if (cfg.pack != null && kind !== 'open') {
+    return worldError('bad_config', 'only an open world takes pack');
+  }
   if (cfg.hand != null && WORLD_HANDS.indexOf(cfg.hand) < 0) {
     return worldError('bad_config', 'hand must be "left" or "right"');
   }
   // Canonical configs carry hand only for right-hand traffic.
   const right = cfg.hand === 'right';
-  if (kind === 'map' && cfg.hand != null) {
-    return worldError('bad_config', 'a map world brings its own traffic hand');
+  if ((kind === 'map' || kind === 'open') && cfg.hand != null) {
+    return worldError('bad_config', 'a ' + kind + ' world brings its own traffic hand');
+  }
+  if (kind === 'open' && cfg.pack != null) {
+    if (typeof cfg.pack !== 'string') return worldError('bad_config', 'pack must be a string "<worldId>@<version>"');
+    if (!WORLD_MAP_NAME.test(cfg.pack)) return worldError('bad_spec', 'a pack is named <worldId>@<version>, e.g. ingolstadt-01@2026.12');
+    if (!hasOwn(WORLD_OPEN_PACKS, cfg.pack)) {
+      return worldError('unknown_pack', 'no open world on pack ' + cfg.pack + ' in this build (known: ' + Object.keys(WORLD_OPEN_PACKS).join(', ') + ')');
+    }
   }
   // A named map is looked up before the kind's availability, so a caller
   // learns that this map is missing rather than that no map loads at all.
@@ -8717,6 +9397,15 @@ function normaliseWorld(input) {
       return worldError('bad_config', 'a map world brings its own road, lanes, roadside and start pose; it takes no test, segments, lanes, deco or pose');
     }
     return { ok: true, value: { kind: 'map', map: cfg.map } };
+  }
+  if (kind === 'open') {
+    if (cfg.pack == null) {
+      return worldError('bad_config', 'an open world needs pack "<worldId>@<version>" (known: ' + Object.keys(WORLD_OPEN_PACKS).join(', ') + ')');
+    }
+    if (cfg.map != null || cfg.test != null || cfg.segments != null || cfg.lanes != null || cfg.deco != null || cfg.pose != null) {
+      return worldError('bad_config', 'an open world drives every street of its pack; it takes no map, test, segments, lanes, deco or pose');
+    }
+    return { ok: true, value: { kind: 'open', pack: cfg.pack } };
   }
   if (kind === 'rural') {
     if (cfg.test != null || cfg.segments != null || cfg.lanes != null || cfg.deco != null || cfg.pose != null) {
@@ -8774,12 +9463,17 @@ function worldHand(cfg) {
     const pin = worldMapPin(cfg.map);
     return pin && pin.hand === 'right' ? 'right' : 'left';
   }
+  if (cfg && cfg.kind === 'open') {
+    const pin = hasOwn(WORLD_OPEN_PACKS, cfg.pack) ? WORLD_OPEN_PACKS[cfg.pack] : null;
+    return pin && pin.hand === 'right' ? 'right' : 'left';
+  }
   return cfg && cfg.hand === 'right' ? 'right' : 'left';
 }
 
 /** Canonical config -> spec string (pose not included; see `worldPose`). */
 function worldSpec(cfg) {
   if (cfg && cfg.kind === 'map') return 'map:' + cfg.map;
+  if (cfg && cfg.kind === 'open') return 'open:' + cfg.pack;
   const hand = worldHand(cfg) === 'right' ? ';hand:right' : '';
   if (!cfg || cfg.kind === 'rural') return 'rural';
   if (cfg.test) return 'test:' + cfg.test + hand;
@@ -8798,6 +9492,8 @@ function worldId(cfg) {
   // A map's name pins its geometry and its hand; a draft's corridor does.
   if (cfg.kind === 'map' && cfg.map === WORLD_DRAFT_MAP) return 'map:draft-' + (worldDraftPin ? worldDraftPin.corridorSha256.slice(0, 12) : 'none');
   if (cfg.kind === 'map') return 'map:' + cfg.map;
+  // A pack's name pins its streets and its hand.
+  if (cfg.kind === 'open') return 'open:' + cfg.pack;
   const hand = worldHand(cfg) === 'right' ? '/rh' : '';
   // A synthetic world is a function of the seed, which the progress key
   // already holds.
@@ -8901,6 +9597,31 @@ function resolveWorld(cfg) {
       map: { name: pin.draft ? pin.map : cfg.map, pin: Object.assign({}, pin), draft: !!pin.draft },
     };
   }
+  if (cfg.kind === 'open') {
+    // The engine's road is an idle straight dummy (WORLD_OPEN_DUMMY) with
+    // the native lanes and roadside, hidden; the facade loads the pack
+    // (WorldRoads.js adoptOpen) before the engine builds it.
+    const pin = WORLD_OPEN_PACKS[cfg.pack];
+    return {
+      id: id,
+      kind: 'open',
+      spec: worldSpec(cfg),
+      label: pin.label,
+      guided: true,
+      hand: hand,
+      generator: null,
+      segments: [],
+      table: [],
+      lanes: null,
+      stamps: null,
+      deco: null,
+      decoCompiled: null,
+      pose0: Object.assign({}, WORLD_OPEN_DUMMY),
+      suffix: worldSuffix(cfg),
+      terrain: terrain,
+      open: { name: cfg.pack, pin: Object.assign({}, pin) },
+    };
+  }
   if (hasOwn(WORLD_SYNTHETIC, cfg.kind)) {
     const syn = WORLD_SYNTHETIC[cfg.kind];
     const lanes = checkLaneSegments(syn.lanes).value;
@@ -8967,6 +9688,8 @@ function listWorlds() {
     maps: Object.keys(WORLD_MAPS)
       .map((name) => ({ spec: 'map:' + name, map: name, label: WORLD_MAPS[name].label, hand: WORLD_MAPS[name].hand, world: WORLD_MAPS[name].world }))
       .concat(worldDraftPin ? [{ spec: 'map:' + WORLD_DRAFT_MAP, map: WORLD_DRAFT_MAP, label: worldDraftPin.label, hand: worldDraftPin.hand, world: worldDraftPin.world, draft: true }] : []),
+    // Packs an open world drives (every street).
+    open: Object.keys(WORLD_OPEN_PACKS).map((name) => ({ spec: 'open:' + name, pack: name, label: WORLD_OPEN_PACKS[name].label, hand: WORLD_OPEN_PACKS[name].hand, world: WORLD_OPEN_PACKS[name].world })),
     tests: Object.keys(WORLD_TEST_TABLES).map((name) => ({
       spec: 'test:' + name,
       label: WORLD_TEST_TABLES[name].label,
@@ -9435,6 +10158,67 @@ function loadMapWorld(name, pin, opts) {
   });
 }
 
+/**
+ * Fetch and check the pack of open world `name` (WP20): no chain, the pack
+ * alone, pinned by `pin.worldSha256` (the SHA-256 of its canonical manifest)
+ * with its licence files and data as the manifest pins them. Resolves to
+ * { ok: true, open: { name, world, licence, osmBase, ms } } or
+ * { ok: false, code, file, message, ms }; never rejects. opts as loadMapWorld.
+ */
+function loadOpenWorld(name, pin, opts) {
+  const o = opts || {};
+  const fetchFn = o.fetch || (typeof fetch === 'function' ? fetch : null);
+  const t0 = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+  const elapsed = () => Math.round(((typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) - t0) * 10) / 10;
+  if (!fetchFn) return Promise.resolve(Object.assign(ldFail('fetch_failed', 'manifest.json', 'this page cannot fetch files'), { ms: 0 }));
+  const w = ldSplitName(pin.world);
+  const dir = (o.base == null ? './' : String(o.base)) + 'worlds/' + w.id + '/' + w.version + '/';
+  const names = ['manifest.json'].concat(LD_PACK_FILES, LD_DATA_FILES);
+  const fetchOne = (f) =>
+    Promise.resolve()
+      .then(() => fetchFn(dir + f))
+      .then((res) => {
+        if (!res || !res.ok) return ldFail('fetch_failed', f, dir + f + ': HTTP ' + (res ? res.status : '?'));
+        return res.text().then((text) => ({ ok: true, text: text }));
+      })
+      .catch((e) => ldFail('fetch_failed', f, dir + f + ': ' + (e && e.message ? e.message : e)));
+  return Promise.all(names.map(fetchOne)).then((got) => {
+    const texts = {};
+    for (let i = 0; i < names.length; i++) {
+      if (!got[i].ok) return Object.assign(got[i], { ms: elapsed() });
+      texts[names[i]] = got[i].text;
+    }
+    let res;
+    try {
+      const mp = ldParse(texts['manifest.json'], 'manifest.json');
+      if (!mp.ok) return Object.assign(mp, { ms: elapsed() });
+      const man = mp.value;
+      const packSha = ldJsonSha(man);
+      if (packSha !== pin.worldSha256) return Object.assign(ldFail('hash_mismatch', 'manifest.json', 'the world pack is ' + packSha + '; this build pins ' + pin.worldSha256), { ms: elapsed() });
+      if (!man || man.id !== w.id || man.version !== w.version) return Object.assign(ldFail('bad_chain', 'manifest.json', 'manifest.json is world ' + (man ? man.id + '@' + man.version : '?') + ', not ' + pin.world), { ms: elapsed() });
+      res = ldDecodePack(pin, texts);
+      if (res.ok) {
+        const lic = man.licence && typeof man.licence === 'object' ? man.licence : {};
+        res = {
+          ok: true,
+          open: {
+            name: name,
+            world: res.world,
+            sha256: packSha,
+            licence: { id: typeof lic.id === 'string' ? lic.id : null, attribution: typeof lic.attribution === 'string' ? lic.attribution : null },
+            osmBase: man.source && typeof man.source.osmBase === 'string' ? man.source.osmBase : null,
+          },
+        };
+      }
+    } catch (e) {
+      res = ldFail('bad_content', 'manifest.json', 'unreadable pack: ' + (e && e.message ? e.message : e));
+    }
+    if (res.ok) res.open.ms = elapsed();
+    else res.ms = elapsed();
+    return res;
+  });
+}
+
 // --- Page furniture: the fail-closed overlay and the map-data credit --------
 
 const LD_OVERLAY_ID = 'pd-world-load-error';
@@ -9698,6 +10482,8 @@ class WorldPanel {
       this.mapSel.appendChild(o);
     }
     this.mapRow.appendChild(this.mapSel);
+    // The pack an open world drives (WP20 spike: the first one this build pins).
+    this.openSpec = list.open && list.open.length ? list.open[0].spec : null;
 
     this.specRow = wpEl('label', 'pd-wrow');
     this.specIn = wpEl('input');
@@ -9766,6 +10552,7 @@ class WorldPanel {
     const kind = this.kindSel.value;
     const hand = this._handShown() && this.handSel.value === 'right' ? ';hand:right' : '';
     if (kind === 'map') return this.mapSel.value || null;
+    if (kind === 'open') return this.openSpec;
     if (kind !== 'test') return kind + hand;
     if (this.testSel.value !== WP_CUSTOM) return this.testSel.value + hand;
     const text = this.specIn.value.trim();
@@ -9861,6 +10648,10 @@ class WorldPanel {
     if (kind === 'map' || map) {
       notes.push('A map world follows a pinned route through OpenStreetMap data (map data © OpenStreetMap contributors, ODbL). ' +
         'It loads only when its files match this build exactly; the seed shapes the ground, not the route. Traffic keeps to the side the map drives on.');
+    }
+    if (kind === 'open') {
+      notes.push('An open world drives every street of an OpenStreetMap pack (map data © OpenStreetMap contributors, ODbL): ' +
+        'turn wherever you like. It is a first spike (worlds-plan WP20): no autopilot, traffic or odometer yet.');
     }
     notes.push(
       'A world is read when the page loads: <b>Load world</b> stores it and reloads. ' +
@@ -11021,6 +11812,291 @@ function createUrbanSource(opts) {
 }
 
 
+/* --- source-open.js --- */
+// Open-world source of the map layer (worlds-plan.md WP20, Appendix X).
+//
+// An open world drives every street of a world pack. The engine's own road
+// is an idle dummy far away (registry.js WORLD_OPEN_DUMMY); this source makes
+// the map layer (build-buildings.js) stream the pack round the car instead of
+// along the road: its "chunks" are the tiles of packages/world-plan/src/open/
+// tiles.js, wanted by where the car is and where it heads (owWanted), built
+// nearest-ahead first against the layer's time budget, and dropped once they
+// are more than SC_OPEN_KEEP tiles away. A tile is three meshes: its ground
+// (a quad with the land use painted on a canvas texture, water included), its
+// street ribbons (the engine's road material) and its buildings.
+//
+// Each frame (frame()) the source also keeps a horizon plane under the car
+// (the ground beyond the tiles) and, every SC_OPEN_HIDE_FRAMES frames, hides
+// what the engine draws round its dummy road: the road, the near and far
+// terrain grids, and the scene's roadside, vegetation and sea (not the
+// weather, the sky or the lights).
+//
+// Top-level names carry the SC_OPEN_ / scOpen prefix: world.js shares one scope.
+
+
+
+/** Tiles kept up to this Chebyshev distance from the car's tile (built ones; new ones to SC_OPEN_RING, plus ring + 1 ahead). */
+const SC_OPEN_KEEP = 3;
+const SC_OPEN_RING = 2;
+/** Frames between checks that the engine's own visuals stay hidden. */
+const SC_OPEN_HIDE_FRAMES = 60;
+/** Side of the horizon plane (m) and the grid its centre snaps to. */
+const SC_OPEN_HORIZON = 24000;
+const SC_OPEN_HORIZON_SNAP = 50;
+
+/**
+ * The map layer's source for open world `index` (owIndex). opts.profile is
+ * the building profile (mkBuildingForm; default 'urban').
+ */
+function createOpenSource(index, opts) {
+  const o = opts || {};
+  const car = { x: 0, z: 0, h: 0, v: 0, set: false };
+  const st = { hidden: 0, hideChecks: 0, frames: 0, horizon: false, groundTextures: 0, groundMs: 0, wanted: 0 };
+  let horizon = null;
+  let texClass = null;
+  let hideCount = 0;
+  const T = OW_LIMITS.tile;
+  const tileOfCar = () => ({ ix: Math.floor(car.x / T), iz: Math.floor(car.z / T) });
+
+  function hideEngine(world) {
+    let n = 0;
+    const hide = (obj) => {
+      if (obj && obj.visible) {
+        obj.visible = false;
+        n += 1;
+      }
+    };
+    try {
+      hide(world.roadController && world.roadController.container);
+      hide(world.nearGrid && world.nearGrid.container);
+      hide(world.farGrid && world.farGrid.container);
+      const scene = world.scene;
+      const keep = scene && scene.weatherController ? scene.weatherController.container : null;
+      if (scene && scene.container && Array.isArray(scene.container.children)) {
+        for (const ch of scene.container.children) if (ch !== keep) hide(ch);
+      }
+    } catch (_e) {
+      /* the engine changed shape: nothing hidden this time */
+    }
+    st.hidden += n;
+    st.hideChecks += 1;
+  }
+
+  function ensureHorizon(sc, y) {
+    if (horizon) return horizon;
+    const C = sc.three.classes;
+    const g = new C.BufferGeometry();
+    const h = SC_OPEN_HORIZON / 2;
+    g.setAttribute('position', new C.BufferAttribute(new Float32Array([-h, 0, -h, h, 0, -h, h, 0, h, -h, 0, h]), 3));
+    g.setAttribute('normal', new C.BufferAttribute(new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]), 3));
+    g.setIndex([0, 2, 1, 0, 3, 2]);
+    g.computeBoundingSphere();
+    const m = new C.Lambert({ color: OW_GROUND.base });
+    m.name = 'world-open-horizon';
+    m.polygonOffset = true;
+    m.polygonOffsetFactor = 4;
+    m.polygonOffsetUnits = 8;
+    const mesh = new C.Mesh(g, m);
+    mesh.name = 'world-open-horizon';
+    mesh.frustumCulled = false;
+    mesh.receiveShadow = true;
+    mesh.renderOrder = -1;
+    mesh.position.set(0, y - 0.05, 0);
+    sc.root.add(mesh);
+    horizon = { mesh, geometry: g, material: m };
+    st.horizon = true;
+    return horizon;
+  }
+
+  return {
+    tiles: true,
+    kind: 'open',
+    index,
+    chunkNodes: 1,
+    version: index.version,
+
+    /** Where the car is (x, z), heads (h: forward = (sin h, cos h)) and how fast (v, m/s). */
+    setCar(x, z, h, v) {
+      if (![x, z, h].every((n) => typeof n === 'number' && isFinite(n))) return;
+      car.x = x;
+      car.z = z;
+      car.h = h;
+      car.v = typeof v === 'number' && isFinite(v) ? Math.abs(v) : 0;
+      car.set = true;
+    },
+
+    /** Per frame, before the layer streams: the horizon follows the car; the engine's road stays hidden. */
+    frame(sc, layer, yRef) {
+      st.frames += 1;
+      const world = sc.h && sc.h.world;
+      if (world && hideCount-- <= 0) {
+        hideCount = SC_OPEN_HIDE_FRAMES;
+        hideEngine(world);
+      }
+      if (!car.set || !sc.three) return;
+      const hz = ensureHorizon(sc, yRef);
+      const s = SC_OPEN_HORIZON_SNAP;
+      hz.mesh.position.set(Math.round(car.x / s) * s, yRef - 0.05, Math.round(car.z / s) * s);
+    },
+
+    /** Tiles to build, best first (the layer builds the first it lacks). */
+    wanted() {
+      if (!car.set) return [];
+      const list = owWanted(index, car.x, car.z, car.h, car.v, SC_OPEN_RING).map((t) => t.id);
+      st.wanted = list.length;
+      return list;
+    },
+
+    /** A built tile the layer keeps although it is not wanted (up to SC_OPEN_KEEP tiles away). */
+    keep(id) {
+      const t = owTileOf(id);
+      const c = tileOfCar();
+      return Math.max(Math.abs(t.ix - c.ix), Math.abs(t.iz - c.iz)) <= SC_OPEN_KEEP;
+    },
+
+    /** Buildings, streets and ground of tile `id` (the layer's contract). */
+    items(id) {
+      const t = owTileOf(id);
+      const tile = owTile(index, t.ix, t.iz, { profile: o.profile || 'urban' });
+      return { buildings: tile.buildings, streets: tile.streets, k1: 0, origin: [tile.x0, tile.z0], ground: tile };
+    },
+
+    /**
+     * The ground mesh of `tile` (its land use painted on a canvas texture),
+     * with its origin at (ox, oz): { mesh, geometry, dispose() }, or null
+     * without a document or a texture class.
+     */
+    ground(sc, layer, tile, heightAt, ox, oz) {
+      if (typeof document === 'undefined') return null;
+      const t0 = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+      const px = OW_LIMITS.groundPx;
+      const canvas = document.createElement('canvas');
+      canvas.width = px;
+      canvas.height = px;
+      const ctx = canvas.getContext && canvas.getContext('2d');
+      if (!ctx) return null;
+      scOpenPaintGround(ctx, tile, px);
+      if (!texClass) texClass = scTextureClass(sc.h && sc.h.THREE, sc.root ? scSceneOf(sc.root) : null, canvas);
+      if (!texClass) return null;
+      const tex = new texClass(canvas);
+      tex.image = canvas;
+      if (layer.atlas && typeof layer.atlas.encoding === 'number') tex.encoding = layer.atlas.encoding;
+      tex.anisotropy = 4;
+      tex.needsUpdate = true;
+      const C = sc.three.classes;
+      const y = heightAt((tile.x0 + tile.x1) / 2, (tile.z0 + tile.z1) / 2);
+      const x0 = tile.x0 - ox;
+      const x1 = tile.x1 - ox;
+      const z0 = tile.z0 - oz;
+      const z1 = tile.z1 - oz;
+      const g = new C.BufferGeometry();
+      g.setAttribute('position', new C.BufferAttribute(new Float32Array([x0, y, z0, x1, y, z0, x1, y, z1, x0, y, z1]), 3));
+      g.setAttribute('normal', new C.BufferAttribute(new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]), 3));
+      // The canvas's first row is z0; a canvas texture is flipped (v = 1 at the top).
+      g.setAttribute('uv', new C.BufferAttribute(new Float32Array([0, 1, 1, 1, 1, 0, 0, 0]), 2));
+      g.setIndex([0, 2, 1, 0, 3, 2]);
+      g.computeBoundingSphere();
+      const m = new C.Lambert({ map: tex });
+      m.name = 'world-open-ground';
+      m.polygonOffset = true;
+      m.polygonOffsetFactor = 1;
+      m.polygonOffsetUnits = 4;
+      const mesh = new C.Mesh(g, m);
+      mesh.name = 'world-open-ground-' + tile.id;
+      mesh.receiveShadow = true;
+      st.groundTextures += 1;
+      st.groundMs += (typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) - t0;
+      return {
+        mesh,
+        geometry: g,
+        dispose() {
+          try {
+            m.dispose();
+            tex.dispose();
+          } catch (_e) {
+            /* disposed anyway */
+          }
+        },
+      };
+    },
+
+    gapAt: () => false,
+
+    findBuilding(id) {
+      const r = index.buildings.find((b) => b.src.id === id);
+      if (!r) return null;
+      const ix = Math.floor(r.cx / T);
+      const iz = Math.floor(r.cz / T);
+      const tile = owTile(index, ix, iz, { profile: o.profile || 'urban' });
+      const b = tile.buildings.find((q) => q.id === id) || null;
+      return b ? { b: Object.assign({ k: null, k0: null, k1: null, d: null, side: null, clip: 'none' }, b), c: owTileId(ix, iz) } : null;
+    },
+
+    /** Counts for WorldRoads.scenery.state().map. */
+    state() {
+      const ct = tileOfCar();
+      return {
+        kind: 'open',
+        version: index.version,
+        tile: OW_LIMITS.tile,
+        ring: SC_OPEN_RING,
+        keep: SC_OPEN_KEEP,
+        carTile: car.set ? [ct.ix, ct.iz] : null,
+        wanted: st.wanted,
+        index: Object.assign({}, index.stats),
+        hidden: st.hidden,
+        hideChecks: st.hideChecks,
+        horizon: st.horizon,
+        groundTextures: st.groundTextures,
+        groundMs: Math.round(st.groundMs * 10) / 10,
+        violations: 0,
+      };
+    },
+
+    dispose() {
+      if (horizon) {
+        if (horizon.mesh.parent) horizon.mesh.parent.remove(horizon.mesh);
+        try {
+          horizon.geometry.dispose();
+          horizon.material.dispose();
+        } catch (_e) {
+          /* disposed anyway */
+        }
+        horizon = null;
+      }
+    },
+  };
+}
+
+/**
+ * Paint tile `tile`'s land use on a px x px canvas (row 0 at z0): the base
+ * colour, then the zones that reach into it, largest first, water last.
+ */
+function scOpenPaintGround(ctx, tile, px) {
+  const T = OW_LIMITS.tile;
+  const k = px / T;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = OW_GROUND.base;
+  ctx.fillRect(0, 0, px, px);
+  const zones = tile.zones.slice().sort((a, b) => (a.kind === 'water') - (b.kind === 'water') || b.area - a.area);
+  ctx.setTransform(k, 0, 0, k, -tile.x0 * k, -tile.z0 * k);
+  for (const z of zones) {
+    const colour = Object.prototype.hasOwnProperty.call(OW_GROUND, z.kind) ? OW_GROUND[z.kind] : OW_GROUND.other;
+    ctx.fillStyle = colour;
+    ctx.beginPath();
+    for (const ring of [z.outer].concat(z.holes)) {
+      for (let i = 0; i + 1 < ring.length; i += 2) {
+        if (i === 0) ctx.moveTo(ring[0], ring[1]);
+        else ctx.lineTo(ring[i], ring[i + 1]);
+      }
+      ctx.closePath();
+    }
+    ctx.fill('evenodd');
+  }
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+}
+
+
 /* --- build-buildings.js --- */
 // Map layer of the scenery (worlds-plan.md §4.8, WP16): the buildings, side
 // streets and side-street sidewalks of a map world, streamed along the road;
@@ -11054,6 +12130,14 @@ function createUrbanSource(opts) {
 // would overrun the budget, by its ground samples and the measured time per
 // sample, waits for the next frame; so does making a chunk's meshes once
 // half a frame's budget is spent.
+//
+// An open world (WP20, source-open.js) streams tiles round the car instead of
+// chunks along the road: its source says so (`tiles`), orders the tiles it
+// wants itself, keeps built ones a little longer (keep(c)), gives each tile
+// an origin and a ground (an item of its own, a third mesh with its own
+// material), and lifts each street ribbon by its class (st.lift) so the more
+// important street is drawn on top where two overlap. Its frame() hook runs
+// before each frame's streaming. None of this applies to the other sources.
 //
 // Heights: the ground under each footprint (its lowest and highest point),
 // read from the engine's near terrain or heightmap; map worlds are level
@@ -11152,8 +12236,9 @@ class ScMapLayer {
     };
   }
 
-  /** Chunks the car at node k needs: [c], nearest first. */
+  /** Chunks the car at node k needs: [c], nearest first (an open world's tiles: its own order). */
   _wanted(k) {
+    if (this.src.tiles) return this.src.wanted(k, this.ahead, this.behind);
     const out = this.src.wanted(k, this.ahead, this.behind).slice();
     out.sort((a, b) => Math.abs(a * this.cn - k) - Math.abs(b * this.cn - k));
     return out;
@@ -11165,11 +12250,13 @@ class ScMapLayer {
    */
   step(sc, k, yRef) {
     const t0 = scNowMs();
+    if (this.src.frame) this.src.frame(sc, this, yRef);
     const wanted = this._wanted(k);
     const want = new Set(wanted);
     this.range = wanted.length ? [Math.min.apply(null, wanted), Math.max.apply(null, wanted)] : null;
+    const keep = typeof this.src.keep === 'function' ? this.src.keep : null;
     for (const [c, rec] of this.chunks) {
-      if (!want.has(c)) this._drop(c, rec);
+      if (!want.has(c) && !(keep && keep(c))) this._drop(c, rec);
     }
     if (this.job && !want.has(this.job.c)) this.job = null;
     const budget = this.warm ? SC_MAP_WARM_MS : SC_MAP_BUDGET_MS;
@@ -11185,7 +12272,8 @@ class ScMapLayer {
       if (this._runJob(sc, this.job, t0, budget, frame)) this.job = null;
     }
     const wasWarm = this.warm;
-    if (this.warm && !this.job && wanted.every((c) => this.chunks.has(c))) {
+    // An open world is warm until its first tiles are up (it wants none before the car is placed).
+    if (this.warm && !this.job && (wanted.length || !this.src.tiles) && wanted.every((c) => this.chunks.has(c))) {
       this.warm = false;
       this.stats.warmMs = Math.round(this.stats.totalMs + (scNowMs() - t0));
     }
@@ -11207,6 +12295,8 @@ class ScMapLayer {
     // ribbon piece and one per sidewalk, so no item is long; cost counts the
     // ground samples, which take most of an item's time.
     const items = [];
+    // An open world's tile ground first: it is what the car stands on.
+    if (rec.ground && this.src.ground) items.push(['g', rec.ground, 0, 40]);
     for (const b of rec.buildings) items.push(['b', b, 0, b.outer.length / 2]);
     for (const st of rec.streets) {
       st.pieces.forEach((p, j) => items.push(['p', st, j, (p.left.length + p.right.length) / 3]));
@@ -11216,7 +12306,10 @@ class ScMapLayer {
     // urban chunk's paving is a street of sidewalks only (no pieces).
     let ox = 0;
     let oz = 0;
-    if (rec.buildings.length) {
+    if (rec.origin) {
+      ox = Math.round(rec.origin[0]);
+      oz = Math.round(rec.origin[1]);
+    } else if (rec.buildings.length) {
       ox = Math.round(rec.buildings[0].outer[0]);
       oz = Math.round(rec.buildings[0].outer[1]);
     } else {
@@ -11239,6 +12332,8 @@ class ScMapLayer {
       // Window panes of the chunk's facades, and the lit ones (MK_WINDOWS).
       opts: { originX: ox, originZ: oz, windows: { panes: 0, lit: 0 } },
       heightAt: this._heightFn(sc, yRef),
+      // Meshes with their own material (an open world's ground): { mesh, geometry, dispose() }.
+      extra: [],
       tris: { buildings: 0, streets: 0, walks: 0 },
       buildings: rec.buildings.length,
       streets: rec.streets.length,
@@ -11270,9 +12365,13 @@ class ScMapLayer {
           if (h > hi) hi = h;
         }
         job.tris.buildings += mkBuildingArrays(job.out, b, { base: hi, low: lo }, job.opts);
+      } else if (type === 'g') {
+        const g = this.src.ground(sc, this, it, job.heightAt, job.opts.originX, job.opts.originZ);
+        if (g) job.extra.push(g);
       } else {
         const st = it;
-        const at = (x, z) => job.heightAt(x, z) + SC_STREET_LIFT;
+        const lift = SC_STREET_LIFT + (typeof st.lift === 'number' ? st.lift : 0);
+        const at = (x, z) => job.heightAt(x, z) + lift;
         if (type === 'p') job.tris.streets += mkStreetArrays(job.road, { ...st, pieces: [st.pieces[j]] }, at, job.opts);
         // A street may set its kerb height (an urban world's paving up to the facades).
         else job.tris.walks += mkWalkArrays(job.out, { ...st, walks: [st.walks[j]] }, at, job.opts, typeof st.kerb === 'number' ? st.kerb : MK_LIMITS.sideKerb);
@@ -11282,7 +12381,7 @@ class ScMapLayer {
       if (cost > 0) this.msPerSample = 0.7 * this.msPerSample + 0.3 * (dt / cost);
       if (dt > this.stats.maxItemMs) {
         this.stats.maxItemMs = Math.round(dt * 100) / 100;
-        this.stats.maxItem = type + ':' + it.id + (type === 'b' ? '' : '.' + j);
+        this.stats.maxItem = type + ':' + it.id + (type === 'b' || type === 'g' ? '' : '.' + j);
       }
       if (now - t0 >= budget) {
         frame.yielded = true;
@@ -11304,7 +12403,14 @@ class ScMapLayer {
 
   _finish(sc, job) {
     const T = sc.three.classes;
-    const rec = { c: job.c, meshes: [], geometries: [], triangles: 0, vertices: 0, tris: job.tris, buildings: job.buildings, streets: job.streets, windows: job.opts.windows };
+    const rec = { c: job.c, meshes: [], geometries: [], extra: [], triangles: 0, vertices: 0, tris: job.tris, buildings: job.buildings, streets: job.streets, windows: job.opts.windows };
+    for (const g of job.extra) {
+      sc._place(g.mesh, job.opts.originX, job.opts.originZ);
+      rec.meshes.push(g.mesh);
+      rec.geometries.push(g.geometry);
+      rec.extra.push(g);
+      rec.triangles += g.geometry.index ? g.geometry.index.count / 3 : 0;
+    }
     const out = job.out;
     if (out.indices.length > 0) {
       const g = new T.BufferGeometry();
@@ -11355,6 +12461,7 @@ class ScMapLayer {
         /* disposed anyway */
       }
     }
+    for (const g of rec.extra || []) g.dispose();
     this.chunks.delete(c);
     this.stats.disposed += 1;
   }
@@ -12306,13 +13413,28 @@ function scBoxArrays(size) {
  *                                    urban world's chunk hashes), testBox({ ahead,
  *                                    side, size, offset }), clearTestBox()
  *
+ * Open worlds (WP20, worlds-plan Appendix X). `open:<pack>` drives every
+ * street of a pinned world pack. The pack is fetched and checked at boot
+ * (loader.js loadOpenWorld) while the engine waits (_defer), then indexed
+ * (packages/world-plan/src/open/tiles.js). The engine's road is an idle
+ * straight dummy 25 km west of the town, hidden; the map layer streams the
+ * pack's tiles round the car (scenery/source-open.js); the physics asks
+ * _openGround what the wheels are on and _openPose where to put the car.
+ * open() describes the load and where the car is on the network (street,
+ * direction, lane, speed limit, tile, metres driven, inside the town);
+ * live().open repeats the car's part, roadAt() names the car's street and
+ * the `edge` event fires when it changes. The autopilot and traffic stay off.
+ *
  * Query parameters (persisted like ?seed=):
  *   ?world=rural | highway | suburban | urban | test:<name> |
- *          test:seg:<count>x<steer>,... | map:<id>@<ver>, a highway,
+ *          test:seg:<count>x<steer>,... | map:<id>@<ver> |
+ *          open:<pack>, a highway,
  *          suburban, urban or test spec optionally ending in ;hand:right
  *          (right-hand traffic)
  *   ?map=<id>@<ver>               short for ?world=map:<id>@<ver>
  *   &worldPose=x,z,heading        pose of node 0, test worlds only
+ *   &openStart=x,z,heading        start pose of an open world (heading:
+ *                                 forward = (sin h, cos h)); not stored
  * A later set() / reset() removes them from the address bar, so the reload
  * that applies the new world is not overridden by the old URL.
  *
@@ -12377,7 +13499,17 @@ function scBoxArrays(size) {
  *   _engineUpdate(dt) every frame while attached
  *   _engineReset()    the engine is regenerating the road
  *   _engineSteerError(k, detail)  a steer was unusable; the engine went straight
+ *   _open()           boolean, constant for the page: an open world runs
+ *   _openGround(x, z) 0 a carriageway, 1 the verge band, 2 the ground (open worlds)
+ *   _openPose(x, z, h) where setPose puts the car in an open world: the start
+ *                     pose the first time, then the nearest street to (x, z)
+ *                     in its legal direction nearest heading h; { x, z, h }
+ *   _openLane()       { off, half }: the car's offset from its lane's centre
+ *                     (+ to the driver's left, as the metrics measure it) and
+ *                     the lane's half-width, or null off the streets
  */
+
+
 
 
 
@@ -12540,7 +13672,7 @@ const worldActive = worldBoot.world;
 
 // Nodes of the active steer table, or null (rural, an endless synthetic world,
 // or a map world whose corridor has not arrived yet).
-let worldTableNodes = worldActive.guided && worldActive.table ? worldActive.table.length : null;
+let worldTableNodes = worldActive.guided && worldActive.table && !worldActive.open ? worldActive.table.length : null;
 
 /** Whether a world stamps its own lanes / decorates its roadside. A map world always does (its corridor carries both). */
 function worldOwnLanes(world) {
@@ -13024,6 +14156,217 @@ if (worldMap) {
   });
 }
 
+// --- Open worlds (WP20) ------------------------------------------------------
+// The pack is fetched and checked (loader.js) while the page loads; the
+// engine's generate() waits for it (_defer). Then it is indexed, and the map
+// layer streams its tiles round the car (source-open.js).
+
+/** ?openStart=x,z,heading: an open world's start pose for this load (not stored), or null. */
+function readOpenStart() {
+  const qs = readWorldQuery();
+  const text = qs ? qs.get('openStart') : null;
+  if (text == null) return null;
+  const v = String(text).split(',').map(Number);
+  if (v.length !== 3 || !v.every((n) => isFinite(n))) {
+    console.warn('WorldRoads: openStart must be x,z,heading; ignored');
+    return null;
+  }
+  return { x: v[0], z: v[1], h: v[2] };
+}
+
+const worldOpen = worldActive.open
+  ? {
+    state: 'loading',
+    name: worldActive.open.name,
+    pin: worldActive.open.pin,
+    index: null,
+    source: null,
+    error: null,
+    ms: null,
+    indexMs: null,
+    run: null,
+    licence: null,
+    osmBase: null,
+    sha256: null,
+    start: readOpenStart(),
+    startPose: null,
+    placed: 0,
+    // Where the car is: pose, the street under it (owLocate), metres driven.
+    car: null,
+    loc: null,
+    metres: 0,
+    tile: null,
+    inside: null,
+    frames: 0,
+    locateMs: 0,
+  }
+  : null;
+
+/** Index the checked pack, plan its tiles, then let the engine build its (dummy) road. */
+function adoptOpen(res) {
+  const t0 = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+  let index = null;
+  try {
+    index = owIndex(res.world);
+  } catch (e) {
+    failOpen({ code: 'bad_content', file: 'network.json', message: 'the pack could not be indexed: ' + (e && e.message ? e.message : e), ms: res.ms });
+    return;
+  }
+  worldOpen.index = index;
+  worldOpen.indexMs = Math.round(((typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) - t0) * 10) / 10;
+  worldOpen.ms = res.ms;
+  worldOpen.licence = res.licence;
+  worldOpen.osmBase = res.osmBase;
+  worldOpen.sha256 = res.sha256;
+  worldOpen.startPose = worldOpen.start || owStartPose(index, handSign());
+  try {
+    const o = res.world && res.world.projection && res.world.projection.origin;
+    worldOpenWorld = o ? createProjection(o) : null;
+  } catch (_e) {
+    worldOpenWorld = null;
+  }
+  worldOpen.source = createOpenSource(index, {});
+  worldOpen.state = 'ready';
+  worldMapSource = worldOpen.source;
+  initScenery();
+  const st = index.stats;
+  console.log('WorldRoads: open world ' + worldOpen.name + ' checked in ' + res.ms + ' ms, indexed in ' + worldOpen.indexMs + ' ms (' + st.streets + ' streets, ' + st.streetKm + ' km; ' + st.buildings + ' buildings; ' + st.zones + ' land use zones, ' + st.water + ' water; ' + st.tiles + ' tiles of ' + OW_LIMITS.tile + ' m)');
+  ldShowCredit(res.licence, false);
+  emitWorld('load', describeOpen());
+  const run = worldOpen.run;
+  worldOpen.run = null;
+  if (run) {
+    try {
+      run();
+    } catch (e) {
+      console.error('WorldRoads: the engine failed to start the open world', e);
+    }
+  }
+}
+
+/** The pack did not check out: the engine never builds a road. */
+function failOpen(res) {
+  worldOpen.state = 'failed';
+  worldOpen.run = null;
+  worldOpen.ms = res.ms == null ? null : res.ms;
+  worldOpen.error = { code: res.code, file: res.file || null, message: res.message };
+  console.error('WorldRoads: open world ' + worldOpen.name + ' not loaded (' + res.code + (res.file ? ', ' + res.file : '') + ': ' + res.message + '); the road will not be built');
+  ldShowOverlay(
+    { spec: worldActive.spec, code: res.code, file: res.file, message: res.message },
+    {
+      retry: () => {
+        if (typeof location !== 'undefined') location.reload();
+      },
+      rural: () => {
+        setWorld({ kind: 'rural' });
+        if (typeof location !== 'undefined') location.reload();
+      },
+    },
+  );
+  emitWorld('loadError', Object.assign({ world: worldActive.id, pack: worldOpen.name }, worldOpen.error));
+}
+
+if (worldOpen) {
+  loadOpenWorld(worldOpen.name, worldOpen.pin).then((res) => {
+    if (res.ok) adoptOpen(res.open);
+    else failOpen(res);
+  });
+}
+
+/** Round to cm (positions) for reports. */
+function openRound(v, f) {
+  const k = f || 100;
+  return typeof v === 'number' && isFinite(v) ? Math.round(v * k) / k : null;
+}
+
+/** Where the car is on the open world's network (the per-frame part of open()). */
+function describeOpenCar() {
+  if (!worldOpen || !worldOpen.car) return null;
+  const c = worldOpen.car;
+  const l = worldOpen.loc;
+  return {
+    x: openRound(c.x),
+    z: openRound(c.z),
+    heading: openRound(c.h, 1000),
+    speed: openRound(c.v),
+    ground: c.ground,
+    onStreet: c.ground === 0,
+    tile: worldOpen.tile ? worldOpen.tile.slice() : null,
+    inside: worldOpen.inside,
+    metres: Math.round(worldOpen.metres * 10) / 10,
+    street: l ? Object.assign({}, l) : null,
+  };
+}
+
+function describeOpen() {
+  if (!worldOpen) return null;
+  const ix = worldOpen.index;
+  return {
+    state: worldOpen.state,
+    version: OPEN_VERSION,
+    name: worldOpen.name,
+    spec: worldActive.spec,
+    hand: worldActive.hand,
+    world: { id: ldSplitName(worldOpen.pin.world).id, version: ldSplitName(worldOpen.pin.world).version, sha256: worldOpen.sha256 || worldOpen.pin.worldSha256 },
+    licence: worldOpen.licence ? Object.assign({}, worldOpen.licence) : null,
+    osmBase: worldOpen.osmBase,
+    ms: worldOpen.ms,
+    indexMs: worldOpen.indexMs,
+    index: ix ? Object.assign({}, ix.stats) : null,
+    tile: OW_LIMITS.tile,
+    town: ix ? { x0: openRound(ix.town.x0), z0: openRound(ix.town.z0), x1: openRound(ix.town.x1), z1: openRound(ix.town.z1) } : null,
+    start: worldOpen.startPose ? { x: openRound(worldOpen.startPose.x), z: openRound(worldOpen.startPose.z), h: openRound(worldOpen.startPose.h, 1000), street: worldOpen.startPose.street || null, source: worldOpen.start ? 'query' : 'pack' } : null,
+    placed: worldOpen.placed,
+    car: describeOpenCar(),
+    locateMs: openRound(worldOpen.locateMs, 1000),
+    error: worldOpen.error ? Object.assign({}, worldOpen.error) : null,
+  };
+}
+
+/** One frame of an open world: the car's pose to the tile source, its street, metres driven, the edge event. */
+function openFrame() {
+  const ego = worldHandles && worldHandles.ego;
+  const ix = worldOpen.index;
+  if (!ego || !ego.position || !ix) return;
+  const x = ego.position.x;
+  const z = ego.position.z;
+  const h = typeof ego.heading === 'number' ? ego.heading : 0;
+  const v = typeof ego.speed === 'number' ? ego.speed : 0;
+  if (!isFinite(x) || !isFinite(z)) return;
+  if (worldOpen.source) worldOpen.source.setCar(x, z, h, v);
+  const prev = worldOpen.car;
+  if (prev) {
+    const step = Math.hypot(x - prev.x, z - prev.z);
+    // A reset jumps; driving moves less than 20 m a frame.
+    if (step < 20) worldOpen.metres += step;
+  }
+  const t0 = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+  const before = worldOpen.loc;
+  const loc = owLocate(ix, x, z, h, handSign(), before ? before.street : undefined);
+  worldOpen.locateMs = 0.9 * worldOpen.locateMs + 0.1 * ((typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) - t0);
+  worldOpen.loc = loc;
+  worldOpen.car = { x, z, h, v, ground: owGround(ix, x, z) };
+  worldOpen.tile = [Math.floor(x / OW_LIMITS.tile), Math.floor(z / OW_LIMITS.tile)];
+  worldOpen.inside = owInside(ix, x, z);
+  worldOpen.frames += 1;
+  const edge = loc ? loc.edge : null;
+  if (edge !== worldLive.edge) {
+    const previous = worldLive.edge;
+    worldLive.edge = edge;
+    if (loc) emitWorld('edge', { world: worldActive.id, previous: previous, node: null, edge: loc.edge, dir: loc.dir, name: loc.name, ref: loc.ref, cls: loc.cls, junctions: null });
+  }
+}
+
+/** Where setPose puts the car (see the header's _openPose). */
+function openPose(x, z, h) {
+  if (!worldOpen || !worldOpen.index) return null;
+  worldOpen.placed += 1;
+  if (worldOpen.placed === 1 && worldOpen.startPose) return { x: worldOpen.startPose.x, z: worldOpen.startPose.z, h: worldOpen.startPose.h };
+  if (![x, z].every((n) => typeof n === 'number' && isFinite(n))) return worldOpen.startPose ? { x: worldOpen.startPose.x, z: worldOpen.startPose.z, h: worldOpen.startPose.h } : null;
+  const p = owSnapPose(worldOpen.index, x, z, typeof h === 'number' && isFinite(h) ? h : 0, handSign());
+  return p ? { x: p.x, z: p.z, h: p.h } : null;
+}
+
 function describeMap() {
   if (!worldMap) return null;
   const rt = worldMap.runtime;
@@ -13069,8 +14412,11 @@ function roadAtNode(k) {
 
 function mapProjection() {
   const rt = worldMap && worldMap.runtime;
-  return rt ? rt.projection : null;
+  if (rt) return rt.projection;
+  return worldOpenWorld;
 }
+// An open world's projection, made once its pack has loaded.
+let worldOpenWorld = null;
 
 function finiteArgs() {
   for (let i = 0; i < arguments.length; i++) {
@@ -13186,18 +14532,28 @@ const WorldRoads = {
     out.firstSteerError = worldLive.firstSteerError ? Object.assign({}, worldLive.firstSteerError) : null;
     out.clearCells = worldClear.size();
     out.builtCells = worldBuilt.size();
+    // An open world: where the car is on the network (null elsewhere).
+    out.open = describeOpenCar();
     return out;
   },
   /** A map world's chain and load state (see header), or null. */
   map: () => describeMap(),
+  /** An open world's pack, load state and where the car is on its network (see header), or null. */
+  open: () => describeOpen(),
   /** The draft route stored in this browser (see header), or null. */
   draft() {
     if (!worldDraft) return null;
     const d = worldDraft;
     return { map: d.map, world: d.world, worldSha256: d.worldSha256, hand: d.hand, label: d.label, created: d.created, length: d.length, waypoints: d.waypoints, routeSha256: d.routeSha256, corridorSha256: d.corridorSha256 };
   },
-  /** The OpenStreetMap edge under node k of a loaded map world, or null. */
-  roadAt: (k) => roadAtNode(Number(k)),
+  /** The OpenStreetMap edge under node k of a loaded map world (an open world: under the car, whatever k), or null. */
+  roadAt(k) {
+    if (worldOpen) {
+      const l = worldOpen.loc;
+      return l ? { node: null, edge: l.edge, dir: l.dir, name: l.name, ref: l.ref, cls: l.cls, junctions: null } : null;
+    }
+    return roadAtNode(Number(k));
+  },
   /** WGS84 degrees -> world { x, z } metres, or null without a geographic reference. */
   toLocal(lat, lon) {
     const pr = mapProjection();
@@ -13237,6 +14593,11 @@ const WorldRoads = {
   _on: () => worldActive.guided,
   _hand: () => handSign(),
   _defer(run) {
+    if (worldOpen) {
+      if (worldOpen.state === 'ready') return false;
+      if (worldOpen.state === 'loading' && typeof run === 'function') worldOpen.run = run;
+      return true;
+    }
     if (!worldMap || worldMap.state === 'ready') return false;
     if (worldMap.state === 'loading' && typeof run === 'function') worldMap.run = run;
     return true;
@@ -13296,12 +14657,14 @@ const WorldRoads = {
     worldLive.attached = !!worldHandles;
     if (worldScenery) worldScenery.attach(worldHandles);
     // The render panel exists by now: move the map credit into it.
-    if (worldMap && worldMap.runtime) ldPlaceCredit();
+    if ((worldMap && worldMap.runtime) || (worldOpen && worldOpen.index)) ldPlaceCredit();
     emitWorld('attach', describeActive());
   },
   _engineUpdate(dt) {
     const road = worldHandles && worldHandles.roadState;
     if (!road) return;
+    // An open world: the car's pose to the tile source before it streams.
+    if (worldOpen && worldOpen.index) openFrame();
     if (worldScenery) worldScenery.update(dt);
     const k = road.vehicleIndex;
     if (typeof k !== 'number' || !isFinite(k)) return;
@@ -13326,7 +14689,7 @@ const WorldRoads = {
         if (road) emitWorld('edge', Object.assign({ world: worldActive.id, previous: before }, road));
       }
     }
-    if (!worldLive.routeEnded && worldLive.routeEndNode !== null && k >= worldLive.routeEndNode) {
+    if (!worldOpen && !worldLive.routeEnded && worldLive.routeEndNode !== null && k >= worldLive.routeEndNode) {
       worldLive.routeEnded = true;
       emitWorld('routeEnd', { world: worldActive.id, node: k, routeEndNode: worldLive.routeEndNode });
     }
@@ -13340,7 +14703,16 @@ const WorldRoads = {
     worldLive.routeEnded = false;
     worldLive.edge = null;
     worldEdgeIndex = -1;
+    if (worldOpen) worldOpen.loc = null;
     emitWorld('reset', describeActive());
+  },
+  _open: () => !!worldOpen,
+  _openGround: (x, z) => (worldOpen && worldOpen.index ? owGround(worldOpen.index, x, z) : 2),
+  _openPose: (x, z, h) => openPose(x, z, h),
+  _openLane() {
+    const l = worldOpen && worldOpen.loc;
+    if (!l || l.laneOffset === null || !(l.d < OW_LIMITS.reach)) return null;
+    return { off: -l.laneOffset, half: l.laneHalf };
   },
   _engineSteerError(k, detail) {
     worldLive.steerErrors += 1;

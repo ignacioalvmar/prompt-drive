@@ -1,6 +1,6 @@
 # Worlds plan — highway, suburban, urban and OpenStreetMap map worlds
 
-**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 (router and corridor) done on 2026-12-04, results in Appendix P. WP14 (Ingolstadt pack) done on 2026-12-04, results in Appendix Q. WP15 (map runtime) done on 2026-12-04, results in Appendix R. WP16 (map scenery, **Milestone B**) done on 2026-12-04, results in Appendix S. WP17 (content integration) done on 2026-12-04, results in Appendix T. WP18 (suburban) done on 2026-12-04, results in Appendix U. WP19 (urban, **Milestone C**) done on 2026-12-04, results in Appendix V. Every scheduled WP is done. After WP19: the world viewer and draft routes (2026-12-04), in Appendix W.
+**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 (router and corridor) done on 2026-12-04, results in Appendix P. WP14 (Ingolstadt pack) done on 2026-12-04, results in Appendix Q. WP15 (map runtime) done on 2026-12-04, results in Appendix R. WP16 (map scenery, **Milestone B**) done on 2026-12-04, results in Appendix S. WP17 (content integration) done on 2026-12-04, results in Appendix T. WP18 (suburban) done on 2026-12-04, results in Appendix U. WP19 (urban, **Milestone C**) done on 2026-12-04, results in Appendix V. Every scheduled WP is done. After WP19: the world viewer and draft routes (2026-12-04), in Appendix W. WP20 (open-world spike: drive every street of a pack) done on 2026-12-05, results in Appendix X; WP21-WP26 (open worlds) planned.
 **Audience:** AI coding agents implementing and verifying the work packages in §6. Every claim is anchored to a file (and line where load-bearing). `D` = `src-extracted/deobfuscated.js`. Verify anchors before patching — line numbers drift.
 
 Companion docs: [`AGENTS.md`](AGENTS.md) (build pipeline, extension pattern, engine symbol map), [`API.md`](API.md) (integration API), [`docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md`](docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md) (content packs; names `wgs84` / OSM as the future extension point).
@@ -405,9 +405,52 @@ Sizes are T-shirt sizes. Every WP ends with `npm run build`, the tests, and the 
 - **Acceptance:** at least 30% of windows lit at night; light count stays 5; a time-of-day switch causes no hitch over 50 ms.
 - **As built:** `?world=urban` (or `world.kind: 'urban'`, optionally `;hand:right`) is an endless walk through a lattice of city blocks laid out from the scene seed. It has one 3.25 m lane each way at 50 km/h, the urban street kit, and `flat` terrain. Every turn is a four-node, 25 m corner that lands the road back on the lattice (V.2). The urban plan (`urban/plan.js`) lines both sides of every leg with an unbroken street wall of 3-6 storey blocks, 12% of them offices. Each corner has a chamfered corner building. Cross streets run one block to the next crossing or to a closed dead end, and paving fills the ground from the sidewalk to the facades. Chunks are 16 nodes long, each a pure function of the seed and the chunk index (V.3). The suburb's runtime source serves the plan, so it streams like a suburb (V.4). Window panes now come from one fixed table (`MK_WINDOWS`), and the mesh builder counts them. In the Browser pane 56.4% of the panes built were lit at night; the scene kept its 5 lights, and no shader recompiled on any time-of-day switch (V.5, V.6). The autopilot took four corners at 13.8 m/s with 0 frames off the road. 0 violations; the rural pin still passes. Not built: props, crossings the car can turn into, and corner slow-down (V.8).
 
+### WP20 — Open-world spike — **M** — done (X)
+
+- **Goal:** drive any street of a world pack, not one route. Every street round the car is built and drivable, the tiles ahead load before the car needs them, buildings and land use stand everywhere, and the pack's water is drawn. Then stop and report, as WP0 did.
+- **Files (new):** `packages/world-plan/src/open/tiles.js`, `src/world/scenery/source-open.js`, `packages/world-plan/test/open.test.js`, `test/world/open.test.js`. **Modified:** `src/world/{registry,loader,WorldRoads,WorldPanel}.js`, `src/world/scenery/build-buildings.js`, `packages/world-plan/src/mapkit/plan.js` (exports only), `scripts/build-main.js`, `scripts/build-world.js`. **Depends on:** WP15, WP16.
+- **Acceptance:** the table in X.5: errors, share of frames on a street, cost of tile crossings, loading ahead, render budget, memory, load time and the regression gates.
+- **As built:** `?world=open:ingolstadt-01@2026.12` drives all 2,800 streets (166 km) of the Ingolstadt pack. The engine's own road becomes a hidden, idle straight 25 km west of the town (X.3). The map layer streams 250 m tiles round the car, each with a ground textured with the land use (water included), the street ribbons in the engine's road material and the buildings. It builds the tiles ahead of the car first and drops tiles more than three away. Two physics seams give streets road grip and place the car on a street (X.3). Over 10 km of automated driving with 52 turns, every tile the car entered was already built, the nearest of them finished 931 m ahead. CPU per frame was p99 13.9 ms, against 80.1 ms on the route. Draw calls peaked at 144, triangles at 99k and heap growth at 31 MB, all within budget. 94.7% of frames were on a street, short of the 95% target; the shortfall comes from the test driver cutting junction corners, which have no paving yet. Each tile layer frame took at most 2.9 ms, except one frame of 37.8 ms caused by a single large building. Long tasks over 50 ms occurred in both modes in the hidden test page (X.5). One engine bug was found and fixed: the heightmap cache crashed away from the origin (X.6). **Verdict:** proceed to WP21-WP26, with the caveats in X.1.
+
+### WP21 — Open core — **L**
+
+- **Goal:** make the open world a complete drive. Junction areas: the corners between crossing ribbons are paved and drivable. Sidewalks and kerbs from the street kits, with the kerb height in the ground seam. Lane markings by OSM lanes on every street, including asymmetric ones. Odometer and saved pose (`_suffix` already names the world). A wrong-way warning on one-way streets (`owLocate` already reports `wrongWay`). The API: `world.position()`, `world.road()`, `toLocal` / `toWgs84`, telemetry, `health()` on a failed pack, all on the network instead of the dummy road. Metrics. A pack choice in the panel. A "start here" for open worlds in the world viewer.
+- **Files:** `src/world/{WorldRoads,WorldPanel}.js`, `src/world/scenery/source-open.js`, `packages/world-plan/src/open/tiles.js` (junctions; bump `OPEN_VERSION`), `src/api/PromptDriveApi.js`, `tools/world-viewer/`, `scripts/build-main.js` (odometer, saved pose). **Depends on:** WP20.
+- **Acceptance:** an automated driver that turns at every junction stays on a street on at least 99% of frames over 10 km. `world.position()` agrees with `owLocate` within 5 cm. A reload restores the saved pose within 1 m. The odometer matches the metres driven within 1%. `health()` reports `engine:'error'` for a pack that fails its check. Rural pin and map world unchanged.
+
+### WP22 — Edges and collisions — **M**
+
+- **Goal:** the car meets building walls and stays inside the town. Walls come from the footprints in the tile index, through the engine's wall-contact path (as the highway kit's guardrail, `_walls`) or a collider of our own. The town edge is the pack box inset by `OW_LIMITS.inset` and is closed by barriers. Dead ends at the pack border are closed the same way.
+- **Depends on:** WP21.
+- **Acceptance:** over 10 km with a driver that aims at walls, no frame has the car inside a footprint and none outside the town box. The contact response feels like the highway guardrail. No more than 2 ms per frame added.
+
+### WP23 — Water and bridges — **L**
+
+- **Goal:** water as water, in both modes. In open worlds, water zones get surfaces (try the engine's sea material, `Zs`) and banks lowered through a height seam (`_openHeight`, which the spike did not need). Streets on `bridge=true` edges get decks, railings and piers, and tunnels a portal. Route mode gets the same water: the `flat` profile lowered by a few metres, rivers carved below y = 0 through the S4 wrapper (the engine's water draws there), and `node.bridge` on bridge edges. Every pin is re-checked.
+- **Depends on:** WP21 (open half); WP15, WP16 (route half).
+- **Acceptance:** the Danube reads as water from the road in both modes, and the three bridges over it are drivable with railings. No z-fighting at 200 m. Corridor and pack pins are unchanged, or rebuilt and re-pinned in one commit.
+
+### WP24 — Network autopilot — **L**
+
+- **Goal:** the default drive needs no input. Successors come from `route/graph.js`, which applies one-ways, `THETA_MAX` and turn restrictions. The autopilot keeps to its street through junctions and makes no U-turns. It avoids dead ends, stays inside the town, and follows a planned route when given one. It steers through the engine's autopilot target, its lateral offset and speed, not synthetic keys. WP20's driver showed that the keyboard steering path is a first-order lag, too slow at speed (X.9).
+- **Depends on:** WP21.
+- **Acceptance:** 30 minutes unattended with 0 resets, 0 frames off a street and 0 wrong-way frames. Lateral acceleration in turns stays at or below 3 m/s². A planned route is followed to its end.
+
+### WP25 — Traffic and content — **L**
+
+- **Goal:** traffic actors on the network, with lanes per edge and yielding at junctions. Content sessions, slots and the nav and map apps on an open world.
+- **Depends on:** WP24, WP17.
+- **Acceptance:** as WP17 and the traffic acceptance of the rural road, on the network; a wrong world still fails closed.
+
+### WP26 — Scale — **M-L**
+
+- **Goal:** a window sized by view distance. Large building items split, so none takes more than 4 ms: WP20 found one building taking 36.5 ms, and route mode has the same single-item peak (28.5 ms). Building plans moved to a Worker. Far tiles merged or drawn as impostors. Larger packs, up to 10 × 10 km.
+- **Depends on:** WP21.
+- **Acceptance:** no layer frame over 4 ms over 10 km, in either mode. A 10 × 10 km pack loads within route mode's time plus 1 s, with heap growth of at most 50 MB over 10 km.
+
 ### Later (not scheduled)
 
-Junction choice by reload; position-based ground conform (relaxes the self-proximity rule); water, bridges and DEM through S4; in-app location picker (researcher-only, off in sessions); functional signals (a red light as a virtual stopped vehicle); OSM amenity POIs and `wgs84` pack locations; ghost traffic on the opposite carriageway.
+Junction choice by reload (open worlds, WP20-WP24, turn anywhere without one); position-based ground conform (relaxes the self-proximity rule); DEM through S4 (water and bridges are WP23); in-app location picker (researcher-only, off in sessions); functional signals (a red light as a virtual stopped vehicle); OSM amenity POIs and `wgs84` pack locations; ghost traffic on the opposite carriageway.
 
 ---
 
@@ -422,9 +465,13 @@ WP0 ─► WP1 ─┐
 WP2 ─► WP12 ─► WP13 ─► WP14 ─┬► WP15
 WP5 ─► WP11 ─────────────────┼► WP16 (Milestone B) ─► WP18 ─► WP19 (Milestone C)
                              └► WP17
+WP15 + WP16 ─► WP20 (open spike) ─► WP21 ─┬► WP22
+                                          ├► WP23
+                                          ├► WP24 ─► WP25
+                                          └► WP26
 ```
 
-WP12-WP13 are pure Node work and can run in parallel with WP3-WP10.
+WP12-WP13 are pure Node work and can run in parallel with WP3-WP10. WP23's route-mode half needs only WP15 and WP16; WP25 also needs WP17.
 
 ---
 
@@ -2539,3 +2586,188 @@ Found and fixed during the browser check:
 - The router ignores two turn restrictions in the Ingolstadt pack (`ways_not_at_via`) on every route; the viewer and the CLI both report them.
 - The live car needs the game in the same browser and origin (BroadcastChannel). While the game's tab is hidden, its ticks pause with the engine.
 - The game logs one 404 at load, for an image with a `null` source. The same request appears on a build without these changes, so it predates them.
+
+## Appendix X — WP20 results (open-world spike)
+
+Asked for after Appendix W. On a map world the car can drive only its route. Past the route's end the engine road runs straight on through generic country, and the pack's water was not drawn at all. WP20 tests whether the car can drive every street of a pack instead, with the tiles round it built before it gets there. As with WP0, the spike stops at a report.
+
+### X.1 Verdict
+
+**Proceed with WP21-WP26**, with three caveats:
+
+- **Junction corners.** 94.7% of frames were on a street, against a target of 95%. The misses come from the test driver cutting corners at junctions, which are still grass: the street ribbons cross there, but nothing fills the corners between them. While the driver held within 1 m of its lane's centre (87.5% of frames), the car was on the road on 100% of frames. Junction areas are WP21.
+- **One heavy item.** One tile-layer frame took 37.8 ms, nearly all of it one large building (36.5 ms, `w103678720`). The layer works item by item and cannot split an item. Route mode has the same single-item peak (28.5 ms on the Ingolstadt route). Every other layer frame stayed within 2.9 ms. Splitting large items is in WP26.
+- **Hidden engine cost not isolated.** CPU per frame was p50 3.9 ms in the open world against 6.4 ms on the route, so the hidden engine costs less than the route's whole frame. Its own share was not measured (stop criterion: 3 ms). A profile belongs in WP26.
+
+The other stop criteria hold:
+
+- The dummy road stays idle. `vehicleIndex` stayed at 5 for the whole drive, with no steer errors, no NaN and no throws, after one engine fix (X.6).
+- The ground behaves under the car. Over 10 km of automated driving the car never fell, sank or jittered. Two seams make the streets road (X.3). A hand-driven check is still to do (X.8).
+- Tiles stay ahead of the car: in 10 km it never entered an unbuilt tile.
+- Draw calls and triangles stay within budget. Rendering costs far less than route mode, because the engine's terrain, roadside and vegetation are hidden.
+
+### X.2 What changed
+
+- **Mode** (`src/world/registry.js`):
+  - Kind `open`, spec `open:<pack>`, config `{ kind:'open', pack }`.
+  - `WORLD_OPEN_PACKS` pins `ingolstadt-01@2026.12` by its pack id, in right-hand traffic.
+  - Its id is `open:<pack>`, with its own progress suffix, and its terrain is `flat`.
+  - A pack the build does not pin answers `unknown_pack`. A hand, map, table, lanes, decoration or pose answers `bad_config`.
+  - `resolveWorld` gives the engine an empty steer table (straight) starting at `WORLD_OPEN_DUMMY` = `{ x: -25000, z: 0, a: π }`: 25 km west of the origin, heading away from the town.
+  - `list().open` lists the pinned packs.
+- **Load** (`src/world/loader.js`): `loadOpenWorld(name, pin)`.
+  - Fetches `worlds/<id>/<ver>/{manifest.json, LICENSE, NOTICE.md, network.json, areas.json}`.
+  - Checks the pack id, then decodes the pack with `decodeWorldPack`.
+  - Never rejects, so the pack fails closed like a map world.
+- **Facade** (`src/world/WorldRoads.js`):
+  - `_defer` holds the engine's `generate()` while the pack loads.
+  - `adoptOpen` indexes the pack, picks the start pose, makes the projection and the tile source, shows the credit, emits `load` and then runs the held `generate()`.
+  - `failOpen` shows the blocking overlay and emits `loadError`.
+  - `openFrame`, called from `_engineUpdate`, passes the car's pose to the source, locates the car on the network, adds up the metres driven, tracks the tile and "inside the town", and emits `edge`.
+  - Engine contract: `_open()`, `_openGround(x, z)`, `_openPose(x, z, h)`, `_openLane()`.
+  - Read side: `open()` and `live().open`. `roadAt()` names the car's street. `toLocal` / `toWgs84` use the pack's projection.
+  - `?openStart=x,z,heading` overrides the start pose for one load and is never stored.
+- **Pure side** (`packages/world-plan/src/open/tiles.js`, `OW_` / `ow`, `OPEN_VERSION` 1):
+  - Indexing: `owIndex`, `owTile`, `owWanted`.
+  - Queries: `owGround`, `owNearest`, `owLocate`, `owLanes`, `owInside`.
+  - Poses: `owStartPose`, `owSnapPose`.
+  - `mapkit/plan.js` now exports `mkResample`, `mkSections` and `mkTriCoords`. Its output is unchanged, so `MK_PLAN_VERSION` stays 3.
+- **Scenery**:
+  - `src/world/scenery/source-open.js` (`SC_OPEN_` / `scOpen`) is the tile source.
+  - `ScMapLayer` (`build-buildings.js`) now takes a source with `tiles` set. Such a source:
+    - orders its tiles itself (`wanted()`) and keeps built ones a little longer (`keep(c)`);
+    - gives each tile an origin and a ground item, a third mesh with its own material;
+    - lifts each street ribbon by its class rank;
+    - runs a `frame()` hook before each frame's streaming.
+  - The layer stays in warm-up until an open world's first tiles are up (X.6).
+- **Engine** (`scripts/build-main.js`):
+  - New helpers `WR_openC`, `WR_openGround`, `WR_openPose`, `WR_openLane`.
+  - New patches *WorldRoads open ground*, *open pose*, *open edge achievement*, *open traffic off* and *open autodrive off*. The metrics take their lane offset from `_openLane`.
+  - Each does nothing unless an open world runs (`WR_openC()`, constant for a page).
+  - Plus *Heightmap cache access guard* (X.6).
+- **Panel:** the kind *Open world*, with a note. **Cache key:** `world.js?v=20261205b`.
+- **Tests:**
+  - `packages/world-plan/test/open.test.js` (11 tests): the Ingolstadt index's pinned counts; tile ids; every building and street segment in exactly one tile, for both packs; ribbon pieces of neighbouring tiles meeting edge to edge; `owGround` against brute force; the start pose; Reset; lanes; `owWanted`; a tile's content with the river among its zones.
+  - `test/world/open.test.js` (6 tests): the pin against the committed pack; the held engine and the index; `openStart` never stored; `_open()` false on the rural road and on map worlds; tampered, missing or unreadable pack files blocking the load; configs.
+  - `test/world/facade.test.js`: the `open` kind in `list()`.
+
+### X.3 How it works
+
+**The dummy road.** The engine builds and updates its road at the dummy pose as usual. The car never comes near it, so `vehicleIndex` stays at the spawn node (5), and the road never grows or regenerates after the start. Every 60 frames `source-open.js` hides what the engine draws round that road, wherever it has become visible again:
+
+- the road container (its material stays in use for our streets);
+- the near and far terrain grids;
+- every child of the scene container except the weather.
+
+Ten objects are hidden in all. A 24 km horizon plane in the base grass colour follows the car, snapped to 50 m, 5 cm below the road.
+
+**Physics.** Away from its near cells, the engine's `testGround` answers with the heightmap height (50 m on the `flat` profile) and grass grip. The *open ground* patch keeps that height and asks `_openGround(x, z)`:
+
+| Code | Where | Grip | Engine's `onRoad` |
+| --- | --- | --- | --- |
+| 0 | On a carriageway | Road (`Wt`) | Set |
+| 1 | The 0.4 m verge band beside one (the engine's own band width) | Verge (`Et`) | Unchanged |
+| 2 | The ground | Grass, as before | Unchanged |
+
+`owGround` measures exact distances to the street segments in the car's 8 m grid cell. A street's half-width comes from its lanes, as the map scenery draws side streets.
+
+The *open pose* patch makes every `setPose` ask `_openPose`. The first placement takes the start pose: the right-hand lane of the routable primary, secondary or tertiary street nearest the origin, mid-segment on a segment of at least 20 m, in its legal direction. For Ingolstadt that is edge `e816133986_0` at (−53.4, −392.5). Later placements (Reset, vehicle change) take the nearest street within 25, 100, 400 or 2,000 m, in its outer lane and in the legal direction nearest the car's heading.
+
+**Tiles.** The pack is cut into 250 m tiles, 322 of them with content.
+
+- **Streets:** a street's resampled centre line is cut where its segments' midpoints change tile. Each piece runs on to the next tile's first point, and its end sections use the neighbouring points, so pieces meet edge to edge across tile borders.
+- **Buildings:** each building goes to the tile holding its centroid, planned as in the map scenery (`mkBuildingForm`, urban profile, facade atlas). There is no clearance cut, so every building stands where OpenStreetMap puts it.
+- **Ground:** a 128 px canvas per tile (about 2 m per pixel), painted with the land use colours largest zone first and water last.
+- **Ribbons:** street ribbons use the engine's road material and lie 1 cm higher per class rank, so the more important street is drawn on top at a junction. Lane markings are drawn only where the map scenery marks side streets: one-way streets, or streets with the same number of lanes each way.
+
+**Streaming.** The car's tile and the two rings round it (5 × 5 tiles) are always wanted. Tiles of ring 3 are wanted too if they lie within ±60° of the heading.
+
+- **Order:** distance to the car, minus half the distance ahead, so tiles ahead come first.
+- **Dropping:** built tiles are kept up to three tiles away and dropped beyond.
+- **Budget:** each frame the layer works through items (a ground, a building or a ribbon piece) against `SC_MAP_BUDGET_MS`. A tile becomes three meshes: ground, streets and buildings.
+
+**Localisation.** Each frame `owLocate` finds the street under the car, or the nearest within 25 m. Where carriageways overlap, the higher class wins, then the street the car was already on, so the car keeps its street through a junction. It reports the edge, name, direction of travel, wrong way, lateral offset, lane, lane offset and speed limit. This took 0.09 ms per frame. The car also gets its tile, whether it is inside the town (the pack's box inset by 100 m) and the metres driven.
+
+**Guards.**
+
+- The autopilot cannot switch on, and the stored preference is kept for other worlds.
+- The traffic tick returns at once.
+- The far-grid "edge of the world" achievement is off, since the car is always far from the dummy road's grid.
+- The metrics take the lane offset from `_openLane`.
+
+### X.4 Water
+
+The Ingolstadt pack has 10 water zones: the Danube (0.25 km² inside the town box) and 9 ponds. In the open world they are painted blue on the tile ground, so the river shows where it runs. They are not yet a surface. The ground stays level, the car can drive across water on grass grip, and the three bridges (`bridge=true` edges) are flat ribbons at ground level. Tunnels are left out of the streets. Route mode still has no water. Both modes get real water and bridges in WP23.
+
+### X.5 Acceptance
+
+**Measurement setup:**
+
+- **Baseline:** route mode on the autopilot, `?map=ingolstadt-01@2026.12`: 2.84 km in 243 s, 11,420 frames.
+- **Open world:** an automated driver took random allowed turns inside the town: 10.03 km in 1,329 s and 77,656 frames, with 52 turns, 5 U-turns at dead ends and 0 times stuck. Its cross-track error was p50 0.27 m, p95 4.24 m and at most 26.95 m (at junction corners).
+- **Environment:** both drives ran in the same hidden page, pumped as in X.9. CPU per frame is the pump's time per frame.
+
+| Check | Target | Route (baseline) | Open world | Result |
+| --- | --- | --- | --- | --- |
+| Errors | 0 NaN, 0 console errors | — | 0 throws after the fix (X.6). Car pose always finite, `vehicleIndex` 5 throughout, 0 steer errors. Console: only the 404 that predates this work (W.6) | Pass after one fix |
+| On the street | `onRoad` on ≥ 95% of frames | 100% | 94.7% (on a street by `owGround`: 92.0%). 100% on the 87.5% of frames within 1 m of a lane centre | Not met: junction corners (WP21) |
+| Tile crossings: layer | ≤ 4 ms per frame | Max 28.5 ms | Usually ≤ 2.9 ms; one frame 37.8 ms (one building, 36.5 ms). In all: 420 tile builds and 422 grounds (0.8 ms each), 3.55 s of layer work, warm-up 353 ms | Not met for one item (WP26) |
+| Tile crossings: frame | p99 ≤ baseline + 2 ms | CPU per frame p50 6.4, p95 21.4, p99 80.1 ms | p50 3.9, p95 8.1, p99 13.9 ms | Pass |
+| Tile crossings: long tasks | 0 over 50 ms | 93 in 243 s (0.38 per s), longest 1,156 ms | 120 in 1,329 s (0.09 per s), longest 1,282 ms | Not met in either mode: the hidden page (X.9) |
+| Loading ahead | Every tile ahead ready ≥ 250 m before the car reaches it | — | 64 tile entries, 0 into an unbuilt tile, 0 tiles finished less than 250 m ahead; the nearest finished 931 m ahead | Pass |
+| Render budget | Draw calls ≤ baseline + 40 (162), triangles ≤ 823k | Calls p50 109, max 122; triangles p50 514k, max 731k | Calls p50 68, max 144; triangles p50 42k, max 99k | Pass |
+| Memory | Heap growth ≤ 50 MB over 10 km, tiles disposed | +17.6 MB over 2.8 km | +31.3 MB over 10 km (111.9 → 143.2 MB, peak 153.2); 371 tiles disposed | Pass |
+| Load time | ≤ route mode + 1 s | 7.1 s | 6.0 s and 6.8 s. Pack checked in 115-781 ms, indexed in 59-203 ms | Pass |
+| Regression gates | Unchanged | — | Rural `content.map.check('synth-town-01', '2026.11')` passes. The Ingolstadt map world is unchanged (`state().map`, node checks). `test:world` 310 pass, `test:content` 47, `test:build` 6, `world:check` clean | Pass |
+
+**Index of the Ingolstadt pack:** 2,800 streets (8,139 segments, 165.7 km), 5,828 buildings, 418 land use zones (10 of them water), 322 tiles and 55,025 grid cells.
+
+### X.6 Found and fixed
+
+- **Heightmap cache crash.**
+  - **Cause:** the engine's heightmap (`wi`) caches cell (0, 0) in its constructor without an access record. When the cache overflows, `clearCache` reads `cacheAccess['0']` and throws.
+  - **Why only now:** every other world starts near the origin, visits cell 0 and so creates the record. The dummy road, 25 km away, never visits cell 0, and the open world threw within a minute of driving.
+  - **Fix:** the *Heightmap cache access guard* patch creates the missing record. It does nothing wherever the engine did not throw before. The rural pin passes, and `test:build` reproduces the bundle.
+- **Warm-up ended early.** An open world wants no tiles until the car is placed, so the layer finished its warm-up (40 ms budget) with nothing built. It now stays warm until its first tiles are up.
+
+### X.7 Changes from the plan
+
+- **Ground lookup:** no per-tile 0.5 m raster with an LRU cache. `owGround` measures exact distances to the segments in an 8 m grid cell, and is cheap enough.
+- **Verge band:** 0.4 m, the engine's own band width, instead of 2 m.
+- **`testHeight`:** not patched. The `flat` profile answers 50 m everywhere off the near cells, and the near cells stay with the dummy road. A height seam comes with the water banks (WP23).
+- **Street lift:** 1 cm per class rank, instead of the planned 2 mm.
+- **Build order:** distance less half the distance ahead (`owWanted`), instead of distance to a point 250 m or 20 s ahead. The speed is passed but not used.
+- **No tile parts:** tiles are not split into parts of at most 64 buildings. The layer already spreads a tile over frames item by item, and only a single heavy item breaks the budget (X.5).
+- **Localisation grid:** 8 m cells instead of 16 m.
+- **Metrics:** the lane offset comes from the facade instead of being NaN.
+- **Extra guard:** the "edge of the world" achievement is off.
+- **Test driver:** it drove through `PromptDriveBridge.inputOverride` instead of synthetic arrow keys (X.9).
+- **Manual drive:** the planned few minutes of driving by hand did not happen (X.8).
+
+### X.8 Not verified, known limits
+
+**Not verified:**
+
+- Nobody drove the open world by hand, so the feel of the streets is unchecked.
+- The hidden engine's own cost was not isolated, and GPU time was not measured. Frame times come from a hidden, pumped page.
+- Night, weather and the other skins were not checked in an open world.
+- Only Ingolstadt (right-hand traffic) ran in the browser. `fixture-town` was indexed in Node only.
+
+**Known limits** (WP21-WP26 address them):
+
+- **Streets:** junction corners are grass, and there are no sidewalks or kerbs. Lane markings appear only on one-way streets and streets with the same number of lanes each way.
+- **Edges:** buildings are not solid. The car can leave the town and drive on the horizon plane for ever.
+- **Water:** flat, drivable ground. Bridges are flat, and tunnels are missing.
+- **API:** no autopilot, traffic, odometer or saved progress. `world.position()` and content follow the dummy road. The API's `world.road()`, `toLocal` and `toWgs84` answer `no_geo`, because they ask `map()`. `world.info()` carries no `open` key, only `live.open`. `health()` does not report a failed pack, though the `worldError` event fires.
+- **Apps:** the nav and map apps show the dummy road.
+- **Layer cost:** one building item takes 36.5 ms.
+
+### X.9 Harness notes
+
+- **Hidden pane:** the Browser pane was hidden. An occluded window throttles `requestAnimationFrame` to 1 Hz, and a hidden page throttles `setTimeout` chains to about one a minute.
+  - A temporary copy of `index.html` (`zz-test.html`, deleted afterwards) pumped `requestAnimationFrame` from a Worker ticker, at about 65 frames per second while hidden.
+  - Open it as `/zz-test?…`: `npx serve` drops the query when it redirects `.html`.
+  - The long tasks in X.5 come from this page in both modes.
+- **Driver input:** synthetic keys steer too slowly. The keyboard path is a first-order lag (`inputs.steer = steer·(1−a) + steerInput·maxSteer·a`), slow at speed, and a plain driver on it swung up to 37 m off its line. The driver therefore set `PromptDriveBridge.inputOverride` with a lead compensator on the measured steer (`E.steer`, + to the left, at most 0.68 rad). A synthetic `KeyR` stalled the pump, so the drive ran without resets. WP24's autopilot should steer through the engine's autopilot target, not keys.
+- **Counters:** draw calls and triangles were counted by wrapping the WebGL draw calls.
+- **Cleanup:** afterwards `localStorage` was restored to its 37 baseline keys, removing `pd-world-config`, `has-autodrive`, `no_prompt_fps` and the map's progress key, and restoring the seed and camera mode.

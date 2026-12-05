@@ -1711,8 +1711,22 @@
   if (!de && le.autodrive !== false) {
     de = window.localStorage.getItem("has-autodrive") !== null;
   }
+  const WR_openNoAuto = () => {
+    try {
+      return !!(typeof window !== "undefined" && window.WorldRoads && window.WorldRoads._open && window.WorldRoads._open());
+    } catch (wrErr) {
+      return false;
+    }
+  };
+  if (de && WR_openNoAuto()) {
+    de = false;
+  }
   var ce = new class extends l {
     set(e) {
+      if (e && WR_openNoAuto()) {
+        super.set(false);
+        return;
+      }
       super.set(e);
       if (e) {
         window.localStorage.setItem("has-autodrive", true);
@@ -3905,6 +3919,54 @@
     if (!WR_onC() || !node || !(node.vmax > 0)) return native;
     return Math.max(native, Math.min(node.vmax * 1.1, topSpeed * 0.95));
   };
+  // Open worlds (WP20): every street of a world pack, the engine's own road an
+  // idle dummy far from the town. Constant for a page; false on the rural road
+  // and in every other world, where the seams below do nothing.
+  let WR_openCache = null;
+  const WR_openC = () => {
+    if (WR_openCache === null) {
+      let v = false;
+      try {
+        const wr = WR_get();
+        v = !!(WR_onC() && wr._open && wr._open());
+      } catch (wrErr) {}
+      WR_openCache = v;
+    }
+    return WR_openCache;
+  };
+  // What a wheel at (x, z) stands on in an open world, off the engine's near
+  // cells: a street (road grip, on the road), its verge band, or the ground
+  // (the engine's own answer, grass, stands).
+  const WR_openGround = (x, z, out) => {
+    try {
+      const c = WR_get()._openGround(x, z);
+      if (c === 0) {
+        out.f = Wt;
+        out.r = true;
+      } else if (c === 1) {
+        out.f = Et;
+      }
+    } catch (wrErr) {}
+  };
+  // Where setPose puts the car in an open world ({ x, z, h }), or null.
+  const WR_openPose = (x, z, h) => {
+    try {
+      const p = WR_get()._openPose(x, z, h);
+      return p && isFinite(p.x) && isFinite(p.z) && isFinite(p.h) ? p : null;
+    } catch (wrErr) {
+      return null;
+    }
+  };
+  // The car's offset from its lane's centre in an open world ({ off, half },
+  // + to the driver's left), for the metrics; null off the streets.
+  const WR_openLane = () => {
+    try {
+      const l = WR_get()._openLane();
+      return l && isFinite(l.off) && isFinite(l.half) ? l : null;
+    } catch (wrErr) {
+      return null;
+    }
+  };
   const laneNextWidth = prevW => {
     laneSync();
     return Yt;
@@ -4198,7 +4260,7 @@
   let trafficAttached = false;
   const trafficTick = (dt, controller) => {
     try {
-      if (typeof window === "undefined" || !window.RoadTraffic) return;
+      if (typeof window === "undefined" || !window.RoadTraffic || WR_openC()) return;
       if (!trafficAttached) {
         if (!si.vehicleNode || !controller) return; // world not live yet
         trafficAttached = true;
@@ -5159,6 +5221,9 @@
     clearCache() {
       if (!(this.cacheCount <= this.maxCached)) {
         for (vi.ox in this.cache) {
+          if (!this.cacheAccess[vi.ox]) {
+            this.cacheAccess[vi.ox] = {};
+          }
           for (vi.oz in this.cache[vi.ox]) {
             if (this.cacheAccess[vi.ox][vi.oz]) {
               this.cacheAccess[vi.ox][vi.oz] = false;
@@ -16080,6 +16145,7 @@
       i.h = this.heightmap.getXZ(e, t);
       i.n.length = 0;
       i.n.push(0, 1, 0);
+      if (WR_openC()) WR_openGround(e, t, i);
       return i;
     }
     testHeight(e, t) {
@@ -19936,6 +20002,15 @@
       Ae.setHeadlightColour(Ae.headlightColour);
     }
     setPose(e, t, i, s, n = false) {
+      if (WR_openC()) {
+        const wrPose = WR_openPose(Ae.position.x, Ae.position.z, Ae.heading);
+        if (wrPose) {
+          e = wrPose.x;
+          i = wrPose.z;
+          s = wrPose.h;
+          t = zl.getHeightAt(e, i);
+        }
+      }
       for (; s < 0;) {
         s += Math.PI * 2;
       }
@@ -20147,7 +20222,14 @@
           // s: sign, w: interpolated road width, ... } (see deobfuscated ~3209).
           let _moff = NaN;
           let _mhalf = null;
-          if (si.vehicleNode) {
+          if (WR_openC()) {
+            // Open world (WP20): the street under the car, from the facade.
+            const _ol = WR_openLane();
+            if (_ol) {
+              _moff = _ol.off;
+              _mhalf = _ol.half;
+            }
+          } else if (si.vehicleNode) {
             const _mp = ii(Ae.position.x, Ae.position.z, si.vehicleNode, true);
             if (_mp) {
               // Lane position relative to the EGO LANE CENTER, from the lane
@@ -20930,7 +21012,7 @@
             if ($d.closest.n.i > si.vehicleNode.i) {
               this.targetVehicleNodeIndex = $d.closest.n.i;
             }
-            if (!ql.value.edge && !zl.testFarGrid(Ae.position.x, Ae.position.z)) {
+            if (!WR_openC() && !ql.value.edge && !zl.testFarGrid(Ae.position.x, Ae.position.z)) {
               ql.set("edge", true);
               el.sendUpdate("achievment", "edge");
             }

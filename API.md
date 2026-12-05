@@ -401,7 +401,7 @@ sim starts, except `position()`.
 | Call | Returns |
 | --- | --- |
 | `world.get()` | `{ active, stored, storedSpec, pending, error, live }`: the world this page runs (`id`, `kind`, `label`, `guided`, `hand`, `nodes`, `terrain`, `lanes`, `deco`, …), the one stored for the next load and its spec, the one staged with `config.set` (spec or `null`), why a `?world=` / `?map=` was refused (or `null`), and the live drive state (`vehicleIndex`, `routeEndNode`, `routeEnded`, …). |
-| `world.list()` | What this build can load: `kinds` (with `available`), `tests` (built-in tables), `maps` (`{ spec, map, label, hand, world }` for each map world this build pins), `hands` (`['left', 'right']`), terrain and decoration profiles. |
+| `world.list()` | What this build can load: `kinds` (with `available`), `tests` (built-in tables), `maps` (`{ spec, map, label, hand, world }` for each map world this build pins), `open` (`{ spec, pack, label, hand, world }` for each pack an open world drives), `hands` (`['left', 'right']`), terrain and decoration profiles. |
 | `world.check(spec)` | Validates a spec string or config object without storing it → `{ ok, value, spec, id, guided, hand, lanes, deco }` or the error `set` would return. |
 | `world.set(spec)` | Stores the world for the next load → `{ ok, value, spec, appliesOn:'reload' }`. |
 | `world.reset()` | Stores the rural road for the next load. |
@@ -1402,11 +1402,14 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   (`?map=ingolstadt-01@2026.12`; another name answers `unknown_map`; with
   both `?world=` and `?map=`, `?map=` is ignored). `?map=draft` drives the
   draft route stored by the world viewer (`no_draft` without one).
+  `?world=open:<worldId>@<version>` drives every street of a pinned pack
+  (`?world=open:ingolstadt-01@2026.12`; another pack answers `unknown_pack`;
+  see *Open worlds*), with `&openStart=x,z,heading` for one load's start.
   A valid `?world=` is persisted (`localStorage['pd-world-config']`) like
   `?seed=`; an invalid one is logged and the stored world is kept.
 - **Script:** `WorldRoads.set('test:basic')` → `{ ok, value }` or
   `{ ok:false, code, message }` (`bad_spec`, `unknown_kind`,
-  `kind_unavailable`, `unknown_test`, `unknown_map`, `bad_table`,
+  `kind_unavailable`, `unknown_test`, `unknown_map`, `unknown_pack`, `bad_table`,
   `bad_lanes`, `bad_deco`, `bad_pose`, `bad_config`), then
   `WorldRoads.apply()` reloads. `WorldRoads.check(spec)` validates the same
   way without storing. `WorldRoads.reset()` returns to rural. `set`/`reset`
@@ -1431,13 +1434,15 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   `null` on rural), `live()` (`vehicleIndex`, `routeEndNode`, `routeEnded`,
   `steerErrors`, `clearCells`, `builtCells` (10 m cells a map world's
   buildings, a suburb's houses and cul-de-sacs, or a city's buildings and
-  cross streets, keep clear), `edge`), `error()`,
+  cross streets, keep clear), `edge`, and on an open world `open`: where
+  the car is on the network), `error()`,
   `map()` (a map world's load state, as `world.info().map`, with `draft`;
   `null` otherwise), `draft()` (the stored draft route: `map`, `world`,
   `worldSha256`, `hand`, `label`, `created`, `length`, `waypoints`,
   `routeSha256`, `corridorSha256`; `null` if none is stored or it cannot be
-  read), `roadAt(k)`, `toLocal(lat, lon)` and `toWgs84(x, z)` (map
-  worlds; `null` when not loaded or for bad arguments),
+  read), `open()` (an open world's load and where the car is, below;
+  `null` otherwise), `roadAt(k)`, `toLocal(lat, lon)` and `toWgs84(x, z)` (map
+  and open worlds; `null` when not loaded or for bad arguments),
   `on('attach' | 'routeEnd' | 'reset' | 'steerError' | 'load' | 'loadError' | 'edge', fn)`,
   and `scenery` (see *Kerbs and sidewalks*).
 - **Map worlds:** `map:<mapId>@<version>` names a route the build pins in
@@ -1471,6 +1476,39 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   stored draft that cannot be read is logged and `map:draft` answers
   `no_draft`: a `?map=draft` is refused and the stored world kept, and a
   stored `map:draft` world whose draft is gone loads the native road.
+- **Open worlds (preview, worlds-plan WP20, Appendix X):** `open:<worldId>@<version>`
+  drives every street of a world pack the build pins in `WORLD_OPEN_PACKS`
+  (`src/world/registry.js`, by its pack id; `ingolstadt-01@2026.12` only),
+  instead of one route. Config `{ kind: 'open', pack: 'ingolstadt-01@2026.12' }`.
+  It takes no map, table, lanes, decoration, pose or hand (`bad_config`). Its
+  hand is the pack's (right for Ingolstadt), its terrain `flat`, its id
+  `open:<pack>`. At boot the loader fetches and checks the pack alone
+  (`manifest.json`, `LICENSE`, `NOTICE.md`, `network.json`, `areas.json`),
+  with the same error codes as a map world, and the engine waits for it. The
+  engine's own road is an idle straight 25 km from the town, hidden. The
+  scenery streams 250 m tiles of the pack round the car: streets (in the
+  road material, drivable with road grip), buildings and land use, water
+  painted blue. The car starts in the right-hand lane of the main street
+  nearest the pack's origin, or at `&openStart=x,z,heading` (heading:
+  forward = (sin h, cos h); never stored), and Reset puts it on the nearest
+  street. `open()` reports `{ state: 'loading' | 'ready' | 'failed', version,
+  name, spec, hand, world: { id, version, sha256 }, licence, osmBase, ms,
+  indexMs, index: { streets, segments, streetKm, buildings, zones, water,
+  tiles, cells }, tile, town: { x0, z0, x1, z1 }, start: { x, z, h, street,
+  source: 'pack' | 'query' }, placed, car, locateMs, error }`. `car` (also
+  `live().open`) is `{ x, z, heading, speed, ground (0 street, 1 verge,
+  2 ground), onStreet, tile: [ix, iz], inside (the town: the pack's box
+  inset by 100 m), metres, street }`, and `street` is the edge under the car:
+  `{ street, edge, name, ref, cls, dir, wrongWay, along, lateral, lane,
+  lanes, laneOffset, laneHalf, vmaxKmh, d }` (`lateral` in metres to the
+  driver's right of the centre line, `lane` 1 the outer lane), or `null`
+  more than 25 m from any street. `roadAt(k)` names the car's street
+  whatever `k`, and `edge` fires (the API's `worldEdge`, with `node: null`)
+  when it changes. **Not yet** (WP21-WP26): the autopilot (switching it on is
+  refused), traffic, the odometer and saved progress, `world.position()`,
+  `world.road()`, `world.toLocal` / `toWgs84` (they answer `no_geo`),
+  `health()` on a failed pack (the `worldError` event does fire), content
+  sessions, solid buildings and a town edge.
 - **Terrain:** a guided world brings its own ground. The highway, suburban
   and test kinds use the `gentle` profile: rolling ground
   about 30-70 m high, with no water, sea walls or bridges, and road grades

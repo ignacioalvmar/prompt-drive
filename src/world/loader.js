@@ -355,6 +355,67 @@ function loadMapWorld(name, pin, opts) {
   });
 }
 
+/**
+ * Fetch and check the pack of open world `name` (WP20): no chain, the pack
+ * alone, pinned by `pin.worldSha256` (the SHA-256 of its canonical manifest)
+ * with its licence files and data as the manifest pins them. Resolves to
+ * { ok: true, open: { name, world, licence, osmBase, ms } } or
+ * { ok: false, code, file, message, ms }; never rejects. opts as loadMapWorld.
+ */
+function loadOpenWorld(name, pin, opts) {
+  const o = opts || {};
+  const fetchFn = o.fetch || (typeof fetch === 'function' ? fetch : null);
+  const t0 = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+  const elapsed = () => Math.round(((typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) - t0) * 10) / 10;
+  if (!fetchFn) return Promise.resolve(Object.assign(ldFail('fetch_failed', 'manifest.json', 'this page cannot fetch files'), { ms: 0 }));
+  const w = ldSplitName(pin.world);
+  const dir = (o.base == null ? './' : String(o.base)) + 'worlds/' + w.id + '/' + w.version + '/';
+  const names = ['manifest.json'].concat(LD_PACK_FILES, LD_DATA_FILES);
+  const fetchOne = (f) =>
+    Promise.resolve()
+      .then(() => fetchFn(dir + f))
+      .then((res) => {
+        if (!res || !res.ok) return ldFail('fetch_failed', f, dir + f + ': HTTP ' + (res ? res.status : '?'));
+        return res.text().then((text) => ({ ok: true, text: text }));
+      })
+      .catch((e) => ldFail('fetch_failed', f, dir + f + ': ' + (e && e.message ? e.message : e)));
+  return Promise.all(names.map(fetchOne)).then((got) => {
+    const texts = {};
+    for (let i = 0; i < names.length; i++) {
+      if (!got[i].ok) return Object.assign(got[i], { ms: elapsed() });
+      texts[names[i]] = got[i].text;
+    }
+    let res;
+    try {
+      const mp = ldParse(texts['manifest.json'], 'manifest.json');
+      if (!mp.ok) return Object.assign(mp, { ms: elapsed() });
+      const man = mp.value;
+      const packSha = ldJsonSha(man);
+      if (packSha !== pin.worldSha256) return Object.assign(ldFail('hash_mismatch', 'manifest.json', 'the world pack is ' + packSha + '; this build pins ' + pin.worldSha256), { ms: elapsed() });
+      if (!man || man.id !== w.id || man.version !== w.version) return Object.assign(ldFail('bad_chain', 'manifest.json', 'manifest.json is world ' + (man ? man.id + '@' + man.version : '?') + ', not ' + pin.world), { ms: elapsed() });
+      res = ldDecodePack(pin, texts);
+      if (res.ok) {
+        const lic = man.licence && typeof man.licence === 'object' ? man.licence : {};
+        res = {
+          ok: true,
+          open: {
+            name: name,
+            world: res.world,
+            sha256: packSha,
+            licence: { id: typeof lic.id === 'string' ? lic.id : null, attribution: typeof lic.attribution === 'string' ? lic.attribution : null },
+            osmBase: man.source && typeof man.source.osmBase === 'string' ? man.source.osmBase : null,
+          },
+        };
+      }
+    } catch (e) {
+      res = ldFail('bad_content', 'manifest.json', 'unreadable pack: ' + (e && e.message ? e.message : e));
+    }
+    if (res.ok) res.open.ms = elapsed();
+    else res.ms = elapsed();
+    return res;
+  });
+}
+
 // --- Page furniture: the fail-closed overlay and the map-data credit --------
 
 const LD_OVERLAY_ID = 'pd-world-load-error';

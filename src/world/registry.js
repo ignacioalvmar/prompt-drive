@@ -73,6 +73,15 @@
  * (packages/world-plan/src/chain/draft.js). The facade registers it at boot
  * (setWorldDraftPin); without one, `map:draft` answers no_draft. Its id
  * names its corridor ('map:draft-<12 hex>'), so drafts never share progress.
+ *
+ * An open world (worlds-plan.md WP20, Appendix X) drives every street of a
+ * pinned OpenStreetMap pack, not one route: { kind: 'open', pack:
+ * 'ingolstadt-01@2026.12' }, string form 'open:ingolstadt-01@2026.12'. Only
+ * packs in WORLD_OPEN_PACKS load (another well-formed name answers
+ * unknown_pack). It takes no table, lanes, deco, pose or hand. The engine's
+ * own road becomes an idle straight dummy far from the town, hidden; the
+ * facade streams the pack's streets, buildings and land use in tiles round
+ * the car and tells the engine's physics what ground the wheels are on.
  */
 
 import { TERRAIN_PROFILES } from '../../packages/world-plan/src/terrain.js';
@@ -83,13 +92,13 @@ import { SUBURBAN_VERSION, SUBURBAN_LANES, SUBURBAN_DECO } from '../../packages/
 import { URBAN_VERSION, URBAN_LANES, URBAN_DECO } from '../../packages/world-plan/src/synth/urban.js';
 
 /** Every kind the design knows about (worlds-plan.md §4.4). */
-const WORLD_KINDS = ['rural', 'highway', 'suburban', 'urban', 'map', 'test'];
+const WORLD_KINDS = ['rural', 'highway', 'suburban', 'urban', 'map', 'open', 'test'];
 
 /** Traffic hands: the side of the road traffic keeps to (see header). */
 const WORLD_HANDS = ['left', 'right'];
 
 /** Kinds this build can load (every kind since WP19). */
-const WORLD_AVAILABLE = { rural: true, highway: true, suburban: true, urban: true, map: true, test: true };
+const WORLD_AVAILABLE = { rural: true, highway: true, suburban: true, urban: true, map: true, open: true, test: true };
 
 /**
  * Synthetic kinds: laid out from the scene seed by a generator, endless, with
@@ -141,6 +150,28 @@ export const WORLD_MAPS = {
   },
 };
 
+/**
+ * World packs an open world may drive (WP20), pinned like a map world's pack:
+ * `world` names worlds/<id>/<version>/, `worldSha256` is the pack id (the
+ * SHA-256 of its canonical manifest), `hand` its traffic hand.
+ * test/world/open.test.js checks the pins against the committed files.
+ */
+export const WORLD_OPEN_PACKS = {
+  'ingolstadt-01@2026.12': {
+    label: 'Ingolstadt: every street of the 3 x 3 km pack round the old town (OpenStreetMap, right-hand traffic)',
+    hand: 'right',
+    world: 'ingolstadt-01@2026.12',
+    worldSha256: 'c01be2d55429cd3b525376edc12075ba5ba7293f75ed782f2094617c42ae07f2',
+  },
+};
+
+/**
+ * Pose of an open world's dummy engine road (node 0): 25 km west of the
+ * pack's origin, heading west, away from the town. The engine builds its road
+ * there and never sees the car come near it.
+ */
+const WORLD_OPEN_DUMMY = Object.freeze({ x: -25000, z: 0, a: Math.PI });
+
 /** '<mapId>@<version>': lower-case id, version of letters, digits and . _ - */
 const WORLD_MAP_NAME = /^[a-z0-9][a-z0-9-]{0,63}@[0-9A-Za-z][0-9A-Za-z._-]{0,31}$/;
 
@@ -186,6 +217,7 @@ const WORLD_KIND_LABELS = {
   suburban: 'Suburban',
   urban: 'Urban',
   map: 'Map (OpenStreetMap pack)',
+  open: 'Open world (every street of an OpenStreetMap pack)',
   test: 'Test steer table (development)',
 };
 
@@ -203,6 +235,7 @@ const WORLD_KIND_TERRAIN = {
   suburban: 'gentle',
   urban: 'flat',
   map: 'flat',
+  open: 'flat',
   test: 'gentle',
 };
 
@@ -438,6 +471,7 @@ function parseWorldBody(spec) {
   const kind = (colon < 0 ? spec : spec.slice(0, colon)).toLowerCase();
   const rest = colon < 0 ? '' : spec.slice(colon + 1);
   if (kind === 'map' && rest) return { ok: true, value: { kind: 'map', map: rest.trim() } };
+  if (kind === 'open' && rest) return { ok: true, value: { kind: 'open', pack: rest.trim() } };
   if (kind !== 'test') {
     if (rest) return worldError('bad_spec', 'world "' + kind + '" takes no parameter');
     return { ok: true, value: { kind: kind } };
@@ -471,7 +505,7 @@ function parseWorldBody(spec) {
 /**
  * Turn a spec string or a config object into a canonical config, or an error
  * { ok: false, code, message } with code one of bad_spec, unknown_kind,
- * kind_unavailable, unknown_map, unknown_test, bad_table, bad_lanes,
+ * kind_unavailable, unknown_map, unknown_pack, unknown_test, bad_table, bad_lanes,
  * bad_deco, bad_pose, bad_config.
  */
 function normaliseWorld(input) {
@@ -491,13 +525,23 @@ function normaliseWorld(input) {
   if (cfg.map != null && kind !== 'map') {
     return worldError('bad_config', 'only a map world takes map');
   }
+  if (cfg.pack != null && kind !== 'open') {
+    return worldError('bad_config', 'only an open world takes pack');
+  }
   if (cfg.hand != null && WORLD_HANDS.indexOf(cfg.hand) < 0) {
     return worldError('bad_config', 'hand must be "left" or "right"');
   }
   // Canonical configs carry hand only for right-hand traffic.
   const right = cfg.hand === 'right';
-  if (kind === 'map' && cfg.hand != null) {
-    return worldError('bad_config', 'a map world brings its own traffic hand');
+  if ((kind === 'map' || kind === 'open') && cfg.hand != null) {
+    return worldError('bad_config', 'a ' + kind + ' world brings its own traffic hand');
+  }
+  if (kind === 'open' && cfg.pack != null) {
+    if (typeof cfg.pack !== 'string') return worldError('bad_config', 'pack must be a string "<worldId>@<version>"');
+    if (!WORLD_MAP_NAME.test(cfg.pack)) return worldError('bad_spec', 'a pack is named <worldId>@<version>, e.g. ingolstadt-01@2026.12');
+    if (!hasOwn(WORLD_OPEN_PACKS, cfg.pack)) {
+      return worldError('unknown_pack', 'no open world on pack ' + cfg.pack + ' in this build (known: ' + Object.keys(WORLD_OPEN_PACKS).join(', ') + ')');
+    }
   }
   // A named map is looked up before the kind's availability, so a caller
   // learns that this map is missing rather than that no map loads at all.
@@ -526,6 +570,15 @@ function normaliseWorld(input) {
       return worldError('bad_config', 'a map world brings its own road, lanes, roadside and start pose; it takes no test, segments, lanes, deco or pose');
     }
     return { ok: true, value: { kind: 'map', map: cfg.map } };
+  }
+  if (kind === 'open') {
+    if (cfg.pack == null) {
+      return worldError('bad_config', 'an open world needs pack "<worldId>@<version>" (known: ' + Object.keys(WORLD_OPEN_PACKS).join(', ') + ')');
+    }
+    if (cfg.map != null || cfg.test != null || cfg.segments != null || cfg.lanes != null || cfg.deco != null || cfg.pose != null) {
+      return worldError('bad_config', 'an open world drives every street of its pack; it takes no map, test, segments, lanes, deco or pose');
+    }
+    return { ok: true, value: { kind: 'open', pack: cfg.pack } };
   }
   if (kind === 'rural') {
     if (cfg.test != null || cfg.segments != null || cfg.lanes != null || cfg.deco != null || cfg.pose != null) {
@@ -583,12 +636,17 @@ function worldHand(cfg) {
     const pin = worldMapPin(cfg.map);
     return pin && pin.hand === 'right' ? 'right' : 'left';
   }
+  if (cfg && cfg.kind === 'open') {
+    const pin = hasOwn(WORLD_OPEN_PACKS, cfg.pack) ? WORLD_OPEN_PACKS[cfg.pack] : null;
+    return pin && pin.hand === 'right' ? 'right' : 'left';
+  }
   return cfg && cfg.hand === 'right' ? 'right' : 'left';
 }
 
 /** Canonical config -> spec string (pose not included; see `worldPose`). */
 function worldSpec(cfg) {
   if (cfg && cfg.kind === 'map') return 'map:' + cfg.map;
+  if (cfg && cfg.kind === 'open') return 'open:' + cfg.pack;
   const hand = worldHand(cfg) === 'right' ? ';hand:right' : '';
   if (!cfg || cfg.kind === 'rural') return 'rural';
   if (cfg.test) return 'test:' + cfg.test + hand;
@@ -607,6 +665,8 @@ function worldId(cfg) {
   // A map's name pins its geometry and its hand; a draft's corridor does.
   if (cfg.kind === 'map' && cfg.map === WORLD_DRAFT_MAP) return 'map:draft-' + (worldDraftPin ? worldDraftPin.corridorSha256.slice(0, 12) : 'none');
   if (cfg.kind === 'map') return 'map:' + cfg.map;
+  // A pack's name pins its streets and its hand.
+  if (cfg.kind === 'open') return 'open:' + cfg.pack;
   const hand = worldHand(cfg) === 'right' ? '/rh' : '';
   // A synthetic world is a function of the seed, which the progress key
   // already holds.
@@ -710,6 +770,31 @@ function resolveWorld(cfg) {
       map: { name: pin.draft ? pin.map : cfg.map, pin: Object.assign({}, pin), draft: !!pin.draft },
     };
   }
+  if (cfg.kind === 'open') {
+    // The engine's road is an idle straight dummy (WORLD_OPEN_DUMMY) with
+    // the native lanes and roadside, hidden; the facade loads the pack
+    // (WorldRoads.js adoptOpen) before the engine builds it.
+    const pin = WORLD_OPEN_PACKS[cfg.pack];
+    return {
+      id: id,
+      kind: 'open',
+      spec: worldSpec(cfg),
+      label: pin.label,
+      guided: true,
+      hand: hand,
+      generator: null,
+      segments: [],
+      table: [],
+      lanes: null,
+      stamps: null,
+      deco: null,
+      decoCompiled: null,
+      pose0: Object.assign({}, WORLD_OPEN_DUMMY),
+      suffix: worldSuffix(cfg),
+      terrain: terrain,
+      open: { name: cfg.pack, pin: Object.assign({}, pin) },
+    };
+  }
   if (hasOwn(WORLD_SYNTHETIC, cfg.kind)) {
     const syn = WORLD_SYNTHETIC[cfg.kind];
     const lanes = checkLaneSegments(syn.lanes).value;
@@ -776,6 +861,8 @@ function listWorlds() {
     maps: Object.keys(WORLD_MAPS)
       .map((name) => ({ spec: 'map:' + name, map: name, label: WORLD_MAPS[name].label, hand: WORLD_MAPS[name].hand, world: WORLD_MAPS[name].world }))
       .concat(worldDraftPin ? [{ spec: 'map:' + WORLD_DRAFT_MAP, map: WORLD_DRAFT_MAP, label: worldDraftPin.label, hand: worldDraftPin.hand, world: worldDraftPin.world, draft: true }] : []),
+    // Packs an open world drives (every street).
+    open: Object.keys(WORLD_OPEN_PACKS).map((name) => ({ spec: 'open:' + name, pack: name, label: WORLD_OPEN_PACKS[name].label, hand: WORLD_OPEN_PACKS[name].hand, world: WORLD_OPEN_PACKS[name].world })),
     tests: Object.keys(WORLD_TEST_TABLES).map((name) => ({
       spec: 'test:' + name,
       label: WORLD_TEST_TABLES[name].label,

@@ -155,13 +155,28 @@
  *                                    urban world's chunk hashes), testBox({ ahead,
  *                                    side, size, offset }), clearTestBox()
  *
+ * Open worlds (WP20, worlds-plan Appendix X). `open:<pack>` drives every
+ * street of a pinned world pack. The pack is fetched and checked at boot
+ * (loader.js loadOpenWorld) while the engine waits (_defer), then indexed
+ * (packages/world-plan/src/open/tiles.js). The engine's road is an idle
+ * straight dummy 25 km west of the town, hidden; the map layer streams the
+ * pack's tiles round the car (scenery/source-open.js); the physics asks
+ * _openGround what the wheels are on and _openPose where to put the car.
+ * open() describes the load and where the car is on the network (street,
+ * direction, lane, speed limit, tile, metres driven, inside the town);
+ * live().open repeats the car's part, roadAt() names the car's street and
+ * the `edge` event fires when it changes. The autopilot and traffic stay off.
+ *
  * Query parameters (persisted like ?seed=):
  *   ?world=rural | highway | suburban | urban | test:<name> |
- *          test:seg:<count>x<steer>,... | map:<id>@<ver>, a highway,
+ *          test:seg:<count>x<steer>,... | map:<id>@<ver> |
+ *          open:<pack>, a highway,
  *          suburban, urban or test spec optionally ending in ;hand:right
  *          (right-hand traffic)
  *   ?map=<id>@<ver>               short for ?world=map:<id>@<ver>
  *   &worldPose=x,z,heading        pose of node 0, test worlds only
+ *   &openStart=x,z,heading        start pose of an open world (heading:
+ *                                 forward = (sin h, cos h)); not stored
  * A later set() / reset() removes them from the address bar, so the reload
  * that applies the new world is not overridden by the old URL.
  *
@@ -226,6 +241,14 @@
  *   _engineUpdate(dt) every frame while attached
  *   _engineReset()    the engine is regenerating the road
  *   _engineSteerError(k, detail)  a steer was unusable; the engine went straight
+ *   _open()           boolean, constant for the page: an open world runs
+ *   _openGround(x, z) 0 a carriageway, 1 the verge band, 2 the ground (open worlds)
+ *   _openPose(x, z, h) where setPose puts the car in an open world: the start
+ *                     pose the first time, then the nearest street to (x, z)
+ *                     in its legal direction nearest heading h; { x, z, h }
+ *   _openLane()       { off, half }: the car's offset from its lane's centre
+ *                     (+ to the driver's left, as the metrics measure it) and
+ *                     the lane's half-width, or null off the streets
  */
 
 import { terrainProfile } from '../../packages/world-plan/src/terrain.js';
@@ -242,6 +265,8 @@ import { SUBURB_CHUNK } from '../../packages/world-plan/src/suburb/plan.js';
 import { URBAN_CHUNK } from '../../packages/world-plan/src/urban/plan.js';
 import { createSteerCorridor } from '../../packages/world-plan/src/corridor/steer.js';
 import { WORLD_DRAFT_KEY, decodeWorldDraft } from '../../packages/world-plan/src/chain/draft.js';
+import { OPEN_VERSION, OW_LIMITS, owIndex, owGround, owLocate, owStartPose, owSnapPose, owInside } from '../../packages/world-plan/src/open/tiles.js';
+import { createProjection } from '../../packages/world-plan/src/projection.js';
 
 /**
  * The seed the engine will use, read as it reads it at load (localStorage
@@ -389,7 +414,7 @@ const worldActive = worldBoot.world;
 
 // Nodes of the active steer table, or null (rural, an endless synthetic world,
 // or a map world whose corridor has not arrived yet).
-let worldTableNodes = worldActive.guided && worldActive.table ? worldActive.table.length : null;
+let worldTableNodes = worldActive.guided && worldActive.table && !worldActive.open ? worldActive.table.length : null;
 
 /** Whether a world stamps its own lanes / decorates its roadside. A map world always does (its corridor carries both). */
 function worldOwnLanes(world) {
@@ -873,6 +898,217 @@ if (worldMap) {
   });
 }
 
+// --- Open worlds (WP20) ------------------------------------------------------
+// The pack is fetched and checked (loader.js) while the page loads; the
+// engine's generate() waits for it (_defer). Then it is indexed, and the map
+// layer streams its tiles round the car (source-open.js).
+
+/** ?openStart=x,z,heading: an open world's start pose for this load (not stored), or null. */
+function readOpenStart() {
+  const qs = readWorldQuery();
+  const text = qs ? qs.get('openStart') : null;
+  if (text == null) return null;
+  const v = String(text).split(',').map(Number);
+  if (v.length !== 3 || !v.every((n) => isFinite(n))) {
+    console.warn('WorldRoads: openStart must be x,z,heading; ignored');
+    return null;
+  }
+  return { x: v[0], z: v[1], h: v[2] };
+}
+
+const worldOpen = worldActive.open
+  ? {
+    state: 'loading',
+    name: worldActive.open.name,
+    pin: worldActive.open.pin,
+    index: null,
+    source: null,
+    error: null,
+    ms: null,
+    indexMs: null,
+    run: null,
+    licence: null,
+    osmBase: null,
+    sha256: null,
+    start: readOpenStart(),
+    startPose: null,
+    placed: 0,
+    // Where the car is: pose, the street under it (owLocate), metres driven.
+    car: null,
+    loc: null,
+    metres: 0,
+    tile: null,
+    inside: null,
+    frames: 0,
+    locateMs: 0,
+  }
+  : null;
+
+/** Index the checked pack, plan its tiles, then let the engine build its (dummy) road. */
+function adoptOpen(res) {
+  const t0 = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+  let index = null;
+  try {
+    index = owIndex(res.world);
+  } catch (e) {
+    failOpen({ code: 'bad_content', file: 'network.json', message: 'the pack could not be indexed: ' + (e && e.message ? e.message : e), ms: res.ms });
+    return;
+  }
+  worldOpen.index = index;
+  worldOpen.indexMs = Math.round(((typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) - t0) * 10) / 10;
+  worldOpen.ms = res.ms;
+  worldOpen.licence = res.licence;
+  worldOpen.osmBase = res.osmBase;
+  worldOpen.sha256 = res.sha256;
+  worldOpen.startPose = worldOpen.start || owStartPose(index, handSign());
+  try {
+    const o = res.world && res.world.projection && res.world.projection.origin;
+    worldOpenWorld = o ? createProjection(o) : null;
+  } catch (_e) {
+    worldOpenWorld = null;
+  }
+  worldOpen.source = createOpenSource(index, {});
+  worldOpen.state = 'ready';
+  worldMapSource = worldOpen.source;
+  initScenery();
+  const st = index.stats;
+  console.log('WorldRoads: open world ' + worldOpen.name + ' checked in ' + res.ms + ' ms, indexed in ' + worldOpen.indexMs + ' ms (' + st.streets + ' streets, ' + st.streetKm + ' km; ' + st.buildings + ' buildings; ' + st.zones + ' land use zones, ' + st.water + ' water; ' + st.tiles + ' tiles of ' + OW_LIMITS.tile + ' m)');
+  ldShowCredit(res.licence, false);
+  emitWorld('load', describeOpen());
+  const run = worldOpen.run;
+  worldOpen.run = null;
+  if (run) {
+    try {
+      run();
+    } catch (e) {
+      console.error('WorldRoads: the engine failed to start the open world', e);
+    }
+  }
+}
+
+/** The pack did not check out: the engine never builds a road. */
+function failOpen(res) {
+  worldOpen.state = 'failed';
+  worldOpen.run = null;
+  worldOpen.ms = res.ms == null ? null : res.ms;
+  worldOpen.error = { code: res.code, file: res.file || null, message: res.message };
+  console.error('WorldRoads: open world ' + worldOpen.name + ' not loaded (' + res.code + (res.file ? ', ' + res.file : '') + ': ' + res.message + '); the road will not be built');
+  ldShowOverlay(
+    { spec: worldActive.spec, code: res.code, file: res.file, message: res.message },
+    {
+      retry: () => {
+        if (typeof location !== 'undefined') location.reload();
+      },
+      rural: () => {
+        setWorld({ kind: 'rural' });
+        if (typeof location !== 'undefined') location.reload();
+      },
+    },
+  );
+  emitWorld('loadError', Object.assign({ world: worldActive.id, pack: worldOpen.name }, worldOpen.error));
+}
+
+if (worldOpen) {
+  loadOpenWorld(worldOpen.name, worldOpen.pin).then((res) => {
+    if (res.ok) adoptOpen(res.open);
+    else failOpen(res);
+  });
+}
+
+/** Round to cm (positions) for reports. */
+function openRound(v, f) {
+  const k = f || 100;
+  return typeof v === 'number' && isFinite(v) ? Math.round(v * k) / k : null;
+}
+
+/** Where the car is on the open world's network (the per-frame part of open()). */
+function describeOpenCar() {
+  if (!worldOpen || !worldOpen.car) return null;
+  const c = worldOpen.car;
+  const l = worldOpen.loc;
+  return {
+    x: openRound(c.x),
+    z: openRound(c.z),
+    heading: openRound(c.h, 1000),
+    speed: openRound(c.v),
+    ground: c.ground,
+    onStreet: c.ground === 0,
+    tile: worldOpen.tile ? worldOpen.tile.slice() : null,
+    inside: worldOpen.inside,
+    metres: Math.round(worldOpen.metres * 10) / 10,
+    street: l ? Object.assign({}, l) : null,
+  };
+}
+
+function describeOpen() {
+  if (!worldOpen) return null;
+  const ix = worldOpen.index;
+  return {
+    state: worldOpen.state,
+    version: OPEN_VERSION,
+    name: worldOpen.name,
+    spec: worldActive.spec,
+    hand: worldActive.hand,
+    world: { id: ldSplitName(worldOpen.pin.world).id, version: ldSplitName(worldOpen.pin.world).version, sha256: worldOpen.sha256 || worldOpen.pin.worldSha256 },
+    licence: worldOpen.licence ? Object.assign({}, worldOpen.licence) : null,
+    osmBase: worldOpen.osmBase,
+    ms: worldOpen.ms,
+    indexMs: worldOpen.indexMs,
+    index: ix ? Object.assign({}, ix.stats) : null,
+    tile: OW_LIMITS.tile,
+    town: ix ? { x0: openRound(ix.town.x0), z0: openRound(ix.town.z0), x1: openRound(ix.town.x1), z1: openRound(ix.town.z1) } : null,
+    start: worldOpen.startPose ? { x: openRound(worldOpen.startPose.x), z: openRound(worldOpen.startPose.z), h: openRound(worldOpen.startPose.h, 1000), street: worldOpen.startPose.street || null, source: worldOpen.start ? 'query' : 'pack' } : null,
+    placed: worldOpen.placed,
+    car: describeOpenCar(),
+    locateMs: openRound(worldOpen.locateMs, 1000),
+    error: worldOpen.error ? Object.assign({}, worldOpen.error) : null,
+  };
+}
+
+/** One frame of an open world: the car's pose to the tile source, its street, metres driven, the edge event. */
+function openFrame() {
+  const ego = worldHandles && worldHandles.ego;
+  const ix = worldOpen.index;
+  if (!ego || !ego.position || !ix) return;
+  const x = ego.position.x;
+  const z = ego.position.z;
+  const h = typeof ego.heading === 'number' ? ego.heading : 0;
+  const v = typeof ego.speed === 'number' ? ego.speed : 0;
+  if (!isFinite(x) || !isFinite(z)) return;
+  if (worldOpen.source) worldOpen.source.setCar(x, z, h, v);
+  const prev = worldOpen.car;
+  if (prev) {
+    const step = Math.hypot(x - prev.x, z - prev.z);
+    // A reset jumps; driving moves less than 20 m a frame.
+    if (step < 20) worldOpen.metres += step;
+  }
+  const t0 = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+  const before = worldOpen.loc;
+  const loc = owLocate(ix, x, z, h, handSign(), before ? before.street : undefined);
+  worldOpen.locateMs = 0.9 * worldOpen.locateMs + 0.1 * ((typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) - t0);
+  worldOpen.loc = loc;
+  worldOpen.car = { x, z, h, v, ground: owGround(ix, x, z) };
+  worldOpen.tile = [Math.floor(x / OW_LIMITS.tile), Math.floor(z / OW_LIMITS.tile)];
+  worldOpen.inside = owInside(ix, x, z);
+  worldOpen.frames += 1;
+  const edge = loc ? loc.edge : null;
+  if (edge !== worldLive.edge) {
+    const previous = worldLive.edge;
+    worldLive.edge = edge;
+    if (loc) emitWorld('edge', { world: worldActive.id, previous: previous, node: null, edge: loc.edge, dir: loc.dir, name: loc.name, ref: loc.ref, cls: loc.cls, junctions: null });
+  }
+}
+
+/** Where setPose puts the car (see the header's _openPose). */
+function openPose(x, z, h) {
+  if (!worldOpen || !worldOpen.index) return null;
+  worldOpen.placed += 1;
+  if (worldOpen.placed === 1 && worldOpen.startPose) return { x: worldOpen.startPose.x, z: worldOpen.startPose.z, h: worldOpen.startPose.h };
+  if (![x, z].every((n) => typeof n === 'number' && isFinite(n))) return worldOpen.startPose ? { x: worldOpen.startPose.x, z: worldOpen.startPose.z, h: worldOpen.startPose.h } : null;
+  const p = owSnapPose(worldOpen.index, x, z, typeof h === 'number' && isFinite(h) ? h : 0, handSign());
+  return p ? { x: p.x, z: p.z, h: p.h } : null;
+}
+
 function describeMap() {
   if (!worldMap) return null;
   const rt = worldMap.runtime;
@@ -918,8 +1154,11 @@ function roadAtNode(k) {
 
 function mapProjection() {
   const rt = worldMap && worldMap.runtime;
-  return rt ? rt.projection : null;
+  if (rt) return rt.projection;
+  return worldOpenWorld;
 }
+// An open world's projection, made once its pack has loaded.
+let worldOpenWorld = null;
 
 function finiteArgs() {
   for (let i = 0; i < arguments.length; i++) {
@@ -1035,18 +1274,28 @@ const WorldRoads = {
     out.firstSteerError = worldLive.firstSteerError ? Object.assign({}, worldLive.firstSteerError) : null;
     out.clearCells = worldClear.size();
     out.builtCells = worldBuilt.size();
+    // An open world: where the car is on the network (null elsewhere).
+    out.open = describeOpenCar();
     return out;
   },
   /** A map world's chain and load state (see header), or null. */
   map: () => describeMap(),
+  /** An open world's pack, load state and where the car is on its network (see header), or null. */
+  open: () => describeOpen(),
   /** The draft route stored in this browser (see header), or null. */
   draft() {
     if (!worldDraft) return null;
     const d = worldDraft;
     return { map: d.map, world: d.world, worldSha256: d.worldSha256, hand: d.hand, label: d.label, created: d.created, length: d.length, waypoints: d.waypoints, routeSha256: d.routeSha256, corridorSha256: d.corridorSha256 };
   },
-  /** The OpenStreetMap edge under node k of a loaded map world, or null. */
-  roadAt: (k) => roadAtNode(Number(k)),
+  /** The OpenStreetMap edge under node k of a loaded map world (an open world: under the car, whatever k), or null. */
+  roadAt(k) {
+    if (worldOpen) {
+      const l = worldOpen.loc;
+      return l ? { node: null, edge: l.edge, dir: l.dir, name: l.name, ref: l.ref, cls: l.cls, junctions: null } : null;
+    }
+    return roadAtNode(Number(k));
+  },
   /** WGS84 degrees -> world { x, z } metres, or null without a geographic reference. */
   toLocal(lat, lon) {
     const pr = mapProjection();
@@ -1086,6 +1335,11 @@ const WorldRoads = {
   _on: () => worldActive.guided,
   _hand: () => handSign(),
   _defer(run) {
+    if (worldOpen) {
+      if (worldOpen.state === 'ready') return false;
+      if (worldOpen.state === 'loading' && typeof run === 'function') worldOpen.run = run;
+      return true;
+    }
     if (!worldMap || worldMap.state === 'ready') return false;
     if (worldMap.state === 'loading' && typeof run === 'function') worldMap.run = run;
     return true;
@@ -1145,12 +1399,14 @@ const WorldRoads = {
     worldLive.attached = !!worldHandles;
     if (worldScenery) worldScenery.attach(worldHandles);
     // The render panel exists by now: move the map credit into it.
-    if (worldMap && worldMap.runtime) ldPlaceCredit();
+    if ((worldMap && worldMap.runtime) || (worldOpen && worldOpen.index)) ldPlaceCredit();
     emitWorld('attach', describeActive());
   },
   _engineUpdate(dt) {
     const road = worldHandles && worldHandles.roadState;
     if (!road) return;
+    // An open world: the car's pose to the tile source before it streams.
+    if (worldOpen && worldOpen.index) openFrame();
     if (worldScenery) worldScenery.update(dt);
     const k = road.vehicleIndex;
     if (typeof k !== 'number' || !isFinite(k)) return;
@@ -1175,7 +1431,7 @@ const WorldRoads = {
         if (road) emitWorld('edge', Object.assign({ world: worldActive.id, previous: before }, road));
       }
     }
-    if (!worldLive.routeEnded && worldLive.routeEndNode !== null && k >= worldLive.routeEndNode) {
+    if (!worldOpen && !worldLive.routeEnded && worldLive.routeEndNode !== null && k >= worldLive.routeEndNode) {
       worldLive.routeEnded = true;
       emitWorld('routeEnd', { world: worldActive.id, node: k, routeEndNode: worldLive.routeEndNode });
     }
@@ -1189,7 +1445,16 @@ const WorldRoads = {
     worldLive.routeEnded = false;
     worldLive.edge = null;
     worldEdgeIndex = -1;
+    if (worldOpen) worldOpen.loc = null;
     emitWorld('reset', describeActive());
+  },
+  _open: () => !!worldOpen,
+  _openGround: (x, z) => (worldOpen && worldOpen.index ? owGround(worldOpen.index, x, z) : 2),
+  _openPose: (x, z, h) => openPose(x, z, h),
+  _openLane() {
+    const l = worldOpen && worldOpen.loc;
+    if (!l || l.laneOffset === null || !(l.d < OW_LIMITS.reach)) return null;
+    return { off: -l.laneOffset, half: l.laneHalf };
   },
   _engineSteerError(k, detail) {
     worldLive.steerErrors += 1;

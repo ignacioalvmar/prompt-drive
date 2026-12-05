@@ -209,19 +209,20 @@ modules, no dependencies, no I/O. `scripts/build-world.js` also bundles
 `hwkit.js`, `synth/rng.js`, `synth/profile.js`, `synth/highway.js`,
 `synth/suburban.js`, `synth/urban.js`, `corridor/steer.js`, `pack/hash.js`,
 `pack/pack.js`, `chain/draft.js`, `projection.js`, `mapkit/plan.js`,
-`mapkit/mesh.js`, `suburb/plan.js` and `urban/plan.js` into `world.js`, in one scope with
+`mapkit/mesh.js`, `suburb/plan.js`, `urban/plan.js` and `open/tiles.js` into `world.js`, in one scope with
 `src/world/`, so keep those files free of imports (except of each other:
 `pack/pack.js` and `chain/draft.js` import `pack/hash.js`, `suburb/plan.js` imports
 `mapkit/plan.js`, `synth/rng.js` and `pack/hash.js`, `synth/urban.js` imports
 `synth/rng.js`, `urban/plan.js` imports `mapkit/plan.js`, `synth/rng.js`,
-`synth/urban.js` and `pack/hash.js`, and the build strips every import) and
+`synth/urban.js` and `pack/hash.js`, `open/tiles.js` imports `mapkit/plan.js` and
+`projection.js`, and the build strips every import) and
 their top-level names distinct
 (`src/world/WorldPanel.js`, the settings-sidebar section, prefixes its names
 `WP_` / `wp`; the scenery files use `SC_` / `sc`, `source-suburb.js`
-`SC_SUBURB_` / `scSuburb`; `hwkit.js` uses `HK_` / `hk`; `synth/suburban.js`
+`SC_SUBURB_` / `scSuburb`, `source-open.js` `SC_OPEN_` / `scOpen`; `hwkit.js` uses `HK_` / `hk`; `synth/suburban.js`
 uses `SU_` / `su`; `suburb/plan.js` uses `SB_` / `sb`; `synth/urban.js` uses
 `UR_` / `ur`; `urban/plan.js` uses `UB_` / `ub`; `pack/` uses `pk` /
-`PK_`; `chain/draft.js` uses `DR_` / `dr`; `mapkit/` uses `MK_` / `mk`; `src/world/loader.js` uses `LD_` / `ld`). The API side
+`PK_`; `chain/draft.js` uses `DR_` / `dr`; `mapkit/` uses `MK_` / `mk`; `open/tiles.js` uses `OW_` / `ow`; `src/world/loader.js` uses `LD_` / `ld`). The API side
 (`world.*` config keys, `PromptDrive.world.*`, world events) delegates to the
 facade: validation lives in `src/world/registry.js` (`WorldRoads.check`), not
 in `src/api/`. `stamps.js` reproduces the engine's `laneSync` /
@@ -269,6 +270,41 @@ checks the pack, so a draft fails closed like any map. Its id
 content map matches it and drafts never share saved progress. The viewer
 opens the game at `./?map=…`, not `./index.html?…`: `npx serve` redirects
 `/index.html` and drops the query.
+
+**Open worlds** (WP20 spike, worlds-plan Appendix X; WP21-WP26 planned):
+`open:<pack>` (`?world=open:ingolstadt-01@2026.12`) drives every street of a
+world pack instead of one route. Only packs pinned in `WORLD_OPEN_PACKS`
+(`src/world/registry.js`, by the pack id) load; `test/world/open.test.js`
+compares the pin with the committed pack, so re-importing the pack means
+updating it in the same commit. The engine's own road is an idle straight
+dummy 25 km west of the town (`WORLD_OPEN_DUMMY`, the world's `pose0`),
+which `source-open.js` hides (road, near and far grids, roadside, vegetation
+and sea; not the weather). `loader.js` `loadOpenWorld` fetches and checks
+the pack only, failing closed like a map, while `_defer` holds `generate()`.
+`packages/world-plan/src/open/tiles.js` is pure: `owIndex` (streets but
+tunnels, buildings, zones, an 8 m segment grid, the town box), `owTile`
+(250 m tiles: ribbon pieces by segment midpoint, buildings by centroid, the
+zones reaching in; every segment and building in exactly one tile),
+`owWanted`, `owGround`, `owLocate`, `owStartPose` and `owSnapPose`. Bump
+`OPEN_VERSION` (and the counts pinned in
+`packages/world-plan/test/open.test.js`) when they give other content for
+the same pack. `ScMapLayer` streams a tile source (`src.tiles`) in its own
+order with `keep(c)`, a per-tile origin, a ground item (a third mesh with a
+canvas texture of the land use, water included) and a ribbon lift per class
+rank. The engine seams ask `WR_openC()` (constant per page) and do nothing
+otherwise: `testGround`'s heightmap fallback takes the street code from
+`_openGround` (road grip and `onRoad` on a carriageway, the verge band
+beside it), `setPose` takes `_openPose` (the start pose, then the nearest
+street on Reset), and the autopilot, traffic tick and far-grid achievement
+stay off; the metrics' lane offset comes from `_openLane`. The
+`Heightmap cache access guard` patch is the one change on every path: the
+engine's heightmap cache threw once it overflowed without ever visiting
+cell (0, 0), which only a road far from the origin does. It adds the missing
+access record and is a no-op wherever the engine did not throw before.
+Known gaps (WP21+): junction corners are grass, buildings are not solid, the
+car can leave the town, water is painted flat ground, and the odometer,
+saved progress, `world.position()`, `world.road()` / `toLocal` and content
+still follow the dummy road.
 
 **Map scenery** (WP16, worlds-plan Appendix S): a map world's buildings, side
 streets and junction mouths. The plan is pure, in

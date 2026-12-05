@@ -156,6 +156,8 @@ class WorldPanel {
       this.mapSel.appendChild(o);
     }
     this.mapRow.appendChild(this.mapSel);
+    // The pack an open world drives (WP20 spike: the first one this build pins).
+    this.openSpec = list.open && list.open.length ? list.open[0].spec : null;
 
     this.specRow = wpEl('label', 'pd-wrow');
     this.specIn = wpEl('input');
@@ -224,6 +226,7 @@ class WorldPanel {
     const kind = this.kindSel.value;
     const hand = this._handShown() && this.handSel.value === 'right' ? ';hand:right' : '';
     if (kind === 'map') return this.mapSel.value || null;
+    if (kind === 'open') return this.openSpec;
     if (kind !== 'test') return kind + hand;
     if (this.testSel.value !== WP_CUSTOM) return this.testSel.value + hand;
     const text = this.specIn.value.trim();
@@ -319,6 +322,10 @@ class WorldPanel {
     if (kind === 'map' || map) {
       notes.push('A map world follows a pinned route through OpenStreetMap data (map data © OpenStreetMap contributors, ODbL). ' +
         'It loads only when its files match this build exactly; the seed shapes the ground, not the route. Traffic keeps to the side the map drives on.');
+    }
+    if (kind === 'open') {
+      notes.push('An open world drives every street of an OpenStreetMap pack (map data © OpenStreetMap contributors, ODbL): ' +
+        'turn wherever you like. It is a first spike (worlds-plan WP20): no autopilot, traffic or odometer yet.');
     }
     notes.push(
       'A world is read when the page loads: <b>Load world</b> stores it and reloads. ' +

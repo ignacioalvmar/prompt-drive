@@ -429,7 +429,7 @@ function mkClipTris(tris, qx, qz, ux, uz, c) {
 }
 
 /** Triangle coordinates of a footprint from its index list. */
-function mkTriCoords(outer, holes, tri) {
+export function mkTriCoords(outer, holes, tri) {
   const pts = outer.slice();
   for (const h of holes) for (let i = 0; i < h.length; i++) pts.push(h[i]);
   const out = new Array(tri.length * 2);
@@ -658,7 +658,7 @@ const MK_STREET_WALKS = Object.freeze({
 });
 
 /** Polyline resampled so no step is longer than `step` (vertices kept). */
-function mkResample(pts, step) {
+export function mkResample(pts, step) {
   const out = [pts[0], pts[1]];
   for (let i = 2; i < pts.length; i += 2) {
     const ax = pts[i - 2];
@@ -676,7 +676,7 @@ function mkResample(pts, step) {
  * a centre line: { cx, cz, lx, lz, rx, rz, v } per sample, l on the left of
  * the street's direction, v the arc length.
  */
-function mkSections(pts, hw, off) {
+export function mkSections(pts, hw, off) {
   const n = pts.length >> 1;
   const out = [];
   let v = 0;

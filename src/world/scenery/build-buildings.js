@@ -31,6 +31,14 @@
 // sample, waits for the next frame; so does making a chunk's meshes once
 // half a frame's budget is spent.
 //
+// An open world (WP20, source-open.js) streams tiles round the car instead of
+// chunks along the road: its source says so (`tiles`), orders the tiles it
+// wants itself, keeps built ones a little longer (keep(c)), gives each tile
+// an origin and a ground (an item of its own, a third mesh with its own
+// material), and lifts each street ribbon by its class (st.lift) so the more
+// important street is drawn on top where two overlap. Its frame() hook runs
+// before each frame's streaming. None of this applies to the other sources.
+//
 // Heights: the ground under each footprint (its lowest and highest point),
 // read from the engine's near terrain or heightmap; map worlds are level
 // (the `flat` terrain profile), so this is the road's height.
@@ -128,8 +136,9 @@ class ScMapLayer {
     };
   }
 
-  /** Chunks the car at node k needs: [c], nearest first. */
+  /** Chunks the car at node k needs: [c], nearest first (an open world's tiles: its own order). */
   _wanted(k) {
+    if (this.src.tiles) return this.src.wanted(k, this.ahead, this.behind);
     const out = this.src.wanted(k, this.ahead, this.behind).slice();
     out.sort((a, b) => Math.abs(a * this.cn - k) - Math.abs(b * this.cn - k));
     return out;
@@ -141,11 +150,13 @@ class ScMapLayer {
    */
   step(sc, k, yRef) {
     const t0 = scNowMs();
+    if (this.src.frame) this.src.frame(sc, this, yRef);
     const wanted = this._wanted(k);
     const want = new Set(wanted);
     this.range = wanted.length ? [Math.min.apply(null, wanted), Math.max.apply(null, wanted)] : null;
+    const keep = typeof this.src.keep === 'function' ? this.src.keep : null;
     for (const [c, rec] of this.chunks) {
-      if (!want.has(c)) this._drop(c, rec);
+      if (!want.has(c) && !(keep && keep(c))) this._drop(c, rec);
     }
     if (this.job && !want.has(this.job.c)) this.job = null;
     const budget = this.warm ? SC_MAP_WARM_MS : SC_MAP_BUDGET_MS;
@@ -161,7 +172,8 @@ class ScMapLayer {
       if (this._runJob(sc, this.job, t0, budget, frame)) this.job = null;
     }
     const wasWarm = this.warm;
-    if (this.warm && !this.job && wanted.every((c) => this.chunks.has(c))) {
+    // An open world is warm until its first tiles are up (it wants none before the car is placed).
+    if (this.warm && !this.job && (wanted.length || !this.src.tiles) && wanted.every((c) => this.chunks.has(c))) {
       this.warm = false;
       this.stats.warmMs = Math.round(this.stats.totalMs + (scNowMs() - t0));
     }
@@ -183,6 +195,8 @@ class ScMapLayer {
     // ribbon piece and one per sidewalk, so no item is long; cost counts the
     // ground samples, which take most of an item's time.
     const items = [];
+    // An open world's tile ground first: it is what the car stands on.
+    if (rec.ground && this.src.ground) items.push(['g', rec.ground, 0, 40]);
     for (const b of rec.buildings) items.push(['b', b, 0, b.outer.length / 2]);
     for (const st of rec.streets) {
       st.pieces.forEach((p, j) => items.push(['p', st, j, (p.left.length + p.right.length) / 3]));
@@ -192,7 +206,10 @@ class ScMapLayer {
     // urban chunk's paving is a street of sidewalks only (no pieces).
     let ox = 0;
     let oz = 0;
-    if (rec.buildings.length) {
+    if (rec.origin) {
+      ox = Math.round(rec.origin[0]);
+      oz = Math.round(rec.origin[1]);
+    } else if (rec.buildings.length) {
       ox = Math.round(rec.buildings[0].outer[0]);
       oz = Math.round(rec.buildings[0].outer[1]);
     } else {
@@ -215,6 +232,8 @@ class ScMapLayer {
       // Window panes of the chunk's facades, and the lit ones (MK_WINDOWS).
       opts: { originX: ox, originZ: oz, windows: { panes: 0, lit: 0 } },
       heightAt: this._heightFn(sc, yRef),
+      // Meshes with their own material (an open world's ground): { mesh, geometry, dispose() }.
+      extra: [],
       tris: { buildings: 0, streets: 0, walks: 0 },
       buildings: rec.buildings.length,
       streets: rec.streets.length,
@@ -246,9 +265,13 @@ class ScMapLayer {
           if (h > hi) hi = h;
         }
         job.tris.buildings += mkBuildingArrays(job.out, b, { base: hi, low: lo }, job.opts);
+      } else if (type === 'g') {
+        const g = this.src.ground(sc, this, it, job.heightAt, job.opts.originX, job.opts.originZ);
+        if (g) job.extra.push(g);
       } else {
         const st = it;
-        const at = (x, z) => job.heightAt(x, z) + SC_STREET_LIFT;
+        const lift = SC_STREET_LIFT + (typeof st.lift === 'number' ? st.lift : 0);
+        const at = (x, z) => job.heightAt(x, z) + lift;
         if (type === 'p') job.tris.streets += mkStreetArrays(job.road, { ...st, pieces: [st.pieces[j]] }, at, job.opts);
         // A street may set its kerb height (an urban world's paving up to the facades).
         else job.tris.walks += mkWalkArrays(job.out, { ...st, walks: [st.walks[j]] }, at, job.opts, typeof st.kerb === 'number' ? st.kerb : MK_LIMITS.sideKerb);
@@ -258,7 +281,7 @@ class ScMapLayer {
       if (cost > 0) this.msPerSample = 0.7 * this.msPerSample + 0.3 * (dt / cost);
       if (dt > this.stats.maxItemMs) {
         this.stats.maxItemMs = Math.round(dt * 100) / 100;
-        this.stats.maxItem = type + ':' + it.id + (type === 'b' ? '' : '.' + j);
+        this.stats.maxItem = type + ':' + it.id + (type === 'b' || type === 'g' ? '' : '.' + j);
       }
       if (now - t0 >= budget) {
         frame.yielded = true;
@@ -280,7 +303,14 @@ class ScMapLayer {
 
   _finish(sc, job) {
     const T = sc.three.classes;
-    const rec = { c: job.c, meshes: [], geometries: [], triangles: 0, vertices: 0, tris: job.tris, buildings: job.buildings, streets: job.streets, windows: job.opts.windows };
+    const rec = { c: job.c, meshes: [], geometries: [], extra: [], triangles: 0, vertices: 0, tris: job.tris, buildings: job.buildings, streets: job.streets, windows: job.opts.windows };
+    for (const g of job.extra) {
+      sc._place(g.mesh, job.opts.originX, job.opts.originZ);
+      rec.meshes.push(g.mesh);
+      rec.geometries.push(g.geometry);
+      rec.extra.push(g);
+      rec.triangles += g.geometry.index ? g.geometry.index.count / 3 : 0;
+    }
     const out = job.out;
     if (out.indices.length > 0) {
       const g = new T.BufferGeometry();
@@ -331,6 +361,7 @@ class ScMapLayer {
         /* disposed anyway */
       }
     }
+    for (const g of rec.extra || []) g.dispose();
     this.chunks.delete(c);
     this.stats.disposed += 1;
   }

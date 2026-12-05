@@ -378,13 +378,14 @@ test('a guided world serves its own terrain profile as a fresh copy', async () =
 test('list() names every kind and the built-in test tables', () => {
   const { WR } = load();
   const l = host(WR.list());
-  assert.deepEqual(l.kinds.map((k) => k.kind), ['rural', 'highway', 'suburban', 'urban', 'map', 'test']);
-  assert.deepEqual(l.kinds.filter((k) => k.available).map((k) => k.kind), ['rural', 'highway', 'suburban', 'urban', 'map', 'test']);
+  assert.deepEqual(l.kinds.map((k) => k.kind), ['rural', 'highway', 'suburban', 'urban', 'map', 'open', 'test']);
+  assert.deepEqual(l.kinds.filter((k) => k.available).map((k) => k.kind), ['rural', 'highway', 'suburban', 'urban', 'map', 'open', 'test']);
   assert.deepEqual(l.kinds.filter((k) => k.synthetic).map((k) => k.kind), ['highway', 'suburban', 'urban']);
   // Map and urban worlds stand on level ground (WP16, WP19: a street wall beside the road).
-  assert.deepEqual(l.kinds.map((k) => k.terrain), [null, 'gentle', 'gentle', 'flat', 'flat', 'gentle']);
+  assert.deepEqual(l.kinds.map((k) => k.terrain), [null, 'gentle', 'gentle', 'flat', 'flat', 'flat', 'gentle']);
   assert.deepEqual(l.terrains.map((t) => t.name), ['gentle', 'flat']);
   assert.deepEqual(l.maps.map((m) => [m.spec, m.map, m.hand, m.world]), [['map:ingolstadt-01@2026.12', 'ingolstadt-01@2026.12', 'right', 'ingolstadt-01@2026.12']]);
+  assert.deepEqual(l.open.map((m) => [m.spec, m.pack, m.hand, m.world]), [['open:ingolstadt-01@2026.12', 'ingolstadt-01@2026.12', 'right', 'ingolstadt-01@2026.12']]);
   assert.deepEqual(l.tests.map((t) => [t.spec, t.nodes, t.lanes, t.deco]), [
     ['test:basic', 162, false, false], ['test:turns', 114, false, false], ['test:loop', 85, false, false], ['test:long', 5000, false, false],
     ['test:lanes', 276, true, false], ['test:deco', 702, true, true],
