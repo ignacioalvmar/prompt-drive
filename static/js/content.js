@@ -21,7 +21,7 @@ __def("packages/vehicle-content/src/version.js", function (__exports, __req) {
  * major version. Thresholds below are frozen within 1.x.
  */
 
-const PACKAGE_VERSION = '1.0.0';
+const PACKAGE_VERSION = '1.1.0';
 const SCHEMA_VERSION = '1.0';
 const TOOLS_VERSION = 'vehicle-tools/1.0';
 const SUPPORTED_TOOLS_VERSIONS = ['vehicle-tools/1.0'];
@@ -1522,6 +1522,10 @@ __def("packages/vehicle-content/src/pack-validate.js", function (__exports, __re
  *
  * `roadGraph` (PromptDrive export: { map_id, map_version, nodes:[{id}],
  * reachable_from_start?:[ids] }) enables the road-node and reachability checks.
+ * A network graph (an open world's: { topology: 'network', edges: [{ id,
+ * length_m, core }] }) names places `<edge id>@<metres>` instead: the edge
+ * must exist, the metres lie on it, and a place off the drive core (strongly
+ * connected) is unreachable.
  */
 
 const { computeContentHash } = __req("packages/vehicle-content/src/canonical.js");
@@ -1615,8 +1619,21 @@ function validatePack(pack, options) {
   if (graph && pack.map && (graph.map_id !== pack.map.map_id || graph.map_version !== pack.map.map_version)) {
     E('map_mismatch', `road graph is ${graph.map_id}@${graph.map_version}, pack expects ${pack.map.map_id}@${pack.map.map_version}`, 'map');
   }
-  const nodeSet = graph ? new Set((graph.nodes || []).map((n) => n.id)) : null;
-  const reachable = graph && graph.reachable_from_start ? new Set(graph.reachable_from_start) : null;
+  const network = !!(graph && graph.topology === 'network');
+  const edgeMap = network ? new Map((graph.edges || []).map((e) => [e.id, e])) : null;
+  const nodeSet = graph && !network ? new Set((graph.nodes || []).map((n) => n.id)) : null;
+  const reachable = graph && !network && graph.reachable_from_start ? new Set(graph.reachable_from_start) : null;
+  // A place on a network graph: null when it is one, else [code, message].
+  const placeProblem = (id) => {
+    const at = id.lastIndexOf('@');
+    const tail = at > 0 ? id.slice(at + 1) : '';
+    if (!/^\d+(\.\d)?$/.test(tail)) return ['bad_road_node', `place ${id} is not <edge id>@<metres>`];
+    const e = edgeMap.get(id.slice(0, at));
+    if (!e) return ['bad_road_node', `place ${id}: street edge ${id.slice(0, at)} does not exist in ${graph.map_id}@${graph.map_version}`];
+    if (Number(tail) > e.length_m + 0.05) return ['bad_road_node', `place ${id}: street edge ${e.id} is ${e.length_m} m long`];
+    if (!e.core) return ['unreachable', `place ${id} is not on the drive core, so it may not be reachable`];
+    return null;
+  };
   pois.forEach((poi, i) => {
     const p = `pois[${i}]`;
     if (!entry(poi, p)) return;
@@ -1626,7 +1643,10 @@ function validatePack(pack, options) {
     if (loc.coord_system !== 'map_local') E('schema', 'location.coord_system must be "map_local" in v1', p + '.location.coord_system');
     if (!isNum(loc.x) || !isNum(loc.y)) E('schema', 'location.x and location.y must be numbers', p + '.location');
     if (!isStr(loc.road_node_id)) E('schema', 'location.road_node_id is required', p + '.location.road_node_id');
-    else if (nodeSet && !nodeSet.has(loc.road_node_id)) E('bad_road_node', `${poi.id}: road node ${loc.road_node_id} does not exist in ${graph.map_id}@${graph.map_version}`, p + '.location.road_node_id');
+    else if (network && placeProblem(loc.road_node_id)) {
+      const [code, message] = placeProblem(loc.road_node_id);
+      E(code, `${poi.id}: ${message}`, p + '.location.road_node_id');
+    } else if (nodeSet && !nodeSet.has(loc.road_node_id)) E('bad_road_node', `${poi.id}: road node ${loc.road_node_id} does not exist in ${graph.map_id}@${graph.map_version}`, p + '.location.road_node_id');
     else if (reachable && !reachable.has(loc.road_node_id)) E('unreachable', `${poi.id}: road node ${loc.road_node_id} is not reachable from the start position`, p + '.location.road_node_id');
     if (poi.placement != null && ['procedural', 'manual'].indexOf(poi.placement) === -1) E('schema', 'placement must be procedural or manual', p + '.placement');
     if (poi.opening_hours != null && !parseOpeningHours(poi.opening_hours)) W('opening_hours', `${poi.id}: opening_hours "${poi.opening_hours}" not understood (open_now will be unknown)`, p + '.opening_hours');
@@ -2141,6 +2161,13 @@ class RoadGraph {
     this.minI = idx[0];
     this.maxI = idx[idx.length - 1];
     this._seedRange = [this.minI, this.maxI];
+    // Nodes already recorded past the committed extent carry on the chain (a
+    // map world's graph ends at its route end; the car may drive on). They
+    // lie outside _seedRange, so a replaced road drops them (_resetLive).
+    for (let i = this.maxI + 1; prev.has(i); i++) {
+      this.nodes.set(i, prev.get(i));
+      this.maxI = i;
+    }
     this.seeded = { map_id: graph.map_id, map_version: graph.map_version };
     this.mismatches = [];
     // Re-check everything recorded from the live road so far against the seed.
@@ -2533,6 +2560,26 @@ __def("src/content/maps.js", function (__exports, __req) {
  * `PromptDrive.content.map.exportGraph()` in the console (or the API), save the
  * JSON under maps/, run `node scripts/content/export-slots.js`, and paste the
  * printed fingerprint here.
+ *
+ * Map worlds (worlds-plan.md WP17) are pinned differently: `world` names the
+ * map world the engine must run (WorldRoads, `map:<id>@<version>`), and `pins`
+ * repeat its WORLD_MAPS pins (src/world/registry.js): the corridor.json text
+ * hash and the world-pack id. Their road-graph.json and slots.json are not
+ * captured but derived from the chain by `npm run world:route`, and
+ * `npm run world:check` rebuilds them byte for byte. The seed and topography
+ * play no part in a map world, so the scene pins only the scene name and the
+ * start node; the fingerprint is the graph's own nodes (the live road equals
+ * the corridor replay, WP15). Rebuilding the chain changes the pins: update
+ * both registries in the same commit.
+ *
+ * Open worlds (worlds-plan.md WP25) are a whole street network: `kind: 'open'`,
+ * `world` the open world (`open:<pack>@<version>`) and `pins.world_sha256` its
+ * pack id (= WORLD_OPEN_PACKS). The pack is the geometry, so there is no
+ * fingerprint and no start node; places are `<edge id>@<metres>`. Its
+ * road-graph.json (the drivable edges) and slots.json are derived from the
+ * pack by `npm run world:open-content`, and `npm run world:check` rebuilds
+ * them byte for byte. Re-importing the pack changes the pin: update both
+ * registries and the content files in the same commit.
  */
 
 const CONTENT_MAPS = [
@@ -2555,6 +2602,59 @@ const CONTENT_MAPS = [
       ],
     },
   },
+  {
+    map_id: 'ingolstadt-01',
+    map_version: '2026.12',
+    label: 'Ingolstadt 01: 3.05 km round the north of the old town (map world, OpenStreetMap, right-hand traffic)',
+    // The map world the engine must run, and its pins (= WORLD_MAPS).
+    world: 'map:ingolstadt-01@2026.12',
+    pins: {
+      world_sha256: 'c01be2d55429cd3b525376edc12075ba5ba7293f75ed782f2094617c42ae07f2',
+      corridor_sha256: '99072e1afd3fbd192082263432b1af6c2e57a13a1dbf035b263299750101b5d2',
+    },
+    hand: 'right',
+    scene: { sceneName: 'Hills', startNode: 0 },
+    start_node: 'n_5',
+    // Nodes of the committed road-graph.json (the corridor replay).
+    fingerprint: {
+      tolerance_m: 0.5,
+      points: [
+        [0, -1298.9, -383.75], [50, -853.78, -266.9], [100, -582.44, -677.65], [150, -126.25, -861.02],
+        [200, 342.93, -794.18], [250, 714.67, -540.2], [300, 1132.64, -741.29],
+      ],
+    },
+  },
+  {
+    map_id: 'ingolstadt-01-open',
+    map_version: '2026.12',
+    label: 'Ingolstadt 01, every street: 3 x 3 km round the old town (open world, OpenStreetMap, right-hand traffic)',
+    kind: 'open',
+    // The open world the engine must run, and its pack pin (= WORLD_OPEN_PACKS).
+    world: 'open:ingolstadt-01@2026.12',
+    pins: {
+      world_sha256: 'c01be2d55429cd3b525376edc12075ba5ba7293f75ed782f2094617c42ae07f2',
+    },
+    hand: 'right',
+    scene: {},
+    start_node: null,
+    // The pack is the geometry: nothing to fingerprint.
+    fingerprint: { tolerance_m: 0, points: [] },
+  },
+  {
+    map_id: 'ingolstadt-10k-open',
+    map_version: '2026.12',
+    label: 'Ingolstadt region, every street: 10 x 10 km round the city (open world, OpenStreetMap, right-hand traffic)',
+    kind: 'open',
+    // The 10 x 10 km open world (WP26) and its pack pin (= WORLD_OPEN_PACKS).
+    world: 'open:ingolstadt-10k@2026.12',
+    pins: {
+      world_sha256: '59040e90fc172e23f250bd8a0912ba9d0a9698521edf2ad7a24e0ed4c7d115e8',
+    },
+    hand: 'right',
+    scene: {},
+    start_node: null,
+    fingerprint: { tolerance_m: 0, points: [] },
+  },
 ];
 
 function mapsPath(entry, file) {
@@ -2564,6 +2664,39 @@ function mapsPath(entry, file) {
 function findContentMap(mapId, mapVersion) {
   return CONTENT_MAPS.find((m) => m.map_id === mapId && (mapVersion == null || m.map_version === mapVersion)) || null;
 }
+
+/** Id of the world this page runs (WorldRoads), 'rural' when none is loaded. */
+function activeWorldId() {
+  try {
+    const wr = typeof window !== 'undefined' ? window.WorldRoads : null;
+    const a = wr && wr.active ? wr.active() : null;
+    return a && typeof a.id === 'string' ? a.id : 'rural';
+  } catch (_e) {
+    return 'rural';
+  }
+}
+
+/** The open world WorldRoads runs ({ state, world: { sha256 }, error, ... }), or null. */
+function liveOpenWorld() {
+  try {
+    const wr = typeof window !== 'undefined' ? window.WorldRoads : null;
+    return wr && wr.open ? wr.open() : null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+/** The map world WorldRoads runs ({ state, world, corridor, error, ... }), or null. */
+function liveMapWorld() {
+  try {
+    const wr = typeof window !== 'undefined' ? window.WorldRoads : null;
+    return wr && wr.map ? wr.map() : null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+const short = (sha) => (typeof sha === 'string' ? sha.slice(0, 12) : String(sha));
 
 /** Compare the live scene config + road against a registry entry. */
 function checkLiveMap(entry, handles, roadGraph) {
@@ -2583,6 +2716,66 @@ function checkLiveMap(entry, handles, roadGraph) {
         ok: false,
         code: 'map_mismatch',
         message: `Map ${entry.map_id} ${entry.map_version} expected (${k} "${entry.scene[k]}"), loaded ${k} "${live[k]}"`,
+      };
+    }
+  }
+  // A map is pinned on the native rural road (no `world` field) or on one map
+  // world. Any other world builds a different road; say so at once.
+  const wantWorld = entry.world || 'rural';
+  const liveWorld = activeWorldId();
+  if (liveWorld !== wantWorld) {
+    return {
+      ok: false,
+      code: 'map_mismatch',
+      message: `Map ${entry.map_id} ${entry.map_version} expected world "${wantWorld}", loaded world "${liveWorld}"`,
+    };
+  }
+  // An open world must have loaded, and loaded the pack this entry pins.
+  if (entry.kind === 'open') {
+    const ow = liveOpenWorld();
+    if (!ow || ow.state === 'loading') return { ok: false, code: 'map_pending', message: `Open world ${wantWorld} is still loading` };
+    if (ow.state !== 'ready') {
+      const err = ow.error || {};
+      return {
+        ok: false,
+        code: 'map_load_failed',
+        message: `Open world ${wantWorld} failed to load` + (err.code ? ` (${err.code}${err.file ? ' in ' + err.file : ''})` : ''),
+        detail: ow.error ? Object.assign({}, ow.error) : null,
+      };
+    }
+    const sha = ow.world ? ow.world.sha256 : null;
+    if (sha !== entry.pins.world_sha256) {
+      return {
+        ok: false,
+        code: 'map_mismatch',
+        message: `Map ${entry.map_id} ${entry.map_version} pins pack ${short(entry.pins.world_sha256)}, the open world runs pack ${short(sha)}`,
+        detail: { expected: Object.assign({}, entry.pins), live: { world_sha256: sha } },
+      };
+    }
+    if (!ow.drive) return { ok: false, code: 'map_load_failed', message: `Open world ${wantWorld} has no route graph to place content on` };
+    return { ok: true };
+  }
+  // A map world must have loaded, and loaded the chain this entry pins.
+  if (entry.pins) {
+    const mw = liveMapWorld();
+    if (!mw || mw.state === 'loading') return { ok: false, code: 'map_pending', message: `Map world ${wantWorld} is still loading` };
+    if (mw.state !== 'ready') {
+      const err = mw.error || {};
+      return {
+        ok: false,
+        code: 'map_load_failed',
+        message: `Map world ${wantWorld} failed to load` + (err.code ? ` (${err.code}${err.file ? ' in ' + err.file : ''})` : ''),
+        detail: mw.error ? Object.assign({}, mw.error) : null,
+      };
+    }
+    const live = { world_sha256: mw.world ? mw.world.sha256 : null, corridor_sha256: mw.corridor };
+    if (live.world_sha256 !== entry.pins.world_sha256 || live.corridor_sha256 !== entry.pins.corridor_sha256) {
+      return {
+        ok: false,
+        code: 'map_mismatch',
+        message: `Map ${entry.map_id} ${entry.map_version} pins corridor ${short(entry.pins.corridor_sha256)} on pack ${short(entry.pins.world_sha256)}, ` +
+          `the map world runs corridor ${short(live.corridor_sha256)} on pack ${short(live.world_sha256)}`,
+        detail: { expected: Object.assign({}, entry.pins), live },
       };
     }
   }
@@ -2637,6 +2830,113 @@ function identifyLiveMap(handles, roadGraph) {
   Object.defineProperty(__exports, "identifyLiveMap", { enumerable: true, get: () => identifyLiveMap });
 });
 
+/* --- src/content/NetPlaces.js --- */
+__def("src/content/NetPlaces.js", function (__exports, __req) {
+/**
+ * Places on an open world's network for the content service (worlds-plan.md
+ * WP25). On the rural road and on a map world every place is a node of one
+ * road and its distance is the arc between nodes (RoadGraph). An open world
+ * has a street network instead: a place is `<edge id>@<metres>` (a POI's
+ * `location.road_node_id`), and distances are the legal way by road, which
+ * WorldRoads works out on the pack's route graph (open/places.js).
+ *
+ * Distances from the car are cached for DIST_TTL_MS (one Dijkstra answers
+ * every place at once), and a place's position for the session.
+ */
+
+const DIST_TTL_MS = 250;
+
+function npNow() {
+  return typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+}
+
+class NetPlaces {
+  constructor() {
+    this.places = new Map(); // id -> place or null
+    this._dist = null; // { t, from, d }
+    this._ids = [];
+  }
+
+  _wr() {
+    return typeof window !== 'undefined' ? window.WorldRoads : null;
+  }
+
+  /** The ids every distance query answers (the pack's POI places). */
+  setIds(ids) {
+    this._ids = Array.from(new Set((ids || []).filter((v) => typeof v === 'string')));
+    this._dist = null;
+  }
+
+  /** A place id's position on the map ({ id, edge, along, x, y, heading, name }), or null when it is not on the network. */
+  place(id) {
+    if (typeof id !== 'string') return null;
+    if (this.places.has(id)) return this.places.get(id);
+    const wr = this._wr();
+    const r = wr && wr.openPlace ? wr.openPlace(id) : null;
+    const p = r && r.ok ? r.value : null;
+    // A place the pack is not ready for yet is asked again next time.
+    if (r && (r.ok || r.code !== 'not_ready')) this.places.set(id, p);
+    return p;
+  }
+
+  /** Where the car is: { id, edge, along, dir, x, y } or null. */
+  vehicle() {
+    const wr = this._wr();
+    const r = wr && wr.openCarPlace ? wr.openCarPlace() : null;
+    return r && r.ok ? r.value : null;
+  }
+
+  /** Network distance (m) from the car to place `id`, or null. */
+  fromVehicle(id) {
+    const t = npNow();
+    if (!this._dist || t - this._dist.t > DIST_TTL_MS || !(id in this._dist.d)) {
+      const ids = this._ids.indexOf(id) >= 0 ? this._ids : this._ids.concat([id]);
+      const wr = this._wr();
+      const r = wr && wr.openDistances ? wr.openDistances(ids) : null;
+      this._dist = { t, d: r && r.ok ? r.value.d : {}, from: r && r.ok ? r.value.from : null };
+      if (!(id in this._dist.d)) this._dist.d[id] = null;
+    }
+    const v = this._dist.d[id];
+    return v == null ? null : v;
+  }
+
+  /** Network distances (m) from place `from` to each place in `ids`: { id: m | null }. */
+  fromPlace(from, ids) {
+    const wr = this._wr();
+    const r = wr && wr.openDistances ? wr.openDistances(ids, from) : null;
+    return r && r.ok ? r.value.d : {};
+  }
+
+  /** The way from the car through `ids`: { length, legs, line, arcs, drive } or null; `drive` hands it to the autopilot. */
+  path(ids, drive) {
+    const wr = this._wr();
+    const r = wr && wr.openPath ? wr.openPath(ids, { drive: !!drive }) : null;
+    return r && r.ok ? r.value : null;
+  }
+
+  /** Drop a route the autopilot follows (it drives on by its own choices). */
+  dropDrive() {
+    const wr = this._wr();
+    try {
+      if (wr && wr.openRoute) wr.openRoute(null);
+    } catch (_e) {}
+  }
+
+  /** Whether the open world's autopilot is driving. */
+  autopilot() {
+    const wr = this._wr();
+    try {
+      const o = wr && wr.open ? wr.open() : null;
+      return !!(o && o.drive && o.drive.active);
+    } catch (_e) {
+      return false;
+    }
+  }
+}
+
+  Object.defineProperty(__exports, "NetPlaces", { enumerable: true, get: () => NetPlaces });
+});
+
 /* --- src/content/ContentService.js --- */
 __def("src/content/ContentService.js", function (__exports, __req) {
 /**
@@ -2658,12 +2958,18 @@ __def("src/content/ContentService.js", function (__exports, __req) {
  * and no POI signs are shown; a different map (or none within MAP_WAIT_MS)
  * fails the session closed. Logged as effects `road_regenerated` and
  * `map_reverified`, or a `session_error`.
+ *
+ * Open worlds (worlds-plan.md WP25): a content map of kind 'open' is a whole
+ * street network, not one road. Places are `<edge id>@<metres>` (NetPlaces),
+ * distances are network distances by the legal way, and a route is the way
+ * through its stops, which the open world's autopilot follows to the last one.
  */
 
 const { createResolver, computeContentHash, validateToolArgs, toolSchema, labelTask, TOOLS_VERSION, SUPPORTED_TOOLS_VERSIONS, RESOLVER_VERSION, PACKAGE_VERSION, SOURCES, SYSTEM_PROMPT_VERSION, parseLocalTime, addSeconds, isOpenAt } = __req("packages/vehicle-content/index.js");
 const { RoadGraph } = __req("src/content/RoadGraph.js");
 const { EventLog } = __req("src/content/EventLog.js");
 const { findContentMap, checkLiveMap, mapsPath } = __req("src/content/maps.js");
+const { NetPlaces } = __req("src/content/NetPlaces.js");
 
 const CALL_MAX_S = 20; // a simulated call ends on its own after 20 s
 const ARRIVAL_M = 25; // within this network distance of a stop = arrived
@@ -2671,6 +2977,7 @@ const MIN_ETA_SPEED = 50 / 3.6; // ETA floor speed (m/s) when stopped/slow
 const MAP_WAIT_MS = 90000;
 const PACK_CACHE_PREFIX = 'pd-content-pack:';
 const DEFAULT_LOCAL_TIME = 'Fr 10:00';
+const NET_ROUTE_MS = 1000; // an open world's route is worked out again at most this often
 
 function svcNowMs() {
   return typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
@@ -2694,6 +3001,8 @@ class ContentService {
     this.resolver = null;
     this.header = null;
     this.mapEntry = null;
+    this.net = null; // NetPlaces on an open world's content map, else null (RoadGraph)
+    this._netRoute = null; // { t, key, value } the open world's route, cached
     this._recheck = null; // { since_ms } while the session's map is verified on a regenerated road
     this.localTime0 = parseLocalTime(DEFAULT_LOCAL_TIME);
     this.vstate = this._emptyState();
@@ -2750,6 +3059,8 @@ class ContentService {
     this.error = null;
     this.session = Object.assign({}, s);
     this.mapEntry = null;
+    this.net = null;
+    this._netRoute = null;
     this._recheck = null;
     this._changed('phase');
     try {
@@ -2788,21 +3099,35 @@ class ContentService {
         if (!graph || graph.map_id !== entry.map_id || graph.map_version !== entry.map_version) {
           return this._fail('road_graph_missing', `Road graph for ${entry.map_id} ${entry.map_version} not found`);
         }
+        const open = entry.kind === 'open';
+        if (open && (graph.topology !== 'network' || !graph.world || graph.world.sha256 !== entry.pins.world_sha256)) {
+          return this._fail('road_graph_missing', `Road graph for ${entry.map_id} ${entry.map_version} is not the network of pack ${String(entry.pins.world_sha256).slice(0, 12)}`);
+        }
         const live = await this._waitForMap(entry);
         if (!live.ok && live.code === 'map_start_offset') {
           // Clear the saved progress so the next load starts at node 0.
           this._resetDriveProgress();
           return this._fail('map_start_offset', live.message + '. Saved progress was reset: reload the page and load the session again.', live.detail);
         }
-        if (!live.ok) return this._fail(live.code === 'map_pending' || live.code === 'map_not_loaded' ? 'map_not_loaded' : 'map_mismatch', live.message, live.detail);
-        this.road.seed(graph);
+        // A map world that failed its load (WorldRoads) never builds a road: not loaded.
+        const notLoaded = live.code === 'map_pending' || live.code === 'map_not_loaded' || live.code === 'map_load_failed';
+        if (!live.ok) return this._fail(notLoaded ? 'map_not_loaded' : 'map_mismatch', live.message, live.detail);
+        if (open) {
+          // The network is the pinned pack itself: places, not a recorded road.
+          this.net = new NetPlaces();
+          this.net.setIds((pack.pois || []).map((p) => p && p.location && p.location.road_node_id));
+        } else {
+          this.road.seed(graph);
+        }
         const again = checkLiveMap(entry, this.h, this.road);
         if (!again.ok) return this._fail('map_mismatch', again.message, again.detail);
         this.mapEntry = entry;
         // A study drive must not leave a resume point behind: the engine saves
         // its node on every change and the next load on this map would start
         // there (see map_start_offset). Reset it and stop saving for this page.
-        this._resetDriveProgress();
+        // An open world saves the car's pose instead: forget it the same way.
+        if (open) this._forgetOpenPose();
+        else this._resetDriveProgress();
       }
       // 5. Build the resolver index once.
       this.pack = pack;
@@ -2924,6 +3249,14 @@ class ContentService {
     } catch (_e) {}
   }
 
+  /** WorldRoads.openForget(): no saved pose for the next load, no more saves this page. */
+  _forgetOpenPose() {
+    try {
+      const wr = typeof window !== 'undefined' ? window.WorldRoads : null;
+      if (wr && wr.openForget) wr.openForget();
+    } catch (_e) {}
+  }
+
   async _waitForMap(entry) {
     const t0 = svcNowMs();
     let last = null;
@@ -3010,6 +3343,54 @@ class ContentService {
     return RoadGraph.indexOf(p && p.location && p.location.road_node_id);
   }
 
+  /** A POI's place on an open world's network (NetPlaces), or null. */
+  _poiPlace(p) {
+    return this.net ? this.net.place(p && p.location && p.location.road_node_id) : null;
+  }
+
+  /** Whether a POI can be routed to: on the loaded road, or on the open world's network and reachable. */
+  _onNetwork(p) {
+    if (this.net) {
+      const pl = this._poiPlace(p);
+      return !!pl && this.net.fromVehicle(pl.id) != null;
+    }
+    const i = this._poiIndex(p);
+    return i != null && this.road.arcOf(i) != null;
+  }
+
+  /** The route's remaining stops' place ids (waypoints, then the destination). */
+  _stopIds() {
+    const r = this.vstate.route;
+    if (!r) return [];
+    return r.waypoints.map((w) => w.poi_id).concat([r.destination_poi_id]).map((id) => {
+      const p = this.resolver.poiEntry(id);
+      return p && p.location ? p.location.road_node_id : null;
+    });
+  }
+
+  /** The open world's way through the route's stops (cached NET_ROUTE_MS), or null. */
+  _netPath(force) {
+    if (!this.net || !this.vstate.route) return null;
+    const ids = this._stopIds();
+    const key = ids.join('|');
+    const t = svcNowMs();
+    const c = this._netRoute;
+    if (!force && c && c.key === key && t - c.t < NET_ROUTE_MS) return c.value;
+    const value = ids.every((v) => v) ? this.net.path(ids, false) : null;
+    this._netRoute = { t, key, value };
+    return value;
+  }
+
+  /** Hand the route to the open world's autopilot: it drives the way and stops at the last stop. */
+  _netDrive() {
+    if (!this.net) return;
+    const ids = this._stopIds();
+    if (!ids.length || !ids.every((v) => v)) return;
+    const v = this.net.path(ids, true);
+    this._netDriveKey = v ? ids.join('|') : null;
+    this._netDriveT = svcNowMs();
+  }
+
   _vehicleArc() {
     const v = this.road.vehiclePosition();
     return v && v.arc != null ? v.arc : null;
@@ -3027,6 +3408,7 @@ class ContentService {
   }
 
   _ctx() {
+    if (this.net) return this._netCtx();
     const route = this.vstate.route;
     const vArc = this._vehicleArc();
     const stops = this._routeStops();
@@ -3062,9 +3444,58 @@ class ContentService {
     };
   }
 
+  /** The resolver's context on an open world: network distances (NetPlaces). */
+  _netCtx() {
+    const route = this.vstate.route;
+    const net = this.net;
+    const ids = this._stopIds();
+    const destId = ids.length ? ids[ids.length - 1] : null;
+    const path = route ? this._netPath(false) : null;
+    const line = path && path.line && path.line.length >= 4 ? path.line : null;
+    let fromDest = null;
+    const placeId = (p) => (p && p.location ? p.location.road_node_id : null);
+    const v = net.vehicle();
+    return {
+      now: this.localTime(),
+      routeActive: !!route,
+      distanceTo: (p) => {
+        const id = placeId(p);
+        return id ? net.fromVehicle(id) : null;
+      },
+      // Off the way through the stops, as the crow flies from the POI's street point.
+      routeCorridorDistance: (p) => {
+        const pl = this._poiPlace(p);
+        if (!pl || !line) return null;
+        let best = Infinity;
+        for (let k = 0; k + 3 < line.length; k += 2) {
+          const dx = line[k + 2] - line[k];
+          const dz = line[k + 3] - line[k + 1];
+          const l2 = dx * dx + dz * dz;
+          let u = l2 > 0 ? ((pl.x - line[k]) * dx + (pl.y - line[k + 1]) * dz) / l2 : 0;
+          u = u < 0 ? 0 : u > 1 ? 1 : u;
+          best = Math.min(best, Math.hypot(line[k] + u * dx - pl.x, line[k + 1] + u * dz - pl.y));
+        }
+        return isFinite(best) ? Math.round(best * 10) / 10 : null;
+      },
+      destinationDistance: (p) => {
+        const id = placeId(p);
+        if (!id || !destId) return null;
+        if (!fromDest) fromDest = net.fromPlace(destId, net._ids.concat([id]));
+        if (!(id in fromDest)) Object.assign(fromDest, net.fromPlace(destId, [id]));
+        return fromDest[id] == null ? null : fromDest[id];
+      },
+      _replay: {
+        vehicle_arc_m: null,
+        vehicle_place: v ? v.id : null,
+        route_stops: route ? route.waypoints.map((w) => w.poi_id).concat([route.destination_poi_id]) : [],
+        local_time: this.localTime(),
+      },
+    };
+  }
+
   vehicleState() {
     const h = this.h;
-    const v = this.road.vehiclePosition();
+    const v = this.net ? this.net.vehicle() : this.road.vehiclePosition();
     let speed = 0;
     let automated = false;
     try { speed = h && h.ego ? +h.ego.speed || 0 : 0; } catch (_e) {}
@@ -3073,7 +3504,7 @@ class ContentService {
       speed_kmh: Math.round(Math.abs(speed) * 3.6 * 10) / 10,
       driving_mode: automated ? 'automated' : 'manual',
       route_active: !!this.vstate.route,
-      road_node_id: v ? v.road_node_id : null,
+      road_node_id: v ? (this.net ? v.id : v.road_node_id) : null,
       x: v ? Math.round(v.x * 100) / 100 : null,
       y: v ? Math.round(v.y * 100) / 100 : null,
     };
@@ -3304,6 +3735,7 @@ class ContentService {
   _routeSummary() {
     const r = this.vstate.route;
     if (!r) return null;
+    if (this.net) return this._netRouteSummary(r);
     const vArc = this._vehicleArc();
     const stops = this._routeStops();
     let length = 0;
@@ -3324,13 +3756,29 @@ class ContentService {
     };
   }
 
+  /** The route summary on an open world: the length of the way through the stops. */
+  _netRouteSummary(r) {
+    const path = this._netPath(false);
+    const length = path ? path.length : null;
+    let speed = 0;
+    try { speed = Math.abs(+this.h.ego.speed || 0); } catch (_e) {}
+    const eta = length == null ? null : Math.round(length / Math.max(speed, MIN_ETA_SPEED));
+    return {
+      destination_poi_id: r.destination_poi_id,
+      waypoints: r.waypoints.map((w) => w.poi_id),
+      length_m: length == null ? null : Math.round(length),
+      eta_s: eta,
+    };
+  }
+
   _navigateTo(a) {
     const p = this.resolver.poiEntry(a.poi_id);
     if (!p) return this._actErr('unknown_id', 'No place with that ID');
-    const i = this._poiIndex(p);
-    if (i == null || this.road.arcOf(i) == null) return this._actErr('unsupported', 'Place is not on the loaded road network');
+    if (!this._onNetwork(p)) return this._actErr('unsupported', 'Place is not on the loaded road network');
     const action_id = this._actionId();
     this.vstate.route = { destination_poi_id: p.id, waypoints: [], started_t: this.t(), action_id };
+    this._netRoute = null;
+    this._netDrive();
     const sum = this._routeSummary();
     Object.assign(this.vstate.route, { length_m: sum.length_m, eta_s: sum.eta_s });
     this._effect('route_drawn', action_id, { destination_poi_id: p.id, length_m: sum.length_m, eta_s: sum.eta_s });
@@ -3343,10 +3791,11 @@ class ContentService {
     if (!this.vstate.route) return this._actErr('no_route', 'No route active');
     const p = this.resolver.poiEntry(a.poi_id);
     if (!p) return this._actErr('unknown_id', 'No place with that ID');
-    const i = this._poiIndex(p);
-    if (i == null || this.road.arcOf(i) == null) return this._actErr('unsupported', 'Place is not on the loaded road network');
+    if (!this._onNetwork(p)) return this._actErr('unsupported', 'Place is not on the loaded road network');
     const action_id = this._actionId();
     this.vstate.route.waypoints.push({ poi_id: p.id, action_id });
+    this._netRoute = null;
+    this._netDrive();
     const sum = this._routeSummary();
     Object.assign(this.vstate.route, { length_m: sum.length_m, eta_s: sum.eta_s });
     this._effect('route_recalculated', action_id, { waypoint_poi_id: p.id, length_m: sum.length_m, eta_s: sum.eta_s });
@@ -3359,6 +3808,11 @@ class ContentService {
     const r = this.vstate.route;
     if (!r) return false;
     this.vstate.route = null;
+    this._netRoute = null;
+    if (this.net) {
+      this.net.dropDrive();
+      this._netDriveKey = null;
+    }
     this._effect('route_cleared', r.action_id, { reason: reason || 'driver' });
     if (this.effects) this.effects.routeChanged(null);
     this._changed('route');
@@ -3369,6 +3823,15 @@ class ContentService {
     const r = this.vstate.route;
     if (!r || !this.resolver) return null;
     const sum = this._routeSummary();
+    if (this.net) {
+      const ids = r.waypoints.map((w) => w.poi_id).concat([r.destination_poi_id]);
+      const path = this._netPath(false);
+      const stops = ids.map((id) => {
+        const p = this.resolver.poiEntry(id);
+        return { poi_id: id, i: null, place: p && p.location ? p.location.road_node_id : null, display_name: p ? p.display_name : id, category: p ? p.category : null, x: p ? p.location.x : null, y: p ? p.location.y : null };
+      });
+      return Object.assign({ stops, line: path && path.line ? path.line.slice() : null }, sum);
+    }
     const stops = this._routeStops().map((s) => {
       const p = this.resolver.poiEntry(s.poi_id);
       return { poi_id: s.poi_id, i: s.i, display_name: p ? p.display_name : s.poi_id, category: p ? p.category : null, x: p ? p.location.x : null, y: p ? p.location.y : null };
@@ -3586,6 +4049,10 @@ class ContentService {
       this._closeTask({ outcome: 'timeout', reason: `time limit ${task.limits.max_seconds}s reached`, ended_by: 'timeout' });
     }
     const route = this.vstate.route;
+    if (route && !this._recheck && this.net) {
+      this._netTick(route);
+      return;
+    }
     if (route && !this._recheck) {
       const vArc = this._vehicleArc();
       if (vArc != null) {
@@ -3608,6 +4075,41 @@ class ContentService {
     }
   }
 
+  /** Arrivals on an open world's network, and the autopilot kept on the route. */
+  _netTick(route) {
+    const ids = this._stopIds();
+    const first = ids[0];
+    const d = first ? this.net.fromVehicle(first) : null;
+    if (d != null && d <= ARRIVAL_M) {
+      this._netRoute = null;
+      if (ids.length > 1) {
+        const wp = route.waypoints.shift();
+        this._effect('waypoint_reached', wp.action_id, { poi_id: wp.poi_id });
+        if (this.effects) this.effects.routeChanged(this.routeView());
+        this._changed('route');
+      } else {
+        this.vstate.route = null;
+        this._netDriveKey = null;
+        this._effect('arrived', route.action_id, { poi_id: route.destination_poi_id });
+        if (this.effects) this.effects.routeChanged(null, 'arrived');
+        this._changed('route');
+      }
+      return;
+    }
+    // The autopilot was placed afresh (taken over and handed back, a reset):
+    // hand it the route again, at most once a second.
+    const t = svcNowMs();
+    if (t - (this._netDriveT || 0) > NET_ROUTE_MS && this.net.autopilot()) {
+      let following = false;
+      try {
+        const o = window.WorldRoads.open();
+        following = !!(o && o.drive && o.drive.route && !o.drive.route.done);
+      } catch (_e) {}
+      if (!following) this._netDrive();
+      else this._netDriveT = t;
+    }
+  }
+
   // ================================================================ views
 
   publicState() {
@@ -3615,7 +4117,7 @@ class ContentService {
       phase: this.phase,
       error: this.error,
       pack: this.pack ? { pack_id: this.pack.pack_id, pack_version: this.pack.pack_version, content_hash: this.pack.content_hash, locale: this.pack.locale } : null,
-      map: this.mapEntry ? { map_id: this.mapEntry.map_id, map_version: this.mapEntry.map_version, verifying: this.mapVerifying } : null,
+      map: this.mapEntry ? { map_id: this.mapEntry.map_id, map_version: this.mapEntry.map_version, kind: this.mapEntry.kind || 'road', verifying: this.mapVerifying } : null,
       t: this.t(),
       local_time: this.phase === 'ready' ? this.localTime() : null,
       active_call: this.vstate.active_call ? Object.assign({}, this.vstate.active_call) : null,
@@ -3952,6 +4454,9 @@ __def("src/content/PoiSigns.js", function (__exports, __req) {
 const { RoadGraph } = __req("src/content/RoadGraph.js");
 
 const SIGN_RANGE_M = 3000; // = default search_poi radius (THRESHOLDS.defaultRadiusM)
+// On an open world signs stand within this distance of the car as the crow flies
+// (network distances there need a search; the radius covers the same POIs).
+const SIGN_NET_RANGE_M = SIGN_RANGE_M;
 const SIGN_UPDATE_MS = 400;
 const SIGN_W = 4.2;
 const SIGN_H = 2.1;
@@ -4181,8 +4686,11 @@ class PoiSigns {
     if (!this._three) this._three = signThree(h.THREE, parent);
     const T = this._three;
     if (!T.Mat || !T.Plane || !T.Mesh || !T.Group) throw new Error('PoiSigns: THREE classes not found');
-    const i = RoadGraph.indexOf(poi.location.road_node_id);
-    const node = this.svc.road.node(i);
+    // On an open world the sign faces its street at its place (NetPlaces), not a road node.
+    const net = this.svc.net;
+    const place = net ? net.place(poi.location.road_node_id) : null;
+    const i = net ? null : RoadGraph.indexOf(poi.location.road_node_id);
+    const node = net ? null : this.svc.road.node(i);
     const x = poi.location.x;
     const z = poi.location.y;
     const ground = this._ground(x, z, node ? node.z : 0);
@@ -4214,13 +4722,41 @@ class PoiSigns {
     group.add(back);
     // Face approaching traffic: board normal (+Z local) points back along the
     // road tangent, turned 25° toward the carriageway so it reads from the lane.
-    const a = node ? node.a : 0;
-    const side = node ? Math.sign((x - node.x) * -node.nx + (z - node.y) * -node.nz) || 1 : 1;
-    const yaw = Math.atan2(-Math.cos(a), -Math.sin(a)) + side * 0.44;
+    let yaw;
+    if (place) {
+      // The street's direction at the place is (sin h, cos h); a car on the
+      // sign's side drives along it with the sign on its right in right-hand
+      // traffic, so the board faces back along the direction of the traffic
+      // on its side (the opposite one on its left), turned 25° toward the street.
+      const tx = Math.sin(place.heading);
+      const tz = Math.cos(place.heading);
+      const rightOf = (x - place.x) * -tz + (z - place.y) * tx > 0;
+      const hand = this._hand();
+      const dir = (rightOf ? 1 : -1) * (hand < 0 ? 1 : -1);
+      const fx = -tx * dir;
+      const fz = -tz * dir;
+      // Toward the street: the street lies on the board's side opposite its offset.
+      const turn = (rightOf ? -1 : 1) * dir * 0.44;
+      yaw = Math.atan2(fx, fz) + turn;
+    } else {
+      const a = node ? node.a : 0;
+      const side = node ? Math.sign((x - node.x) * -node.nx + (z - node.y) * -node.nz) || 1 : 1;
+      yaw = Math.atan2(-Math.cos(a), -Math.sin(a)) + side * 0.44;
+    }
     group.rotation.y = yaw;
     group.position.set(x, ground, z);
     parent.add(group);
-    return { group, pos: { x, y: z, ground }, dispose: [tex, faceMat, postMat, boardGeo, postGeo], node: i };
+    return { group, pos: { x, y: z, ground }, dispose: [tex, faceMat, postMat, boardGeo, postGeo], node: i, place: place ? place.id : null };
+  }
+
+  /** Traffic hand of the open world: -1 right-hand, 1 left-hand. */
+  _hand() {
+    try {
+      const wr = typeof window !== 'undefined' ? window.WorldRoads : null;
+      return wr && wr._hand ? wr._hand() : -1;
+    } catch (_e) {
+      return -1;
+    }
   }
 
   _dispose(rec) {
@@ -4242,6 +4778,10 @@ class PoiSigns {
     // No signs while the road under the session regenerates (rebuilt once it is verified again).
     if (!svc.active || !this.enabled || svc.mapVerifying) {
       if (this.signs.size) this.clear();
+      return;
+    }
+    if (svc.net) {
+      this._updateNet(svc);
       return;
     }
     const v = svc.road.vehiclePosition();
@@ -4269,12 +4809,39 @@ class PoiSigns {
     }
   }
 
+  /** Signs on an open world: those within SIGN_NET_RANGE_M of the car, as the crow flies. */
+  _updateNet(svc) {
+    const ego = this.h.ego;
+    if (!ego || !ego.position) return;
+    const cx = ego.position.x;
+    const cz = ego.position.z;
+    try {
+      const keep = new Set();
+      for (const poi of svc.resolver.allPois()) {
+        const loc = poi.location;
+        if (!loc || !(Math.hypot(loc.x - cx, loc.y - cz) <= SIGN_NET_RANGE_M)) continue;
+        if (!svc.net.place(loc.road_node_id)) continue;
+        keep.add(poi.id);
+        if (!this.signs.has(poi.id)) this.signs.set(poi.id, this._build(poi));
+      }
+      for (const [id, rec] of this.signs) {
+        if (!keep.has(id)) {
+          this._dispose(rec);
+          this.signs.delete(id);
+        }
+      }
+    } catch (e) {
+      this.disabled = true;
+      console.error('PoiSigns disabled:', e);
+    }
+  }
+
   /** Currently built signs (for the world-consistency acceptance check). */
   state() {
     const out = [];
     for (const [id, rec] of this.signs) {
       if (!rec) continue;
-      out.push({ poi_id: id, x: Math.round(rec.pos.x * 100) / 100, y: Math.round(rec.pos.y * 100) / 100, road_node_id: RoadGraph.idOf(rec.node), visible: !!rec.group.parent });
+      out.push({ poi_id: id, x: Math.round(rec.pos.x * 100) / 100, y: Math.round(rec.pos.y * 100) / 100, road_node_id: rec.place || RoadGraph.idOf(rec.node), visible: !!rec.group.parent });
     }
     return out;
   }
@@ -4398,7 +4965,17 @@ const VehicleContent = {
 
   // ---------------------------------------------------------------- map
   map: {
-    list: () => CONTENT_MAPS.map((m) => ({ map_id: m.map_id, map_version: m.map_version, label: m.label, scene: Object.assign({}, m.scene), pinned: m.fingerprint.points.length > 0 })),
+    list: () => CONTENT_MAPS.map((m) => ({
+      map_id: m.map_id,
+      map_version: m.map_version,
+      label: m.label,
+      kind: m.kind || 'road',
+      world: m.world || 'rural',
+      hand: m.hand || 'left',
+      scene: Object.assign({}, m.scene),
+      pins: m.pins ? Object.assign({}, m.pins) : null,
+      pinned: m.fingerprint.points.length > 0 || m.kind === 'open',
+    })),
     info: () => {
       const h = contentService.h;
       const road = contentService.road;
@@ -4410,7 +4987,17 @@ const VehicleContent = {
       };
     },
     check: (mapId, mapVersion) => checkLiveMap(findContentMap(mapId, mapVersion), contentService.h, contentService.road),
-    position: () => contentService.road.vehiclePosition(),
+    position: () => {
+      // An open world: the place under the car (`<edge id>@<metres>`), not a node of the dummy road.
+      try {
+        const wr = typeof window !== 'undefined' ? window.WorldRoads : null;
+        if (wr && wr._open && wr._open()) {
+          const r = wr.openCarPlace();
+          return r && r.ok ? r.value : null;
+        }
+      } catch (_e) {}
+      return contentService.road.vehiclePosition();
+    },
     /** Road graph JSON as recorded so far (+ fingerprint to pin in maps.js). */
     exportGraph: (meta) => {
       const road = contentService.road;
@@ -4422,19 +5009,28 @@ const VehicleContent = {
       const idx = [0, 50, 100, 200, 300, 500, 750, 900].filter((i) => i >= road.minI && i <= (road.liveMaxI == null ? -1 : road.liveMaxI));
       return vcOk({ graph, fingerprint: road.fingerprint(idx) });
     },
-    /** Stage a registry map's scene config (static; the sim reloads to apply). */
+    /** Stage a registry map's world and scene config (static; the sim reloads to apply). */
     apply: (mapId, mapVersion) => {
       const m = findContentMap(mapId, mapVersion);
       if (!m) return vcErr('unknown_map', `No map ${mapId} ${mapVersion || ''} in this build`);
       const api = typeof window !== 'undefined' ? window.PromptDrive : null;
       if (!api || !api.config) return vcErr('unavailable', 'PromptDrive API not loaded');
-      // config.set takes flat dotted paths and answers per path.
-      const staged = api.config.set({
-        'scene.seed': m.scene.seed,
-        'scene.sceneName': m.scene.sceneName,
-        'scene.topography': m.scene.topography,
-        'scene.startNode': m.scene.startNode,
-      });
+      // A map is pinned on the native road or on one map world: store that
+      // world first, so the start node below lands under its progress key.
+      const wr = typeof window !== 'undefined' ? window.WorldRoads : null;
+      if (wr && wr.set) {
+        const w = wr.set(m.world || 'rural');
+        if (!w.ok) return vcErr(w.code, w.message);
+      } else if (m.world) {
+        return vcErr('unavailable', `Map ${m.map_id} ${m.map_version} runs on world ${m.world}, and WorldRoads is not loaded`);
+      }
+      // config.set takes flat dotted paths and answers per path. A map world
+      // pins no seed or topography: those stay as they are.
+      const fields = {};
+      for (const [path, key] of [['scene.seed', 'seed'], ['scene.sceneName', 'sceneName'], ['scene.topography', 'topography'], ['scene.startNode', 'startNode']]) {
+        if (m.scene[key] != null) fields[path] = m.scene[key];
+      }
+      const staged = api.config.set(fields);
       for (const path in staged || {}) {
         if (staged[path] && staged[path].ok === false) return staged[path];
       }

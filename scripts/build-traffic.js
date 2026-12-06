@@ -11,7 +11,7 @@ const dir = path.join(root, 'src/traffic');
 
 // Dependency order: a file may reference only symbols defined above it
 // (TrafficPanel is optional and referenced lazily by RoadTraffic.js).
-const files = ['config.js', 'TrafficVehicle.js', 'TrafficManager.js', 'TrafficPanel.js', 'RoadTraffic.js'].filter(
+const files = ['config.js', 'TrafficVehicle.js', 'TrafficManager.js', 'NetTrafficManager.js', 'TrafficPanel.js', 'RoadTraffic.js'].filter(
   (f) => fs.existsSync(path.join(dir, f))
 );
 

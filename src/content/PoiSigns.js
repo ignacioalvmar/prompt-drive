@@ -13,6 +13,9 @@
 import { RoadGraph } from './RoadGraph.js';
 
 const SIGN_RANGE_M = 3000; // = default search_poi radius (THRESHOLDS.defaultRadiusM)
+// On an open world signs stand within this distance of the car as the crow flies
+// (network distances there need a search; the radius covers the same POIs).
+const SIGN_NET_RANGE_M = SIGN_RANGE_M;
 const SIGN_UPDATE_MS = 400;
 const SIGN_W = 4.2;
 const SIGN_H = 2.1;
@@ -242,8 +245,11 @@ export class PoiSigns {
     if (!this._three) this._three = signThree(h.THREE, parent);
     const T = this._three;
     if (!T.Mat || !T.Plane || !T.Mesh || !T.Group) throw new Error('PoiSigns: THREE classes not found');
-    const i = RoadGraph.indexOf(poi.location.road_node_id);
-    const node = this.svc.road.node(i);
+    // On an open world the sign faces its street at its place (NetPlaces), not a road node.
+    const net = this.svc.net;
+    const place = net ? net.place(poi.location.road_node_id) : null;
+    const i = net ? null : RoadGraph.indexOf(poi.location.road_node_id);
+    const node = net ? null : this.svc.road.node(i);
     const x = poi.location.x;
     const z = poi.location.y;
     const ground = this._ground(x, z, node ? node.z : 0);
@@ -275,13 +281,41 @@ export class PoiSigns {
     group.add(back);
     // Face approaching traffic: board normal (+Z local) points back along the
     // road tangent, turned 25° toward the carriageway so it reads from the lane.
-    const a = node ? node.a : 0;
-    const side = node ? Math.sign((x - node.x) * -node.nx + (z - node.y) * -node.nz) || 1 : 1;
-    const yaw = Math.atan2(-Math.cos(a), -Math.sin(a)) + side * 0.44;
+    let yaw;
+    if (place) {
+      // The street's direction at the place is (sin h, cos h); a car on the
+      // sign's side drives along it with the sign on its right in right-hand
+      // traffic, so the board faces back along the direction of the traffic
+      // on its side (the opposite one on its left), turned 25° toward the street.
+      const tx = Math.sin(place.heading);
+      const tz = Math.cos(place.heading);
+      const rightOf = (x - place.x) * -tz + (z - place.y) * tx > 0;
+      const hand = this._hand();
+      const dir = (rightOf ? 1 : -1) * (hand < 0 ? 1 : -1);
+      const fx = -tx * dir;
+      const fz = -tz * dir;
+      // Toward the street: the street lies on the board's side opposite its offset.
+      const turn = (rightOf ? -1 : 1) * dir * 0.44;
+      yaw = Math.atan2(fx, fz) + turn;
+    } else {
+      const a = node ? node.a : 0;
+      const side = node ? Math.sign((x - node.x) * -node.nx + (z - node.y) * -node.nz) || 1 : 1;
+      yaw = Math.atan2(-Math.cos(a), -Math.sin(a)) + side * 0.44;
+    }
     group.rotation.y = yaw;
     group.position.set(x, ground, z);
     parent.add(group);
-    return { group, pos: { x, y: z, ground }, dispose: [tex, faceMat, postMat, boardGeo, postGeo], node: i };
+    return { group, pos: { x, y: z, ground }, dispose: [tex, faceMat, postMat, boardGeo, postGeo], node: i, place: place ? place.id : null };
+  }
+
+  /** Traffic hand of the open world: -1 right-hand, 1 left-hand. */
+  _hand() {
+    try {
+      const wr = typeof window !== 'undefined' ? window.WorldRoads : null;
+      return wr && wr._hand ? wr._hand() : -1;
+    } catch (_e) {
+      return -1;
+    }
   }
 
   _dispose(rec) {
@@ -303,6 +337,10 @@ export class PoiSigns {
     // No signs while the road under the session regenerates (rebuilt once it is verified again).
     if (!svc.active || !this.enabled || svc.mapVerifying) {
       if (this.signs.size) this.clear();
+      return;
+    }
+    if (svc.net) {
+      this._updateNet(svc);
       return;
     }
     const v = svc.road.vehiclePosition();
@@ -330,12 +368,39 @@ export class PoiSigns {
     }
   }
 
+  /** Signs on an open world: those within SIGN_NET_RANGE_M of the car, as the crow flies. */
+  _updateNet(svc) {
+    const ego = this.h.ego;
+    if (!ego || !ego.position) return;
+    const cx = ego.position.x;
+    const cz = ego.position.z;
+    try {
+      const keep = new Set();
+      for (const poi of svc.resolver.allPois()) {
+        const loc = poi.location;
+        if (!loc || !(Math.hypot(loc.x - cx, loc.y - cz) <= SIGN_NET_RANGE_M)) continue;
+        if (!svc.net.place(loc.road_node_id)) continue;
+        keep.add(poi.id);
+        if (!this.signs.has(poi.id)) this.signs.set(poi.id, this._build(poi));
+      }
+      for (const [id, rec] of this.signs) {
+        if (!keep.has(id)) {
+          this._dispose(rec);
+          this.signs.delete(id);
+        }
+      }
+    } catch (e) {
+      this.disabled = true;
+      console.error('PoiSigns disabled:', e);
+    }
+  }
+
   /** Currently built signs (for the world-consistency acceptance check). */
   state() {
     const out = [];
     for (const [id, rec] of this.signs) {
       if (!rec) continue;
-      out.push({ poi_id: id, x: Math.round(rec.pos.x * 100) / 100, y: Math.round(rec.pos.y * 100) / 100, road_node_id: RoadGraph.idOf(rec.node), visible: !!rec.group.parent });
+      out.push({ poi_id: id, x: Math.round(rec.pos.x * 100) / 100, y: Math.round(rec.pos.y * 100) / 100, road_node_id: rec.place || RoadGraph.idOf(rec.node), visible: !!rec.group.parent });
     }
     return out;
   }

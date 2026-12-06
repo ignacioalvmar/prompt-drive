@@ -4,6 +4,9 @@
  */
 const fs = require('fs');
 const path = require('path');
+// Every patch below goes through replaceOnce, which fails the build when its
+// anchor is missing or matches more than once (scripts/lib/replace-once.js).
+const { replaceOnce } = require('./lib/replace-once');
 
 const root = path.join(__dirname, '..');
 const sourcePath = path.join(root, 'src-extracted/deobfuscated.js');
@@ -13,13 +16,6 @@ const outPath = path.join(root, 'static/js/main.ca6b3355.chunk.js');
 // `\n`, so a CRLF checkout (e.g. Windows with core.autocrlf=true) would
 // otherwise fail to match every multi-line anchor.
 let src = fs.readFileSync(sourcePath, 'utf8').replace(/\r\n/g, '\n');
-
-function replaceOnce(haystack, needle, replacement, label) {
-  if (!haystack.includes(needle)) {
-    throw new Error(`Patch failed: could not find anchor for "${label}"`);
-  }
-  return haystack.replace(needle, replacement);
-}
 
 // --- Patch: throttleDisplay in VehicleController constructor ---
 src = replaceOnce(
@@ -291,17 +287,32 @@ src = replaceOnce(
           // s: sign, w: interpolated road width, ... } (see deobfuscated ~3209).
           let _moff = NaN;
           let _mhalf = null;
-          if (si.vehicleNode) {
+          if (WR_openC()) {
+            // Open world (WP20): the street under the car, from the facade.
+            const _ol = WR_openLane();
+            if (_ol) {
+              _moff = _ol.off;
+              _mhalf = _ol.half;
+            }
+          } else if (si.vehicleNode) {
             const _mp = ii(Ae.position.x, Ae.position.z, si.vehicleNode, true);
             if (_mp) {
-              // Lane position relative to the EGO LANE CENTER. With multi-lane
-              // roads the engine publishes the resolved lane geometry on
-              // window.LaneRoads._resolved; use it when present and non-default.
-              let _geom = null;
-              try { _geom = (typeof window !== "undefined" && window.LaneRoads) ? window.LaneRoads._resolved : null; } catch (_g) { _geom = null; }
-              if (_geom && !_geom.isDefault) {
-                _moff = (_mp.d * _mp.s) - _geom.egoCenterSigned; // signed deviation from ego-lane center
-                _mhalf = _geom.laneWidth / 2; // lane half-width (center to boundary)
+              // Lane position relative to the EGO LANE CENTER, from the lane
+              // stamps of the road under the car, so a lane change tapering in,
+              // or a guided world's stamps, apply exactly where the road
+              // changes. _mp.n is the node behind the car and _mp.t the
+              // fraction to the next one; the lane fields are interpolated
+              // along that segment like the half-width _mp.w, so the lane
+              // centre moves smoothly through a taper.
+              const _ln = _mp.n;
+              if (_ln && _ln.laneIsDefault === false && _ln.laneEgoRatio != null && _ln.laneWidth > 0) {
+                const _lx = _ln.next && _ln.next.laneIsDefault === false && _ln.next.laneEgoRatio != null && _ln.next.laneWidth > 0 ? _ln.next : _ln;
+                const _lt = _mp.t || 0;
+                const _ler = _ln.laneEgoRatio + (_lx.laneEgoRatio - _ln.laneEgoRatio) * _lt;
+                // The stamp measures toward the ego's side (the driver's left
+                // in left-hand traffic); d * s is + to the left.
+                _moff = (_mp.d * _mp.s) - WR_hand() * _ler * _mp.w; // signed deviation from ego-lane center
+                _mhalf = (_ln.laneWidth + (_lx.laneWidth - _ln.laneWidth) * _lt) / 2; // lane half-width (center to boundary)
               } else {
                 // Default single carriageway: original behaviour. The engine
                 // treats |rawProx| = 0.5 as the nominal driving line, so the
@@ -325,7 +336,8 @@ src = replaceOnce(
             lateralOffset: _moff,
             laneHalfL: _mhalf,
             laneHalfR: _mhalf,
-            nodeIndex: si.vehicleIndex,
+            // An open world has no road nodes (the dummy road stands still).
+            nodeIndex: WR_openC() ? null : si.vehicleIndex,
             onRoad: Ae.onRoad,
             collided: this.didCollide,
             vehicle: Fe.value.type,
@@ -1355,21 +1367,23 @@ src = replaceOnce(
 // --- Patch: per-vehicle autopilot bend speed. The bend target was a fixed
 // 15 m/s blended toward topSpeed·k on straights — above a slow vehicle's top
 // speed, so it would corner faster than it cruises. `metrics.bendSpeed`
-// (default 15, i.e. unchanged for Roadster/Truck) caps it. ---
+// (default 15, i.e. unchanged for Roadster/Truck) caps it. The straight-road
+// speed goes through WR_cruiseTop: a guided world's speed limit (a highway at
+// 130 km/h) raises it; elsewhere it is unchanged. ---
 src = replaceOnce(
   src,
   `      if (Fe.value.autodriveSide == 0) {
         this.lookahead = 15 + this.bendinessVal * (Ae.metrics.topSpeed * 0.8 - 15);`,
   `      const pdBend = Ae.metrics.bendSpeed || 15;
       if (Fe.value.autodriveSide == 0) {
-        this.lookahead = pdBend + this.bendinessVal * (Ae.metrics.topSpeed * 0.8 - pdBend);`,
+        this.lookahead = pdBend + this.bendinessVal * (WR_cruiseTop(Ae.metrics.topSpeed * 0.8, si.vehicleNode, Ae.metrics.topSpeed) - pdBend);`,
   'autopilot bend speed (centre)',
 );
 
 src = replaceOnce(
   src,
   `        this.lookahead = 15 + this.bendinessVal * (Ae.metrics.topSpeed * 0.6 - 15);`,
-  `        this.lookahead = pdBend + this.bendinessVal * (Ae.metrics.topSpeed * 0.6 - pdBend);`,
+  `        this.lookahead = pdBend + this.bendinessVal * (WR_cruiseTop(Ae.metrics.topSpeed * 0.6, si.vehicleNode, Ae.metrics.topSpeed) - pdBend);`,
   'autopilot bend speed (lane)',
 );
 
@@ -1391,6 +1405,1574 @@ src = replaceOnce(
         }
       });`,
   'driverless autopilot on load',
+);
+
+// ---------------------------------------------------------------------------
+// Off-world (Planet) scene removed. Its meshes and textures (marsrock.obj,
+// marsmarker.obj, marsbarrier.obj, earthrise.webp, mars_*/venus_*/moon_*
+// textures, road_offworld.webp, ...) were never shipped in static/media/, so
+// its asset loader waits forever and the engine shows "Critical Error"
+// (LOAD ERROR: Stuck at progress scene). The choice is saved, and the error
+// screen's reload only changes the seed, so every later load failed too.
+// Hills is the only scene: the menu no longer offers Off-world, a stored
+// Planet falls back to Hills on load, and a live switch to Planet is refused.
+// Map selection is redone by the worlds plan (worlds-plan.md WP7).
+// ---------------------------------------------------------------------------
+
+// --- Patch: the scene menu offers Hills only. ---
+src = replaceOnce(
+  src,
+  `            options: ["HILLS", "OFF-WORLD"],
+            bgs: [Ap, yp],`,
+  `            options: ["HILLS"],
+            bgs: [Ap],`,
+  'scene menu without Off-world',
+);
+
+// --- Patch: a stored Planet scene loads as Hills (and is saved as Hills), so a
+// browser stuck in the Off-world crash loop recovers on its next load. ---
+src = replaceOnce(
+  src,
+  `          if (!(e in yh)) {
+            console.warn("Loaded unrecognsied scene name " + e + ", restoring default");`,
+  `          if (e === "Planet") {
+            console.warn("SceneConfig: the Off-world (Planet) scene is unavailable (its assets are not shipped); loading Hills");
+            e = Ch.sceneName;
+          } else if (!(e in yh)) {
+            console.warn("Loaded unrecognsied scene name " + e + ", restoring default");`,
+  'stored Planet scene loads as Hills',
+);
+
+// --- Patch: refuse a live switch to Planet from any other path. ---
+src = replaceOnce(
+  src,
+  `    set(e, t, i = false) {
+      if (i || !d.value) {
+        if (e == "verticalFov") {`,
+  `    set(e, t, i = false) {
+      if (e == "sceneName" && t === "Planet") {
+        console.warn("SceneConfig: the Off-world (Planet) scene is unavailable (its assets are not shipped); staying on " + this.value.sceneName);
+        return;
+      }
+      if (i || !d.value) {
+        if (e == "verticalFov") {`,
+  'refuse a switch to Planet',
+);
+
+// ---------------------------------------------------------------------------
+// Live seed change. The scene menu's "apply changes" stores the new seed (Ve)
+// and then sets jh "seed", whose listener records the seed for analytics
+// before it regenerates the road. The analytics profile is only filled by
+// loadPlayerProfile(), which nothing calls in this build (there is no
+// analytics socket), so playerProfile stays {} and recordSeed threw on
+// `seeds.includes`: the road was never regenerated, and the new seed showed
+// only on the next load (worlds-plan.md Appendix L.5, L.7).
+// ---------------------------------------------------------------------------
+
+// --- Patch: record a seed only when the analytics profile has a seed list. ---
+src = replaceOnce(
+  src,
+  `    recordSeed(e) {
+      if (!this.playerProfile.seeds.includes(e)) {
+        this.playerProfile.seeds.push(e);
+      }
+    }`,
+  `    recordSeed(e) {
+      const pdSeeds = this.playerProfile && this.playerProfile.seeds;
+      if (Array.isArray(pdSeeds) && !pdSeeds.includes(e)) {
+        pdSeeds.push(e);
+      }
+    }`,
+  'recordSeed without an analytics profile',
+);
+
+// ---------------------------------------------------------------------------
+// Guided worlds (window.WorldRoads, src/world/ -> static/js/world.js).
+// See worlds-plan.md §4.3. The engine keeps its single linked-list road; when
+// a world is active the midline generator takes its steering scalar from
+// WorldRoads instead of the heightmap feelers. With no world active every
+// patch below is a no-op, so pinned map geometry is unchanged.
+// ---------------------------------------------------------------------------
+
+// --- Patch: WorldRoads helpers, shared by the seams below. Every helper is
+// guarded so a missing or throwing facade can never break generation. ---
+src = replaceOnce(
+  src,
+  `  const laneNextWidth = prevW => {`,
+  `  const WR_get = () => {
+    try {
+      return typeof window !== "undefined" && window.WorldRoads ? window.WorldRoads : null;
+    } catch (wrErr) {
+      return null;
+    }
+  };
+  // True when a guided world drives the midline. Constant for a session.
+  const WR_on = () => {
+    try {
+      const wr = WR_get();
+      return !!(wr && wr._on && wr._on());
+    } catch (wrErr) {
+      return false;
+    }
+  };
+  // Steer that creates node k + 1. Non-finite values fall back to straight so
+  // a bad table can never produce a NaN node (which stalls the whole world).
+  // The first bad steer is logged; the facade counts all of them.
+  let WR_steerWarned = false;
+  const WR_badSteer = (k, detail) => {
+    if (!WR_steerWarned) {
+      WR_steerWarned = true;
+      console.warn("WorldRoads: non-finite steer for node " + (k + 1) + " (" + detail + "); continuing straight");
+    }
+    try {
+      const wr = WR_get();
+      if (wr && wr._engineSteerError) wr._engineSteerError(k, detail);
+    } catch (wrErr) {}
+  };
+  const WR_steer = k => {
+    let v;
+    try {
+      v = WR_get()._steer(k);
+    } catch (wrErr) {
+      WR_badSteer(k, wrErr && wrErr.message ? wrErr.message : wrErr);
+      return 0;
+    }
+    if (typeof v === "number" && isFinite(v)) return Math.max(-2.5, Math.min(2.5, v));
+    WR_badSteer(k, v);
+    return 0;
+  };
+  // Saved-progress key suffix (seam S6). Empty for the native rural road, so
+  // native keys are unchanged; a guided world never resumes a rural drive.
+  const WR_suffix = () => {
+    try {
+      const wr = WR_get();
+      const s = wr && wr._on && wr._on() && wr._suffix ? wr._suffix() : "";
+      return typeof s === "string" ? s : "";
+    } catch (wrErr) {
+      return "";
+    }
+  };
+  // Per-frame follow-up (seam S7), beside trafficTick. Attaches lazily once the
+  // car sits on a node, like RoadTraffic.
+  let WR_attached = false;
+  const WR_tick = dt => {
+    if (!WR_on()) return;
+    try {
+      const wr = WR_get();
+      if (!WR_attached) {
+        if (!si || !si.vehicleNode) return;
+        WR_attached = true;
+        if (wr._engineAttach) wr._engineAttach({ roadState: si, ego: Ae, sceneConfig: jh, THREE: r, world: zl });
+      }
+      if (wr._engineUpdate) wr._engineUpdate(dt);
+    } catch (wrErr) {}
+  };
+  // Map worlds (WP15) fetch and check their corridor before the road exists:
+  // true holds the engine's generate(), which the facade calls again once
+  // the corridor checks out, or never when it fails (the facade then shows a
+  // blocking overlay). False, at once, on the rural road and every other
+  // world.
+  const WR_defer = run => {
+    if (!WR_on()) return false;
+    try {
+      const wr = WR_get();
+      return !!(wr._defer && wr._defer(run));
+    } catch (wrErr) {
+      return false;
+    }
+  };
+  // The engine is rebuilding the road (seam S7).
+  const WR_reset = () => {
+    if (!WR_on()) return;
+    WR_attached = false;
+    try {
+      const wr = WR_get();
+      if (wr._engineReset) wr._engineReset();
+    } catch (wrErr) {}
+  };
+  // The midline starts a road from this seed (every load, every retry and
+  // every live regeneration), before its first steer. A synthetic world lays
+  // its road out from it; a suburban world plans its houses from a little
+  // behind the car's start node (initial) on.
+  const WR_begin = (seed, initial) => {
+    if (!WR_on()) return;
+    try {
+      const wr = WR_get();
+      if (wr._engineBegin) wr._engineBegin({ seed: seed, initial: initial });
+    } catch (wrErr) {}
+  };
+  // Pose { x, z, a } of node 0, or null to keep the engine's own origin.
+  const WR_pose0 = () => {
+    try {
+      const wr = WR_get();
+      const p = wr && wr._on && wr._on() && wr._pose0 ? wr._pose0() : null;
+      return p && isFinite(p.x) && isFinite(p.z) && isFinite(p.a) ? p : null;
+    } catch (wrErr) {
+      return null;
+    }
+  };
+  // Terrain profile (seam S4): { heightmap, roadWidth, smoothWindow } that
+  // replaces the topography's entry, or the entry itself when no world is
+  // active or the profile is incomplete (a NaN height would bury the road).
+  const WR_terrain = topo => {
+    if (!WR_on()) return topo;
+    try {
+      const wr = WR_get();
+      const t = wr._terrain ? wr._terrain() : null;
+      const h = t && t.heightmap;
+      if (h && isFinite(h.heightScale) && isFinite(h.heightOffset) && Array.isArray(h.resolutions) && h.resolutions.length > 0 && isFinite(t.roadWidth) && t.roadWidth > 0 && Number.isInteger(t.smoothWindow) && t.smoothWindow > 0) {
+        return t;
+      }
+      if (t) console.warn("WorldRoads: incomplete terrain profile; keeping the topography's terrain");
+    } catch (wrErr) {}
+    return topo;
+  };
+  // Water carved into a map world's terrain (WP23, worlds-plan AA.6): the
+  // heightmap answers its height less WorldRoads._carve(x, z) to the
+  // terrain's own calls, which pass two arguments. The road's midline calls
+  // pass a third (midlineDepth), so the road, the feelers and the car's start
+  // keep their height. Only a world that says it may carve (a map world) is
+  // wrapped; the carve itself is 0 until its map has loaded.
+  const WR_carve = hm => {
+    if (!WR_on() || !hm) return;
+    try {
+      const wr = WR_get();
+      if (!(wr._carveOn && wr._carveOn() === true && typeof wr._carve === "function")) return;
+      const carve = wr._carve;
+      const depth = (x, z) => {
+        try {
+          const d = carve(x, z);
+          return d > 0 ? d : 0;
+        } catch (wrErr) {
+          return 0;
+        }
+      };
+      const getXZ = hm.getXZ;
+      const getXZLayer = hm.getXZLayer;
+      hm.getXZ = function (e, t, i) {
+        const h = getXZ.call(this, e, t, i);
+        return arguments.length >= 3 ? h : h - depth(e, t);
+      };
+      hm.getXZLayer = function (e, t, i) {
+        return getXZLayer.call(this, e, t, i) - depth(e, t);
+      };
+    } catch (wrErr) {}
+  };
+  // Lane stamps (seam S3). True when the world stamps every node's lanes
+  // itself, so a LaneRoads change must leave the road alone. Constant for a
+  // session.
+  const WR_lanes = () => {
+    if (!WR_on()) return false;
+    try {
+      const wr = WR_get();
+      return !!(wr._lanes && wr._lanes());
+    } catch (wrErr) {
+      return false;
+    }
+  };
+  // Cached WR_on() for hot paths (terrain vertices, walls). Constant for a page.
+  let WR_onCache = null;
+  const WR_onC = () => (WR_onCache === null ? (WR_onCache = WR_on()) : WR_onCache);
+  // Traffic hand (worlds-plan WP11): 1 left-hand traffic (the engine's own,
+  // always on the rural road), -1 right-hand. Lane stamps measure positions
+  // toward the ego's side of the road; the sites that turn them into the node
+  // normal's direction (autopilot line, lane markings, warning signs, metrics)
+  // multiply by this. Constant for a page.
+  let WR_handCache = 0;
+  const WR_hand = () => {
+    if (WR_handCache === 0) {
+      let h = 1;
+      try {
+        const wr = WR_get();
+        if (WR_onC() && wr._hand && wr._hand() === -1) h = -1;
+      } catch (wrErr) {}
+      WR_handCache = h;
+    }
+    return WR_handCache;
+  };
+  // Warning signs stand on the near side of the road (the driver's left in
+  // left-hand traffic): in right-hand traffic, mirror the spot the engine
+  // chose across the node's centre point.
+  const WR_mirrorSign = (pos, node) => {
+    if (WR_hand() !== -1 || !pos || !node || !node.p) return;
+    pos.x = 2 * node.p.x - pos.x;
+    pos.z = 2 * node.p.z - pos.z;
+  };
+  // Decoration (seam S5): true when the world has a decoration table, so the
+  // gates below run. Constant for a page; false on the rural road.
+  let WR_decoCache = null;
+  const WR_decoC = () => {
+    if (WR_decoCache === null) {
+      WR_decoCache = false;
+      if (WR_onC()) {
+        try {
+          const wr = WR_get();
+          WR_decoCache = !!(wr._deco && wr._deco());
+        } catch (wrErr) {}
+      }
+    }
+    return WR_decoCache;
+  };
+  // Replace the LaneRoads stamp of a new node with the world's stamp for its
+  // index: the lane fields, the half-width w (computed as laneRestampAhead
+  // does) and the speed limit vmax in m/s. A missing or unusable stamp keeps
+  // the LaneRoads stamp, so a bad table never leaves a node without a width.
+  // Then the node's decoration (seam S5), which needs the final width.
+  let WR_stampWarned = false;
+  const WR_stampLanes = (wr, node) => {
+    const s = wr._stamp ? wr._stamp(node.i) : null;
+    if (!s) return;
+    if (!(isFinite(s.laneTotal) && s.laneTotal >= 1 && isFinite(s.laneWidth) && s.laneWidth > 0 && isFinite(s.laneDivRatio) && isFinite(s.laneEgoRatio))) {
+      if (!WR_stampWarned) {
+        WR_stampWarned = true;
+        console.warn("WorldRoads: unusable lane stamp for node " + node.i + "; keeping the LaneRoads lanes");
+      }
+      return;
+    }
+    node.laneTotal = s.laneTotal;
+    node.laneDivRatio = s.laneDivRatio;
+    node.laneEgoRatio = s.laneEgoRatio;
+    node.laneWidth = s.laneWidth;
+    node.laneIsDefault = false;
+    node.w = node.laneTotal * node.laneWidth / 2;
+    if (typeof s.vmax === "number" && isFinite(s.vmax) && s.vmax > 0) node.vmax = s.vmax;
+  };
+  const WR_stamp = node => {
+    if (!WR_on()) return;
+    try {
+      WR_stampLanes(WR_get(), node);
+    } catch (wrErr) {}
+    try {
+      // A map world's bridge over water (WP23): the engine's bridge (deck
+      // sides, supports, no roadside signs) over ground the terrain does
+      // not hold at road level (wrDeck, patch "WorldRoads bridge deck").
+      const wr = WR_get();
+      if (wr._bridge && wr._bridge(node) === true) {
+        node.bridge = true;
+        node.wrDeck = true;
+      }
+    } catch (wrErr) {}
+    if (!WR_decoC()) return;
+    try {
+      // A shared frozen profile, or null where the engine decorates as usual.
+      node.wrDeco = WR_get()._decoNode(node) || null;
+    } catch (wrErr) {
+      node.wrDeco = null;
+    }
+    try {
+      // Flat ground beyond the verge under the street kit's pavement (WP8)
+      // or the highway kit's cross-section (WP10).
+      const ap = WR_get()._apron ? WR_get()._apron(node.i, node.w) : 0;
+      node.wrApron = typeof ap === "number" && isFinite(ap) && ap > 0 ? Math.min(ap, 20) : 0;
+    } catch (wrErr) {
+      node.wrApron = 0;
+    }
+    try {
+      // The highway kit's guardrail (driver's left) and median barrier
+      // (right) stop the car as the engine's own walls do (WP10). Set before
+      // the engine's wall generators run, which then leave the node alone.
+      const wl = WR_get()._walls ? WR_get()._walls(node.i, node.w) : null;
+      if (wl) {
+        if (typeof wl.left === "number" && isFinite(wl.left) && wl.left > node.w) node.lWallDist = wl.left;
+        if (typeof wl.right === "number" && isFinite(wl.right) && wl.right > node.w) node.rWallDist = wl.right;
+      }
+    } catch (wrErr) {}
+  };
+  // Apron (WP8) at a road projection l (node l.n, fraction l.t to the next
+  // node): metres added to the flat strip of the terrain. 0 on the rural road.
+  const WR_apron = l => {
+    if (!WR_decoC()) return 0;
+    const a = l.n;
+    const b = a && a.next;
+    const wa = a && a.wrApron > 0 ? a.wrApron : 0;
+    const wb = b && b.wrApron > 0 ? b.wrApron : 0;
+    return wa === wb ? wa : wa + l.t * (wb - wa);
+  };
+  // --- Decoration gates (seam S5). Each returns the native answer on the
+  // rural road and in a world without a decoration table. ---
+  // Road walls, fences, guardrails, caps and end markers allowed at a node.
+  const WR_wallsAt = node => !(WR_decoC() && node && node.wrDeco && node.wrDeco.walls === false);
+  // Vegetation edgeDist metres outside the carriageway of the segment that
+  // starts at node: 0 none, 1 grass only, 3 grass and trees.
+  const WR_vegLevel = (node, edgeDist) => {
+    const d = node && node.wrDeco;
+    if (!d) return 3;
+    return edgeDist < d.grass ? 0 : edgeDist < d.trees ? 1 : 3;
+  };
+  // Edge distance of world (x, z) for a decoration gate. edgeDist is the
+  // engine's (ii: from the segment whose node normal lines bracket the
+  // point). Inside a tight turn those lines cross a few metres from the road,
+  // and past the crossing the bracketing segment need not be the nearest, so
+  // ii can overstate the distance (by about a metre 12 m inside an 80° turn in
+  // two nodes). The chords of the two segments either side are checked too; a
+  // chord lies inside the curve, so this only ever makes a gate stricter.
+  const WR_edgeNear = (node, edgeDist, x, z) => {
+    let e = edgeDist;
+    let a = node;
+    for (let k = 0; k < 2 && a.prev; k++) a = a.prev;
+    for (let k = 0; k < 5 && a && a.next; k++, a = a.next) {
+      const b = a.next;
+      const dx = b.p.x - a.p.x;
+      const dz = b.p.z - a.p.z;
+      const len2 = dx * dx + dz * dz;
+      if (!(len2 > 0)) continue;
+      let u = ((x - a.p.x) * dx + (z - a.p.z) * dz) / len2;
+      u = u < 0 ? 0 : u > 1 ? 1 : u;
+      const d = Math.hypot(a.p.x + u * dx - x, a.p.z + u * dz - z) - (a.w + u * (b.w - a.w));
+      if (d < e) e = d;
+    }
+    return e;
+  };
+  // Record the vegetation level of near-terrain vertex t (row * res1 + col,
+  // as heights and treeMask; at world x, z) on its cell, for the grass
+  // placer. A grass blade or bush lands up to half a metre from its vertex on
+  // each axis (Ao), so the vertex must be that much farther out for the blade
+  // to stay outside the grass band, and a vertex that close to a zone line
+  // (the normal line of the node where a zone starts) takes the stricter zone.
+  const WR_GRASS_JITTER = Math.SQRT1_2;
+  const WR_ahead = (node, x, z) => node.n.z * (x - node.p.x) - node.n.x * (z - node.p.z);
+  const WR_vegOf = (d, edge) => (!d ? 3 : d.grass > 0 && edge < d.grass + WR_GRASS_JITTER ? 0 : edge < d.trees ? 1 : 3);
+  // A suburban world's cul-de-sacs (WP18): paving at world (x, z), within a
+  // blade's reach, where no grass grows. The facade says once whether its
+  // world has any (_paves); the others never pay for the call.
+  let WR_pavedFn;
+  const WR_pavedAt = (x, z) => {
+    if (WR_pavedFn === undefined) {
+      try {
+        const w = WR_get();
+        WR_pavedFn = w && typeof w._pavedAt === "function" && typeof w._paves === "function" && w._paves() === true ? w._pavedAt : null;
+      } catch (wrErr) {
+        WR_pavedFn = null;
+      }
+    }
+    if (!WR_pavedFn) return false;
+    try {
+      return WR_pavedFn(x, z) === true;
+    } catch (wrErr) {
+      return false;
+    }
+  };
+  const WR_vegNear = (cell, t, node, edgeDist, x, z) => {
+    const size = cell.res1 * cell.res1;
+    if (!cell.wrVeg || cell.wrVeg.length !== size) cell.wrVeg = new Uint8Array(size);
+    if (!node) {
+      cell.wrVeg[t] = 3;
+      return;
+    }
+    const d = node.wrDeco;
+    const dPrev = node.prev ? node.prev.wrDeco : d;
+    const dNext = node.next ? node.next.wrDeco : d;
+    if (!d && !dPrev && !dNext) {
+      cell.wrVeg[t] = 3;
+      return;
+    }
+    const edge = WR_edgeNear(node, edgeDist, x, z);
+    let level = WR_vegOf(d, edge);
+    if (dPrev !== d && WR_ahead(node, x, z) < WR_GRASS_JITTER) level = Math.min(level, WR_vegOf(dPrev, edge));
+    if (dNext !== d && WR_ahead(node.next, x, z) > -WR_GRASS_JITTER) level = Math.min(level, WR_vegOf(dNext, edge));
+    if (level > 0 && WR_pavedAt(x, z)) level = 0;
+    cell.wrVeg[t] = level;
+  };
+  // A map world's building stands at world (x, z) (WP16): no tree there.
+  const WR_builtAt = (x, z) => {
+    try {
+      const w = WR_get();
+      return !!w && typeof w._builtAt === "function" && w._builtAt(x, z) === true;
+    } catch (wrErr) {
+      return false;
+    }
+  };
+  // A near tree at world (x, z), edgeDist outside the carriageway by ii.
+  const WR_nearTreeOk = (node, edgeDist, x, z) => (!(node && node.wrDeco) || WR_vegLevel(node, WR_edgeNear(node, edgeDist, x, z)) === 3) && !WR_builtAt(x, z);
+  // Trees and field walls cleared at world (x, z), beyond the near terrain.
+  const WR_clearAt = (x, z) => {
+    try {
+      return WR_get()._clearAt(x, z) === true;
+    } catch (wrErr) {
+      return false;
+    }
+  };
+  // A roadside object (engine type name) at node index k: warning signs
+  // follow the zone's signs flag; wall caps and verge (wall-end) markers its
+  // walls flag; anything else (bridge supports) stays.
+  const WR_objectOk = (type, k) => {
+    if (type !== "WarningSign" && type !== "WallCap" && type !== "VergeMarker") return true;
+    let d = null;
+    try {
+      d = WR_get()._decoAt(k);
+    } catch (wrErr) {
+      return true;
+    }
+    if (!d) return true;
+    return type === "WarningSign" ? d.signs !== false : d.walls !== false;
+  };
+  // Trim a road wall segment (startNode .. endNode, both drawn) to the nodes
+  // whose zone allows walls: the first allowed run from its start. A segment
+  // that loses an end is a copy, so the generator's own record (which a later
+  // contiguous segment updates) is untouched. Null when nothing is left.
+  const WR_wallSeg = e => {
+    if (!WR_decoC()) return e;
+    let s = e.startNode;
+    const end = e.endNode;
+    while (s && s.i < end.i && !WR_wallsAt(s)) s = s.next;
+    if (!s || s.i >= end.i) return null;
+    let t = s;
+    while (t.i < end.i && t.next && WR_wallsAt(t.next)) t = t.next;
+    if (t.i - s.i < 1) return null;
+    if (s === e.startNode && t === end) return e;
+    const c = new e.constructor(s, t, e.type, e.distance);
+    c.contiguousStart = s === e.startNode && e.contiguousStart;
+    return c;
+  };
+  // Collision distance of a road wall at a node: in a guided world never
+  // inside the node's carriageway plus verge, wherever the segment's own
+  // distance came from (the rule laneRestampAhead applies on the rural road).
+  const WR_wallMag = (node, dist) => (WR_onC() ? Math.max(dist, node.w + Ut) : dist);
+  // Autopilot speed limit at the car (m/s): the lowest per-node vmax over the
+  // next WR_VMAX_NODES nodes, each raised by the distance from the car (x, z)
+  // left to brake for it at WR_VMAX_DECEL (v^2 = vmax^2 + 2 a d). A node's
+  // limit holds from that node on, so the one the car is past (the vehicle
+  // node) applies now. Infinity when nothing ahead has a limit, and always on
+  // the rural road. While the limit binds, the autopilot brakes with
+  // WR_VMAX_BRAKE per unit of relative overspeed (the native gain is 1, which
+  // needs ~15% overspeed to follow a 2 m/s^2 curve).
+  const WR_VMAX_DECEL = 2;
+  const WR_VMAX_NODES = 40;
+  const WR_VMAX_BRAKE = 8;
+  // Share of the limit below it over which the throttle fades out while the
+  // autopilot holds a limit (native: 20% of its target).
+  const WR_VMAX_HOLD = 0.02;
+  const WR_vmaxAhead = (node, x, z) => {
+    if (!node || !WR_on()) return Infinity;
+    let lim = Infinity;
+    let d = 0;
+    for (let j = 0; j < WR_VMAX_NODES && node; j++) {
+      if (node.vmax > 0) {
+        const v = Math.sqrt(node.vmax * node.vmax + 2 * WR_VMAX_DECEL * d);
+        if (v < lim) lim = v;
+      }
+      const nx = node.next;
+      if (!nx) break;
+      const ex = nx.p.x - node.p.x;
+      const ez = nx.p.z - node.p.z;
+      const len = Math.sqrt(ex * ex + ez * ez);
+      // First edge: only what is left of it in front of the car.
+      d += j === 0 && len > 0 ? Math.max(0, len - Math.max(0, ((x - node.p.x) * ex + (z - node.p.z) * ez) / len)) : len;
+      node = nx;
+    }
+    return lim;
+  };
+  // Autopilot cruise speed on a straight (m/s). The engine cruises at a share
+  // of the vehicle's top speed (native: topSpeed * 0.6 in a lane, 0.8 on the
+  // centre line), 97 km/h for the Roadster. Where a guided world sets a limit
+  // at the car's node, the straight-road target is raised to 10% over it (up
+  // to 95% of the top speed), so on a straight the limit binds and the car
+  // holds it (WR_vmaxAhead, WR_VMAX_HOLD): a highway is driven at 130 km/h.
+  // Bends still slow it as before. Rural: the native speed.
+  const WR_cruiseTop = (native, node, topSpeed) => {
+    if (!WR_onC() || !node || !(node.vmax > 0)) return native;
+    return Math.max(native, Math.min(node.vmax * 1.1, topSpeed * 0.95));
+  };
+  // Open worlds (WP20): every street of a world pack, the engine's own road an
+  // idle dummy far from the town. Constant for a page; false on the rural road
+  // and in every other world, where the seams below do nothing.
+  let WR_openCache = null;
+  const WR_openC = () => {
+    if (WR_openCache === null) {
+      let v = false;
+      try {
+        const wr = WR_get();
+        v = !!(WR_onC() && wr._open && wr._open());
+      } catch (wrErr) {}
+      WR_openCache = v;
+    }
+    return WR_openCache;
+  };
+  // What a wheel at (x, z) stands on in an open world, off the engine's near
+  // cells: a street or a junction pad (road grip, on the road), its verge
+  // band, a sidewalk (paved, a kerb higher, off the road), or the ground (the
+  // engine's own answer, grass, stands). A building or the town edge near it
+  // is a wall (WP22), met through the engine's own wall contact as on its road
+  // (the guardrail's): the facade fills the wall fields for the car's body.
+  const WR_openGround = (x, z, out) => {
+    try {
+      const wr = WR_get();
+      if (wr._openWall) wr._openWall(x, z, out, Ae.position.x, Ae.position.z, Ae.heading, Ae.wheels);
+      const c = wr._openGround(x, z);
+      if (c === 0) {
+        out.f = Wt;
+        out.r = true;
+      } else if (c === 1) {
+        out.f = Et;
+      } else if (c === 3) {
+        out.f = Wt;
+        const k = wr._openKerb;
+        out.h += typeof k === "number" && isFinite(k) ? k : 0.1;
+      }
+    } catch (wrErr) {}
+  };
+  // The odometer and the wrong-way warning in an open world (WP21), from the
+  // facade's locator on the pack's streets instead of the idle dummy road:
+  // the same HUD distance, U-turn icon and wrongWay update the engine gives on
+  // its own road.
+  const WR_openNode = () => {
+    try {
+      const st = WR_get()._openNode();
+      if (!st) return;
+      if (isFinite(st.dist)) Bh.dist = st.dist;
+      if (st.wrongWay && !Ae.wrongWay) {
+        el.sendUpdate("wrongWay");
+        Ae.wrongWay = true;
+        gd.set(ld.UTurn);
+      } else if (!st.wrongWay && Ae.wrongWay) {
+        Ae.wrongWay = false;
+        if (gd.value == ld.UTurn) {
+          gd.set(ld.None);
+        }
+      }
+    } catch (wrErr) {}
+  };
+  // Where setPose puts the car in an open world ({ x, z, h }), or null.
+  const WR_openPose = (x, z, h) => {
+    try {
+      const p = WR_get()._openPose(x, z, h);
+      return p && isFinite(p.x) && isFinite(p.z) && isFinite(p.h) ? p : null;
+    } catch (wrErr) {
+      return null;
+    }
+  };
+  // The car's offset from its lane's centre in an open world ({ off, half },
+  // + to the driver's left), for the metrics; null off the streets.
+  const WR_openLane = () => {
+    try {
+      const l = WR_get()._openLane();
+      return l && isFinite(l.off) && isFinite(l.half) ? l : null;
+    } catch (wrErr) {
+      return null;
+    }
+  };
+  // The autopilot in an open world (WP24): the facade's planner gives the
+  // point to steer to on the network and the speed to drive there; the car
+  // steers to it as the engine's autopilot steers to its target on its own
+  // road (an arc from the rear axle through the target, the same steering
+  // lerp) and holds the speed with the engine's accelerator and brake. It
+  // asks for a reset (onto the nearest street) when the car is lost or stuck.
+  // True when it drove this frame; false leaves the engine's own update.
+  const WR_openAuto = (ad, dt) => {
+    try {
+      const t = WR_get()._openDrive(Ae.position.x, Ae.position.z, Ae.heading, Ae.speed, dt);
+      const inp = ad.inputs;
+      if (!t || !isFinite(t.x) || !isFinite(t.z) || !isFinite(t.speed)) {
+        inp.accel = 0;
+        inp.brake = 1;
+        inp.steer = ad.pSteer * 0.5;
+        ad.pSteer = inp.steer;
+        return true;
+      }
+      if (t.reset) {
+        ad.reset();
+        ad.resetVehicle();
+        return true;
+      }
+      const dx = t.x - Ae.position.x;
+      const dz = t.z - Ae.position.z;
+      const dist = Math.max(0.5, Math.sqrt(dx * dx + dz * dz));
+      let ang = Ae.heading - Fl(dx, dz);
+      if (ang > Math.PI) {
+        ang -= Ed;
+      } else if (ang < -Math.PI) {
+        ang += Ed;
+      }
+      let steer = Math.atan(Ae.wheels.length / (dist / 2 / Math.sin(Math.abs(ang))));
+      if (!isFinite(steer)) steer = 0;
+      if (ang > 0) steer = -steer;
+      steer = Math.max(Math.min(Ae.metrics.maxSteer, steer), -Ae.metrics.maxSteer);
+      inp.steer = ad.pSteer * 0.5 + steer * 0.5;
+      ad.pSteer = inp.steer;
+      ad.targetSpeed = t.speed;
+      const v = Ae.speed;
+      if (v > t.speed + 0.2) {
+        inp.accel = 0;
+        inp.brake = Math.min(1, 0.1 + (v - t.speed) * 0.25);
+      } else if (v < t.speed) {
+        inp.accel = Ae.metrics.accel * Math.max(0.1, Math.min(1, (t.speed - v) / 2));
+        inp.brake = 0;
+      } else {
+        inp.accel = 0;
+        inp.brake = 0;
+      }
+      if (t.speed <= 0 && v < 0.3) {
+        inp.accel = 0;
+        inp.brake = 1;
+      }
+      return true;
+    } catch (wrErr) {
+      return false;
+    }
+  };
+  const laneNextWidth = prevW => {`,
+  'WorldRoads helpers',
+);
+
+// --- Patch (seam S1, open): in a guided world skip the native steering
+// decision: heightmap contour following, slope limits, the pull back to the
+// start heading, the turn trackers that retract the tail, and bridging. The
+// feelers above this point still run, so gradLat / gradLon stay meaningful. ---
+src = replaceOnce(
+  src,
+  `      cl.gradLon /= dl;
+      cl.bT = 0;
+      if (cl.feelDif !== 0) {`,
+  `      cl.gradLon /= dl;
+      cl.bT = 0;
+      if (!WR_on()) {
+      if (cl.feelDif !== 0) {`,
+  'WorldRoads guided steer (open)',
+);
+
+// --- Patch (seam S1, close): take the steer from the world instead. The
+// common tail below turns it into a node exactly as it does for a native
+// steer, so every node invariant (a, da, t, c, n) holds by construction. ---
+src = replaceOnce(
+  src,
+  `      if (this.isStraight) {
+        cl.bT = 0;
+      }
+      this.prevT = cl.bT;`,
+  `      if (this.isStraight) {
+        cl.bT = 0;
+      }
+      } else {
+        cl.bT = WR_steer(si.tail.i);
+      }
+      this.prevT = cl.bT;`,
+  'WorldRoads guided steer (close)',
+);
+
+// --- Patch (seam S2): node 0 sits at the world's origin. This also bypasses
+// the native search loop, which never terminates on terrain below 20 m. ---
+src = replaceOnce(
+  src,
+  `    getOriginPose(e = 0) {
+      let t = new window.alea(Ze);`,
+  `    getOriginPose(e = 0) {
+      const wrPose = WR_pose0();
+      if (wrPose) {
+        this.vehicleOrigin.set(wrPose.x, this.getHeightAt(wrPose.x, wrPose.z), wrPose.z);
+        return this.vehicleOrigin;
+      }
+      let t = new window.alea(Ze);`,
+  'WorldRoads origin',
+);
+
+// --- Patch (seam S2): the midline names its seed before the first steer, so
+// a synthetic world (highway) lays its road out from the scene seed. ---
+src = replaceOnce(
+  src,
+  `    reset(e, t) {
+      this.revert();
+      laneSync();
+      this.rand = new window.alea(e);`,
+  `    reset(e, t) {
+      this.revert();
+      laneSync();
+      this.rand = new window.alea(e);
+      WR_begin(e, jh.initialNode);`,
+  'WorldRoads begin',
+);
+
+// --- Patch (seam S2): node 0 takes the world's initial heading. ---
+src = replaceOnce(
+  src,
+  `        a: Math.PI / 2,
+        da: 0,
+        t: 0,`,
+  `        a: WR_pose0() ? WR_pose0().a : Math.PI / 2,
+        da: 0,
+        t: 0,`,
+  'WorldRoads initial heading',
+);
+
+// --- Open worlds (WP20, worlds-plan Appendix X). The engine's road is an idle
+// straight dummy 25 km from the town (the world's pose0), hidden by the
+// facade; the car drives the pack's streets, which the scenery layer draws.
+// These seams tell the physics what the wheels stand on there, put the car on
+// a street instead of the dummy road, and keep the parts that would follow the
+// dummy road (autopilot, traffic, the far-grid achievement, the metrics' lane
+// offset) away from the car. Each is a no-op unless WR_openC(). ---
+
+// The engine's ground beyond its near cells is the heightmap with grass grip;
+// in an open world a street there is road. (Near cells never reach the town.)
+src = replaceOnce(
+  src,
+  `      i.h = this.heightmap.getXZ(e, t);
+      i.n.length = 0;
+      i.n.push(0, 1, 0);
+      return i;
+    }
+    testHeight(e, t) {`,
+  `      i.h = this.heightmap.getXZ(e, t);
+      i.n.length = 0;
+      i.n.push(0, 1, 0);
+      if (WR_openC()) WR_openGround(e, t, i);
+      return i;
+    }
+    testHeight(e, t) {`,
+  'WorldRoads open ground',
+);
+
+// The engine meets its walls only with the Barriers option on. An open
+// world's buildings and town edge (wSolid, set by the ground seam above) are
+// walls whatever the option; nothing else sets wSolid.
+src = replaceOnce(
+  src,
+  `        if ($d.ground.w && ie.Barriers) {`,
+  `        if ($d.ground.w && (ie.Barriers || $d.ground.wSolid === true)) {`,
+  'WorldRoads open walls solid',
+);
+
+// The engine's wall end (two wheels on one wall on different sides of it)
+// throws a wheel back along its velocity, 1.8 times as fast. Its road walls
+// end; an open world's walls are closed outlines with one allowed side, so a
+// wheel on their far side is handed back by the facade instead, and a
+// repeated end would only multiply the car's speed frame after frame.
+src = replaceOnce(
+  src,
+  `    collideWallEnd(e) {
+      if (!this.collisionsDisabled) {`,
+  `    collideWallEnd(e) {
+      if (!this.collisionsDisabled && !(e.groundState && e.groundState.wSolid === true)) {`,
+  'WorldRoads open walls have no ends',
+);
+
+// Every placement of the car (start, reset, vehicle change) goes through
+// setPose: in an open world the facade picks the pose on its streets.
+src = replaceOnce(
+  src,
+  `    setPose(e, t, i, s, n = false) {
+      for (; s < 0;) {`,
+  `    setPose(e, t, i, s, n = false) {
+      if (WR_openC()) {
+        const wrPose = WR_openPose(Ae.position.x, Ae.position.z, Ae.heading);
+        if (wrPose) {
+          e = wrPose.x;
+          i = wrPose.z;
+          s = wrPose.h;
+          t = zl.getHeightAt(e, i);
+        }
+      }
+      for (; s < 0;) {`,
+  'WorldRoads open pose',
+);
+
+// The car is far from the dummy road's far grid all the time: no "edge of
+// the world" achievement for it.
+src = replaceOnce(
+  src,
+  `            if (!ql.value.edge && !zl.testFarGrid(Ae.position.x, Ae.position.z)) {`,
+  `            if (!WR_openC() && !ql.value.edge && !zl.testFarGrid(Ae.position.x, Ae.position.z)) {`,
+  'WorldRoads open edge achievement',
+);
+
+// The odometer and wrong way follow the car on the pack's streets (WP21). The
+// car never comes near the dummy road, so the node checks above only look for
+// its closest node now and then; this overrides the distance they leave.
+src = replaceOnce(
+  src,
+  `        Bh.dist = (si.vehicleNode.i - si.initIndex + jh.accumulatedProgress) * 10;
+        if (this.analytics.rawDS > this.nextUpdateDistance) {`,
+  `        Bh.dist = (si.vehicleNode.i - si.initIndex + jh.accumulatedProgress) * 10;
+        if (WR_openC()) WR_openNode();
+        if (this.analytics.rawDS > this.nextUpdateDistance) {`,
+  'WorldRoads open odometer and wrong way',
+);
+
+// The autopilot in an open world (WP24) drives the pack's network through
+// the facade's planner (WR_openAuto) instead of following the dummy road.
+src = replaceOnce(
+  src,
+  `    update(e) {
+      this.vehicleAccel = (Ae.speed - this.pVehicleSpeed) / e;`,
+  `    update(e) {
+      if (WR_openC() && WR_openAuto(this, e)) return;
+      this.vehicleAccel = (Ae.speed - this.pVehicleSpeed) / e;`,
+  'WorldRoads open autopilot',
+);
+
+// The heightmap's constructor caches cell (0, 0) without an access record, so
+// once its cache overflows, clearCache reads cacheAccess['0'] and throws. The
+// rural road (and every world near the origin) visits cell 0 first and never
+// sees it; an open world's dummy road, 25 km away, does. The guard is a no-op
+// on every path that did not throw before.
+src = replaceOnce(
+  src,
+  `        for (vi.ox in this.cache) {
+          for (vi.oz in this.cache[vi.ox]) {`,
+  `        for (vi.ox in this.cache) {
+          if (!this.cacheAccess[vi.ox]) {
+            this.cacheAccess[vi.ox] = {};
+          }
+          for (vi.oz in this.cache[vi.ox]) {`,
+  'Heightmap cache access guard',
+);
+
+// --- Patch (seam S3): a world with a lane table stamps the head node... ---
+src = replaceOnce(
+  src,
+  `      laneStampNode(si.head);
+      si.tail = si.head;`,
+  `      laneStampNode(si.head);
+      WR_stamp(si.head);
+      si.tail = si.head;`,
+  'WorldRoads head stamp',
+);
+
+// --- Patch (seam S3): ...and every new node, right after the LaneRoads stamp
+// and before anything reads its width. ---
+src = replaceOnce(
+  src,
+  `      laneStampNode(i);
+      if (this.bridging || this.isStraight && i.p.y <= 2) {`,
+  `      laneStampNode(i);
+      WR_stamp(i);
+      if (this.bridging || this.isStraight && i.p.y <= 2) {`,
+  'WorldRoads node stamp',
+);
+
+// --- Patch (seam S3): a LaneRoads change restamps the road ahead of the car;
+// in a world that stamps its own lanes it must not, so the world's layout
+// (a taper included) survives any lane-config change. ---
+src = replaceOnce(
+  src,
+  `  const laneRestampAhead = () => {
+    if (typeof si === "undefined" || !si || !si.vehicleNode) return;`,
+  `  const laneRestampAhead = () => {
+    if (typeof si === "undefined" || !si || !si.vehicleNode) return;
+    if (WR_lanes()) return;`,
+  'WorldRoads lane lock',
+);
+
+// --- Patch (seam S3): ...and the stored LaneRoads intent does not reach the
+// engine at all there. laneSync resolves the topography's single carriageway
+// instead, so the global half-width Yt (drystone walls and wall caps, bridge
+// supports) is the same whatever layout the panel or API has stored. ---
+src = replaceOnce(
+  src,
+  `      cfg = (typeof window !== "undefined" && window.LaneRoads) ? window.LaneRoads.get() : null;
+    } catch (laneCfgErr) { cfg = null; }`,
+  `      cfg = (typeof window !== "undefined" && window.LaneRoads) ? window.LaneRoads.get() : null;
+    } catch (laneCfgErr) { cfg = null; }
+    if (WR_lanes()) cfg = null;`,
+  'WorldRoads lane intent ignored',
+);
+
+// --- Patch (seam S3): the autopilot keeps to the world's per-node speed
+// limit (vmax), braking ahead of a lower one. The curvature target lets the
+// car run up to 1.5x over before braking on a straight, then brakes in
+// proportion to the overspeed; for a limit, braking starts 1% over it and
+// is firm enough to follow the WR_VMAX_DECEL curve. Rural: WR_vmaxAhead is
+// Infinity, nothing changes. ---
+src = replaceOnce(
+  src,
+  `      this.targetSpeed = this.lookahead;
+      if (Ae.speed > this.targetSpeed) {`,
+  `      this.targetSpeed = this.lookahead;
+      const wrVmax = WR_vmaxAhead(si.vehicleNode, Ae.position.x, Ae.position.z);
+      const wrVmaxBound = wrVmax < this.targetSpeed;
+      if (wrVmaxBound) this.targetSpeed = wrVmax;
+      if (Ae.speed > this.targetSpeed) {`,
+  'WorldRoads autopilot speed limit',
+);
+src = replaceOnce(
+  src,
+  `        this.brakeFactor = 1 + this.bendinessMax * 3;`,
+  `        if (wrVmaxBound) this.brakeThreshold = Math.min(this.brakeThreshold, 1.01);
+        this.brakeFactor = 1 + this.bendinessMax * 3;`,
+  'WorldRoads autopilot limit braking',
+);
+src = replaceOnce(
+  src,
+  `          this.inputs.brake *= this.brakeFactor;`,
+  `          this.inputs.brake *= this.brakeFactor;
+          if (wrVmaxBound) this.inputs.brake = Math.max(this.inputs.brake, (Ae.speed / this.targetSpeed - 1) * WR_VMAX_BRAKE);`,
+  'WorldRoads autopilot limit brake gain',
+);
+// The native throttle fades out over the last 20% below the target, so the
+// car settles well short of it (114 km/h for a 130 km/h target). Held at a
+// limit, it fades over the last WR_VMAX_HOLD instead: the car cruises within
+// about 2% of the limit.
+src = replaceOnce(
+  src,
+  `          this.inputs.accel = Ae.metrics.accel * (1 - Math.max(0.1, (Ae.speed - this.targetSpeed * 0.8) / (this.targetSpeed * 0.2)));`,
+  `          this.inputs.accel = Ae.metrics.accel * (1 - Math.max(0.1, (Ae.speed - this.targetSpeed * 0.8) / (this.targetSpeed * 0.2)));
+          if (wrVmaxBound) this.inputs.accel = Ae.metrics.accel * Math.min(1, Math.max(0.1, (this.targetSpeed - Ae.speed) / (this.targetSpeed * WR_VMAX_HOLD)));`,
+  'WorldRoads autopilot limit hold',
+);
+
+// --- Patch (seam S4): in a guided world the Hills scene builds its heightmap,
+// road smoothing and road width from the world's terrain profile instead of
+// the topography's (no water, sea walls or bridges; grades under 8%). The
+// heightmap is a pure function of (seed, parameters), so swapping parameters
+// is all the wrapper needs today. The Planet scene keeps its own terrain. A
+// map world's heightmap is also wrapped for its water (WR_carve, WP23). ---
+src = replaceOnce(
+  src,
+  `      this.heightmap = new wi(e, Vs.topography[s].heightmap);
+      bt(Vs.topography[s].smoothWindow);
+      Vt(Vs.topography[s].roadWidth);`,
+  `      const wrTerrain = WR_terrain(Vs.topography[s]);
+      this.heightmap = new wi(e, wrTerrain.heightmap);
+      WR_carve(this.heightmap);
+      bt(wrTerrain.smoothWindow);
+      Vt(wrTerrain.roadWidth);`,
+  'WorldRoads terrain',
+);
+
+// --- Patch (WP23): under a map world's bridge over water (node.wrDeck, set by
+// WR_stamp) the terrain is not held at road level: it keeps the carved
+// height, or the road's where that is lower. The engine's own bridges only
+// let the ground go when it lies below y = 0. Near cells and the far
+// terrain's fields each blend in their own function. No node carries wrDeck
+// outside a map world, so the rural path is unchanged. ---
+src = replaceOnce(
+  src,
+  `      if (i.d < i.w + ai.rm) {
+        if (i.d < i.w && !i.n.bridge) {
+          ai.lh = i.y;`,
+  `      if (i.d < i.w + ai.rm) {
+        if (i.n.wrDeck) {
+          ai.lh = Math.min(this.getHeight(e, t), i.y);
+        } else if (i.d < i.w && !i.n.bridge) {
+          ai.lh = i.y;`,
+  'WorldRoads bridge deck (near cells)',
+);
+src = replaceOnce(
+  src,
+  `      if (i.d < i.w + ai.rm) {
+        if (i.d < i.w && !i.n.bridge) {
+          n = i.y;`,
+  `      if (i.d < i.w + ai.rm) {
+        if (i.n.wrDeck) {
+          n = Math.min(s(e, t), i.y);
+        } else if (i.d < i.w && !i.n.bridge) {
+          n = i.y;`,
+  'WorldRoads bridge deck (far fields)',
+);
+
+// --- Patch (seam S6): saved progress is keyed per world. Without this a
+// guided drive saves under the rural key and the next rural load on that seed
+// resumes mid-road (Appendix E.10). Rural keys are unchanged. ---
+src = replaceOnce(
+  src,
+  `    getConfigKey() {
+      return this.value.seed + "_" + this.value.sceneName + "_" + this.value.topography;
+    }`,
+  `    getConfigKey() {
+      return this.value.seed + "_" + this.value.sceneName + "_" + this.value.topography + WR_suffix();
+    }`,
+  'WorldRoads progress key',
+);
+
+// --- Patch (seam S6): fastest-mile records are per topography and assume the
+// native road. A guided world neither breaks personal records nor submits to
+// the leaderboard. ---
+src = replaceOnce(
+  src,
+  `    checkRecordBreak(e, t, i) {
+      return !(e < 1) &&`,
+  `    checkRecordBreak(e, t, i) {
+      return !WR_on() && !(e < 1) &&`,
+  'WorldRoads record gate',
+);
+src = replaceOnce(
+  src,
+  `    submitRecord(e, t, i, s, n = "Anonymous") {
+      if (Wh.value) {`,
+  `    submitRecord(e, t, i, s, n = "Anonymous") {
+      if (Wh.value && !WR_on()) {`,
+  'WorldRoads leaderboard gate',
+);
+
+// --- Patch (seam S7): follow the drive every frame, beside the traffic tick
+// (inside the same try / catch as the rest of the update). ---
+src = replaceOnce(
+  src,
+  `        trafficTick(e, this.vehicleController);`,
+  `        trafficTick(e, this.vehicleController);
+        WR_tick(e);`,
+  'WorldRoads tick',
+);
+
+// --- Patch (seam S7): the road is being regenerated (seed, topography or
+// scene change); the facade re-attaches when the car is placed again. ---
+src = replaceOnce(
+  src,
+  `    pregenerate() {
+      d.set(true);`,
+  `    pregenerate() {
+      d.set(true);
+      WR_reset();`,
+  'WorldRoads reset',
+);
+
+// --- Patch (WP15): a map world's road waits for its corridor. The facade
+// fetches corridor.json and checks it against the build's pins; until then
+// (or for good, when the check fails) the engine does not start its load
+// stages. No other world ever waits. ---
+src = replaceOnce(
+  src,
+  `    generate() {
+      this.loadProgress = 0;
+      this.midlineDidReset = true;`,
+  `    generate() {
+      if (WR_defer(() => this.generate())) return;
+      this.loadProgress = 0;
+      this.midlineDidReset = true;`,
+  'WorldRoads map corridor wait',
+);
+
+// ---------------------------------------------------------------------------
+// Seam S5: roadside decoration. A world with a decoration table (WorldRoads
+// _deco) marks every node with its zone's profile (node.wrDeco, set in
+// WR_stamp); the gates below drop the engine's walls, warning signs, grass,
+// bushes, trees and field walls where the profile clears them. Without a
+// table every gate returns the native answer. The wall-distance patches
+// (drystone from the node's width, collision never inside the carriageway)
+// apply in every guided world: with lane stamps the global half-width Yt is
+// not the road's.
+// ---------------------------------------------------------------------------
+
+// --- Patch (S5): warning signs (turn, gradient, chevrons), wall caps and
+// verge markers are refused at a node whose zone clears them. Callers already
+// handle an undefined result (the not-yet-loaded path returns it too). ---
+src = replaceOnce(
+  src,
+  `    addObject(e, t, i, s, n = null) {
+      if (!(e in $n)) {`,
+  `    addObject(e, t, i, s, n = null) {
+      if (WR_decoC() && !WR_objectOk(e, s)) {
+        return;
+      }
+      if (!(e in $n)) {`,
+  'WorldRoads roadside objects',
+);
+
+// --- Patch (S5): road walls, fences and guardrails (Hills wall controller).
+// A segment is trimmed to the nodes whose zone allows walls, and in a guided
+// world its collision distance at each node is at least that node's
+// half-width plus verge (a segment's distance comes from one node). ---
+src = replaceOnce(
+  src,
+  `      this.addRightSegment(this.drystoneGenerator.generateRight(this.genNodeRight));
+      this.addRightSegment(this.barrierGenerator.generateRight(this.genNodeRight));
+    }
+    addRightSegment(e) {
+      if (!e) {
+        return;
+      }
+      let t = e.startNode;
+      while (t.i < e.endNode.i) {
+        if (!t.rWallDist || t.rWallDist > e.distance) {
+          t.rWallDist = e.distance;
+          t.wallSide = -1;
+        }
+        t = t.next;
+      }
+      this.segments.push(e);
+    }
+    addLeftSegment(e) {
+      if (!e) {
+        return;
+      }
+      let t = e.startNode;
+      while (t.i < e.endNode.i) {
+        if (!t.lWallDist || t.lWallDist > -e.distance) {
+          t.lWallDist = -e.distance;
+          t.wallSide = 1;
+        }
+        t = t.next;
+      }
+      this.segments.push(e);
+    }`,
+  `      this.addRightSegment(this.drystoneGenerator.generateRight(this.genNodeRight));
+      this.addRightSegment(this.barrierGenerator.generateRight(this.genNodeRight));
+    }
+    addRightSegment(e) {
+      if (!e) {
+        return;
+      }
+      e = WR_wallSeg(e);
+      if (!e) {
+        return;
+      }
+      let t = e.startNode;
+      while (t.i < e.endNode.i) {
+        const wrDist = WR_wallMag(t, e.distance);
+        if (!t.rWallDist || t.rWallDist > wrDist) {
+          t.rWallDist = wrDist;
+          t.wallSide = -1;
+        }
+        t = t.next;
+      }
+      this.segments.push(e);
+    }
+    addLeftSegment(e) {
+      if (!e) {
+        return;
+      }
+      e = WR_wallSeg(e);
+      if (!e) {
+        return;
+      }
+      let t = e.startNode;
+      while (t.i < e.endNode.i) {
+        const wrDist = WR_wallMag(t, -e.distance);
+        if (!t.lWallDist || t.lWallDist > wrDist) {
+          t.lWallDist = wrDist;
+          t.wallSide = 1;
+        }
+        t = t.next;
+      }
+      this.segments.push(e);
+    }`,
+  'WorldRoads road walls',
+);
+
+// --- Patch (S5): a drystone wall stands one metre outside the node's own
+// carriageway in a guided world (the global Yt is the topography's
+// half-width there, not a stamped road's). ---
+src = replaceOnce(
+  src,
+  `    getDistFromGradient(e) {
+      return Yt + 1;
+    }`,
+  `    getDistFromGradient(e) {
+      return (WR_onC() && this.drawNode ? this.drawNode.w : Yt) + 1;
+    }`,
+  'WorldRoads drystone distance',
+);
+src = replaceOnce(
+  src,
+  `          this.p.x += e.n.x * (Yt + 1.1) * this.side;
+          this.p.z += e.n.z * (Yt + 1.1) * this.side;`,
+  `          this.p.x += e.n.x * ((WR_onC() ? e.w : Yt) + 1.1) * this.side;
+          this.p.z += e.n.z * ((WR_onC() ? e.w : Yt) + 1.1) * this.side;`,
+  'WorldRoads drystone cap distance',
+);
+
+// --- Patch (S5): a field wall that reaches the road ends at the node's own
+// edge in a guided world (Lo is fixed at Yt + 1.25 when the module loads). ---
+src = replaceOnce(
+  src,
+  `                Po.d = Lo + 0.1;
+                Po.na.set(`,
+  `                Po.d = (WR_onC() ? Po.rd.n.w + 1.25 : Lo) + 0.1;
+                Po.na.set(`,
+  'WorldRoads field wall end',
+);
+
+// --- Patch (S5): the drystone runs between field walls that meet the road
+// are marked on the nodes (dswl / dswr, and dsel / dser at a lone end), and
+// the drystone generator builds from those marks. A zone without walls gets
+// no marks; in a guided world the mark sits at the node's own edge. ---
+src = replaceOnce(
+  src,
+  `            while (Po.curNode.i <= Po.target.i) {
+              Po.curNode.dswl = Lo;
+              Po.curNode = Po.curNode.next;
+            }
+          } else if (!Po.curNode.prev?.dswl) {
+            Po.curNode.dsel = true;
+          }`,
+  `            while (Po.curNode.i <= Po.target.i) {
+              if (WR_wallsAt(Po.curNode)) Po.curNode.dswl = WR_onC() ? Po.curNode.w + 1.25 : Lo;
+              Po.curNode = Po.curNode.next;
+            }
+          } else if (!Po.curNode.prev?.dswl && WR_wallsAt(Po.curNode)) {
+            Po.curNode.dsel = true;
+          }`,
+  'WorldRoads drystone marks (left)',
+);
+src = replaceOnce(
+  src,
+  `            while (Po.curNode.i <= Po.target.i) {
+              Po.curNode.dswr = -Lo;
+              Po.curNode = Po.curNode.next;
+            }
+          } else if (!Po.curNode.prev?.dswr) {
+            Po.curNode.dser = true;
+          }`,
+  `            while (Po.curNode.i <= Po.target.i) {
+              if (WR_wallsAt(Po.curNode)) Po.curNode.dswr = WR_onC() ? -(Po.curNode.w + 1.25) : -Lo;
+              Po.curNode = Po.curNode.next;
+            }
+          } else if (!Po.curNode.prev?.dswr && WR_wallsAt(Po.curNode)) {
+            Po.curNode.dser = true;
+          }`,
+  'WorldRoads drystone marks (right)',
+);
+
+// --- Patch (S5): near terrain cells record, per vertex, what may grow there
+// (0 nothing, 1 grass, 3 everything) from the node it projects onto and its
+// distance outside the carriageway, computed here anyway. ---
+src = replaceOnce(
+  src,
+  `        this.heights[t] = s;
+        this.roadProx[t] = i;
+        this.treeMask[t] = 0;`,
+  `        this.heights[t] = s;
+        this.roadProx[t] = i;
+        if (WR_decoC()) WR_vegNear(this, t, n.n, i, a, o);
+        this.treeMask[t] = 0;`,
+  'WorldRoads near vegetation level',
+);
+
+// --- Patch (S5): no grass or bushes where a vertex is cleared, and no tree
+// shading on the ground where trees are. ---
+src = replaceOnce(
+  src,
+  `        this.treeMask[Mo.ind] = Mo.tm;
+        if (this.renderFoliage && (Mo.grassProb =`,
+  `        this.treeMask[Mo.ind] = this.wrVeg && this.wrVeg[Mo.ind] < 3 ? 0 : Mo.tm;
+        if (this.renderFoliage && !(this.wrVeg && this.wrVeg[Mo.ind] === 0) && (Mo.grassProb =`,
+  'WorldRoads near grass',
+);
+
+// --- Patch (S5): no near tree inside a zone's tree band (checked against the
+// node the tree projects onto, as the native road-distance test is). ---
+src = replaceOnce(
+  src,
+  `          s.e = Ut + Math.abs(s.da);
+          if (s.d - (s.w + s.e) > 2) {`,
+  `          s.e = Ut + Math.abs(s.da);
+          if (s.d - (s.w + s.e) > 2 && (!WR_decoC() || WR_nearTreeOk(s.n, s.d - s.w, e.position[0] * Tt + this.originPos.x, e.position[1] * Tt + this.originPos.z))) {`,
+  'WorldRoads near trees',
+);
+src = replaceOnce(
+  src,
+  `        if (e.d < e.w + 4 && (e.s > 0 && this.originNode.dswl || e.s < 0 && this.originNode.dswr)) {`,
+  `        if (e.d < e.w + 4 && (e.s > 0 && this.originNode.dswl || e.s < 0 && this.originNode.dswr) && (!WR_decoC() || WR_nearTreeOk(e.n, e.d - e.w, this.originPos.x + 5, this.originPos.z + 5))) {`,
+  'WorldRoads wall-end trees',
+);
+
+// --- Patch (S5): far terrain tiles place no trees in a 10 m cell the clear
+// raster marks (cells next to the road belong to the near terrain). ---
+src = replaceOnce(
+  src,
+  `        Zo.tm = this.treeMap[Zo.index3];
+        if (Zo.tm != 0 && (Zo.doContinue = false,`,
+  `        Zo.tm = this.treeMap[Zo.index3];
+        if (Zo.tm != 0 && WR_decoC() && WR_clearAt(this.originPos.x + e * 10 + 5, this.originPos.z + Zo.i * 10 + 5)) {
+          Zo.tm = 0;
+        }
+        if (Zo.tm != 0 && (Zo.doContinue = false,`,
+  'WorldRoads far trees',
+);
+
+// --- Patch (S5): field walls (and the trees along them) stop where the clear
+// raster marks the ground: a cleared vertex is skipped like one under water,
+// which ends the wall's strip there. Near walls ignore water, so they get the
+// same test. ---
+src = replaceOnce(
+  src,
+  `          Po.byWater = Po.h < 5;`,
+  `          Po.byWater = Po.h < 5;
+          Po.wrClear = WR_decoC() && WR_clearAt(Po.nextVert.x + this.originPos.x, Po.nextVert.y + this.originPos.z);
+          if (Po.wrClear) {
+            Po.byWater = true;
+          }`,
+  'WorldRoads field walls cleared',
+);
+src = replaceOnce(
+  src,
+  `          if (Po.nearWall && jh.value.detailLodIndex > 0) {`,
+  `          if (Po.nearWall && jh.value.detailLodIndex > 0 && !Po.wrClear) {`,
+  'WorldRoads near field walls cleared',
+);
+
+// --- Patch (S5, WP8 apron): the near terrain of the Hills scene is held at
+// road level over the carriageway plus the engine's verge (w + Ut + ga), then
+// blends up to the heightmap. Where a zone has a street kit the flat strip is
+// widened by the kit's apron, so the ground stays below the sidewalk instead
+// of rising through it. The asphalt paint (signedRoadProx, computed before
+// this from the native width) is unchanged. ---
+src = replaceOnce(
+  src,
+  `      i.gfa = i.n.gfa + i.t * (i.n.next.gfa - i.n.gfa);
+      i.ga = Math.max(Math.abs(i.g), Math.abs(i.h)) / 3.6;
+      i.w += Ut + i.ga;`,
+  `      i.gfa = i.n.gfa + i.t * (i.n.next.gfa - i.n.gfa);
+      i.ga = Math.max(Math.abs(i.g), Math.abs(i.h)) / 3.6;
+      i.w += Ut + i.ga;
+      if (WR_decoC()) {
+        i.w += WR_apron(i);
+      }`,
+  'WorldRoads terrain apron',
+);
+
+// ---------------------------------------------------------------------------
+// Traffic hand (worlds-plan WP11). The lane stamps (laneDivRatio,
+// laneEgoRatio) measure positions toward the ego's side of the road. The
+// engine is left-hand traffic: the ego's side is the driver's left, the -n
+// side of the node normal. In a right-hand world (WorldRoads._hand() === -1)
+// it is the +n side, so every site that turns a stamp into a position along
+// n multiplies by WR_hand(). On the rural road WR_hand() is 1 and nothing
+// changes, except that the lane markings now follow the stamps' side (see
+// the shader patch).
+// ---------------------------------------------------------------------------
+
+// --- Patch (WP11): hand uniform of the lane-marking shader. ---
+src = replaceOnce(
+  src,
+  `  const laneU = { uMarkings: { value: 1 } };`,
+  `  const laneU = { uMarkings: { value: 1 }, uHand: { value: 1 } };`,
+  'WorldRoads hand uniform',
+);
+src = replaceOnce(
+  src,
+  `    e.uniforms.uMarkings = laneU.uMarkings;`,
+  `    e.uniforms.uMarkings = laneU.uMarkings;
+    try {
+      laneU.uHand.value = WR_hand();
+    } catch (wrErr) {}
+    e.uniforms.uHand = laneU.uHand;`,
+  'WorldRoads hand uniform bind',
+);
+// The shader's source is a JS string with escaped newlines ('\\n' below).
+src = replaceOnce(
+  src,
+  'varying vec3 vLaneParam;\\n  uniform float uMarkings;\\n',
+  'varying vec3 vLaneParam;\\n  uniform float uMarkings;\\n  uniform float uHand;\\n',
+  'WorldRoads hand uniform declaration',
+);
+// --- Patch (WP11): the markings' lateral axis points to the ego's side, as
+// the stamps do. The ribbon's uv.x is 1 on the +n edge, so the engine's
+// (vUv.x - 0.5) ran the other way: an asymmetric two-way layout (2+1, 3+2)
+// had its divider and lane lines mirrored about the centre line, the yellow
+// line on the ego's side of where the lanes really split. Symmetric and
+// one-way layouts look the same either way. ---
+src = replaceOnce(
+  src,
+  'float S = (vUv.x - 0.5) * 2.0 * hw;        // signed lateral position (m)',
+  'float S = (0.5 - vUv.x) * 2.0 * hw * uHand; // lateral position (m), + toward the ego side',
+  'WorldRoads hand markings axis',
+);
+
+// --- Patch (WP11): the autopilot's lane line and the reset pose. The side
+// setting (Left / None / Right) is relative to the traffic hand: "Left", the
+// default, keeps to the ego's side in both. ---
+src = replaceOnce(
+  src,
+  `      const adSide = trafficLaneCentred() ? -1 : Fe.value.autodriveSide;`,
+  `      // Right-hand traffic: the ego's side is +n (WR_hand() -1).
+      const adSide = WR_hand() * (trafficLaneCentred() ? -1 : Fe.value.autodriveSide);`,
+  'WorldRoads hand autopilot line',
+);
+src = replaceOnce(
+  src,
+  `        (trafficLaneCentred() ? -1 : Fe.value.autodriveSide);`,
+  `        WR_hand() * (trafficLaneCentred() ? -1 : Fe.value.autodriveSide);`,
+  'WorldRoads hand reset pose',
+);
+// d * s is + to the driver's left; the ego lane centre lies on the right in
+// right-hand traffic.
+src = replaceOnce(
+  src,
+  `      let _egoTarget = _hw * _egoRatio;`,
+  `      let _egoTarget = _hw * _egoRatio * WR_hand();`,
+  'WorldRoads hand autopilot proximity',
+);
+
+// --- Patch (WP11): turn and gradient warning signs on the near side. The
+// engine puts them on the left (-n) and, where the road bends one way, on the
+// right; in right-hand traffic the test and the spot are mirrored. ---
+src = replaceOnce(
+  src,
+  `          if (this.placementNode.da < -0.1) {
+            s = Fa - ((e = this.placementNode.prev)`,
+  `          if (this.placementNode.da * WR_hand() < -0.1) {
+            s = Fa - ((e = this.placementNode.prev)`,
+  'WorldRoads hand turn sign side',
+);
+src = replaceOnce(
+  src,
+  `          }
+          if (this.turnTail.i >= this.lastSignIndex && this.turnTail.i - this.lastSignIndex < 5) {`,
+  `          }
+          WR_mirrorSign(this.placementPos, this.placementNode);
+          if (this.turnTail.i >= this.lastSignIndex && this.turnTail.i - this.lastSignIndex < 5) {`,
+  'WorldRoads hand turn sign mirror',
+);
+src = replaceOnce(
+  src,
+  `          e = Fa - this.placementNode.a;
+          if (this.placementNode.da < -0.1) {`,
+  `          e = Fa - this.placementNode.a;
+          if (this.placementNode.da * WR_hand() < -0.1) {`,
+  'WorldRoads hand gradient sign side',
+);
+src = replaceOnce(
+  src,
+  `          }
+          this.lastSignIndex = this.gradTail.i;`,
+  `          }
+          WR_mirrorSign(this.placementPos, this.placementNode);
+          this.lastSignIndex = this.gradTail.i;`,
+  'WorldRoads hand gradient sign mirror',
+);
+
+// --- Patch (WP11): publish the hand with the resolved lane geometry
+// (LaneRoads.resolved(), traffic's laneGeometry()). ---
+src = replaceOnce(
+  src,
+  `    laneResolved = { halfWidth, laneWidth, forward: fwd, backward: bwd, dividerOffset, egoCenterSigned, egoRatio, isDefault, total, dividerRatio };`,
+  `    laneResolved = { halfWidth, laneWidth, forward: fwd, backward: bwd, dividerOffset, egoCenterSigned, egoRatio, isDefault, total, dividerRatio };
+    try {
+      laneResolved.hand = WR_hand() < 0 ? "right" : "left";
+    } catch (laneHandErr) {
+      laneResolved.hand = "left";
+    }`,
+  'WorldRoads hand lane geometry',
+);
+
+// --- Patch (WP14): OpenStreetMap attribution. The repo ships OSM-derived
+// world packs (worlds/<id>/<ver>/, ODbL 1.0), so the splash credits the map
+// data under its licence line and in the Attributions list. The splash comes
+// back when the game is paused ("return"), so the credit is reachable
+// in-game too. Links open a new tab so a running drive is not lost. ---
+src = replaceOnce(
+  src,
+  `          href: "http://creativecommons.org/licenses/by-nc-nd/4.0/",
+          children: "CC BY-NC-ND 4.0 International License"
+        })]
+      }), t ? Object(vc.jsx)(Ic, {`,
+  `          href: "http://creativecommons.org/licenses/by-nc-nd/4.0/",
+          children: "CC BY-NC-ND 4.0 International License"
+        }), Object(vc.jsx)("br", {}), "Map data \\u00a9 ", Object(vc.jsx)("a", {
+          className: "splash-link",
+          href: "https://www.openstreetmap.org/copyright",
+          target: "_blank",
+          rel: "noopener noreferrer",
+          children: "OpenStreetMap contributors"
+        }), " (ODbL)"]
+      }), t ? Object(vc.jsx)(Ic, {`,
+  'OSM attribution splash licence line',
+);
+src = replaceOnce(
+  src,
+  `              href: "https://threejs.org/",
+              children: "three.js"
+            }), Object(vc.jsx)("br", {}), "Off-world textures - ", Object(vc.jsx)("a", {`,
+  `              href: "https://threejs.org/",
+              children: "three.js"
+            }), Object(vc.jsx)("br", {}), "Map data - ", Object(vc.jsx)("a", {
+              className: "about-link",
+              href: "https://www.openstreetmap.org/copyright",
+              target: "_blank",
+              rel: "noopener noreferrer",
+              children: "\\u00a9 OpenStreetMap contributors (ODbL)"
+            }), Object(vc.jsx)("br", {}), "Off-world textures - ", Object(vc.jsx)("a", {`,
+  'OSM attribution splash Attributions entry',
 );
 
 fs.writeFileSync(outPath, src);

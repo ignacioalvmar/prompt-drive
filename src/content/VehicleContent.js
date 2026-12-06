@@ -113,7 +113,17 @@ const VehicleContent = {
 
   // ---------------------------------------------------------------- map
   map: {
-    list: () => CONTENT_MAPS.map((m) => ({ map_id: m.map_id, map_version: m.map_version, label: m.label, scene: Object.assign({}, m.scene), pinned: m.fingerprint.points.length > 0 })),
+    list: () => CONTENT_MAPS.map((m) => ({
+      map_id: m.map_id,
+      map_version: m.map_version,
+      label: m.label,
+      kind: m.kind || 'road',
+      world: m.world || 'rural',
+      hand: m.hand || 'left',
+      scene: Object.assign({}, m.scene),
+      pins: m.pins ? Object.assign({}, m.pins) : null,
+      pinned: m.fingerprint.points.length > 0 || m.kind === 'open',
+    })),
     info: () => {
       const h = contentService.h;
       const road = contentService.road;
@@ -125,7 +135,17 @@ const VehicleContent = {
       };
     },
     check: (mapId, mapVersion) => checkLiveMap(findContentMap(mapId, mapVersion), contentService.h, contentService.road),
-    position: () => contentService.road.vehiclePosition(),
+    position: () => {
+      // An open world: the place under the car (`<edge id>@<metres>`), not a node of the dummy road.
+      try {
+        const wr = typeof window !== 'undefined' ? window.WorldRoads : null;
+        if (wr && wr._open && wr._open()) {
+          const r = wr.openCarPlace();
+          return r && r.ok ? r.value : null;
+        }
+      } catch (_e) {}
+      return contentService.road.vehiclePosition();
+    },
     /** Road graph JSON as recorded so far (+ fingerprint to pin in maps.js). */
     exportGraph: (meta) => {
       const road = contentService.road;
@@ -137,19 +157,28 @@ const VehicleContent = {
       const idx = [0, 50, 100, 200, 300, 500, 750, 900].filter((i) => i >= road.minI && i <= (road.liveMaxI == null ? -1 : road.liveMaxI));
       return vcOk({ graph, fingerprint: road.fingerprint(idx) });
     },
-    /** Stage a registry map's scene config (static; the sim reloads to apply). */
+    /** Stage a registry map's world and scene config (static; the sim reloads to apply). */
     apply: (mapId, mapVersion) => {
       const m = findContentMap(mapId, mapVersion);
       if (!m) return vcErr('unknown_map', `No map ${mapId} ${mapVersion || ''} in this build`);
       const api = typeof window !== 'undefined' ? window.PromptDrive : null;
       if (!api || !api.config) return vcErr('unavailable', 'PromptDrive API not loaded');
-      // config.set takes flat dotted paths and answers per path.
-      const staged = api.config.set({
-        'scene.seed': m.scene.seed,
-        'scene.sceneName': m.scene.sceneName,
-        'scene.topography': m.scene.topography,
-        'scene.startNode': m.scene.startNode,
-      });
+      // A map is pinned on the native road or on one map world: store that
+      // world first, so the start node below lands under its progress key.
+      const wr = typeof window !== 'undefined' ? window.WorldRoads : null;
+      if (wr && wr.set) {
+        const w = wr.set(m.world || 'rural');
+        if (!w.ok) return vcErr(w.code, w.message);
+      } else if (m.world) {
+        return vcErr('unavailable', `Map ${m.map_id} ${m.map_version} runs on world ${m.world}, and WorldRoads is not loaded`);
+      }
+      // config.set takes flat dotted paths and answers per path. A map world
+      // pins no seed or topography: those stay as they are.
+      const fields = {};
+      for (const [path, key] of [['scene.seed', 'seed'], ['scene.sceneName', 'sceneName'], ['scene.topography', 'topography'], ['scene.startNode', 'startNode']]) {
+        if (m.scene[key] != null) fields[path] = m.scene[key];
+      }
+      const staged = api.config.set(fields);
       for (const path in staged || {}) {
         if (staged[path] && staged[path].ok === false) return staged[path];
       }

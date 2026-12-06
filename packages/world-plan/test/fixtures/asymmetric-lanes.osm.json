@@ -1,0 +1,27 @@
+{
+  "version": 0.6,
+  "generator": "prompt-drive world-plan test fixture",
+  "osm3s": {
+    "timestamp_osm_base": "2026-01-01T00:00:00Z",
+    "copyright": "Synthetic test data for Prompt Drive. Not OpenStreetMap data."
+  },
+  "elements": [
+    {"type":"node","id":81,"lat":48.7651,"lon":11.4209795},
+    {"type":"node","id":82,"lat":48.7651,"lon":11.4237},
+    {"type":"node","id":83,"lat":48.7651,"lon":11.4264205},
+    {"type":"node","id":84,"lat":48.7646503,"lon":11.4209795},
+    {"type":"node","id":85,"lat":48.7646503,"lon":11.4264205},
+    {"type":"node","id":86,"lat":48.7642007,"lon":11.4209795},
+    {"type":"node","id":87,"lat":48.7642007,"lon":11.4264205},
+    {"type":"node","id":88,"lat":48.7637511,"lon":11.4209795},
+    {"type":"node","id":89,"lat":48.7637511,"lon":11.4264205},
+    {"type":"node","id":90,"lat":48.7633015,"lon":11.4209796},
+    {"type":"node","id":91,"lat":48.7633015,"lon":11.4264204},
+    {"type":"way","id":601,"nodes":[81,82],"tags":{"highway":"secondary","lanes":"3","lanes:forward":"2","lanes:backward":"1","width":"9.6"}},
+    {"type":"way","id":602,"nodes":[83,82],"tags":{"highway":"secondary","lanes":"3","lanes:forward":"1","lanes:backward":"2","width":"9.6"}},
+    {"type":"way","id":603,"nodes":[84,85],"tags":{"highway":"secondary","lanes":"3"}},
+    {"type":"way","id":604,"nodes":[86,87],"tags":{"highway":"secondary","lanes:forward":"6"}},
+    {"type":"way","id":605,"nodes":[88,89],"tags":{"highway":"residential","width":"5"}},
+    {"type":"way","id":606,"nodes":[90,91],"tags":{"highway":"residential","width":"4 m"}}
+  ]
+}

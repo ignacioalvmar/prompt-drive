@@ -2,3 +2,6 @@
 # are written with `\n`, so checking these out with CRLF (e.g. Windows with
 # core.autocrlf=true) would break anchor matching in scripts/build-main.js.
 * text=auto eol=lf
+# Gzipped world-pack sources (worlds/<id>/<ver>/source.osm.json.gz): never
+# touch their bytes.
+*.gz binary

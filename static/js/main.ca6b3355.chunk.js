@@ -3348,7 +3348,7 @@
   // Global on/off for road markings; the layout itself is carried PER-NODE (see
   // laneSync / node creation) so a lane change applies to the road generated
   // ahead of the car and only becomes visible as the car drives into it.
-  const laneU = { uMarkings: { value: 1 } };
+  const laneU = { uMarkings: { value: 1 }, uHand: { value: 1 } };
   // How many midline nodes ahead of the car a lane-config change starts applying.
   // It must sit just BEYOND the road-surface / terrain / tree build frontier so
   // the new layout is built fresh — and, crucially, so the autodrive line and the
@@ -3368,6 +3368,7 @@
     try {
       cfg = (typeof window !== "undefined" && window.LaneRoads) ? window.LaneRoads.get() : null;
     } catch (laneCfgErr) { cfg = null; }
+    if (WR_lanes()) cfg = null;
     const fwd = cfg ? cfg.forward : 1;
     const bwd = cfg ? cfg.backward : 1;
     const laneWidth = (cfg && cfg.width) ? cfg.width : laneBaseRoadWidth;
@@ -3386,6 +3387,11 @@
     const egoCenterSigned = isDefault ? 0 : (dividerOffset + laneWidth / 2);
     const egoRatio = isDefault ? 0 : (dividerRatio + 1 / total); // = egoCenterSigned / halfWidth
     laneResolved = { halfWidth, laneWidth, forward: fwd, backward: bwd, dividerOffset, egoCenterSigned, egoRatio, isDefault, total, dividerRatio };
+    try {
+      laneResolved.hand = WR_hand() < 0 ? "right" : "left";
+    } catch (laneHandErr) {
+      laneResolved.hand = "left";
+    }
     Yt = halfWidth;
     try {
       if (typeof window !== "undefined" && window.LaneRoads) window.LaneRoads._resolved = laneResolved;
@@ -3439,6 +3445,7 @@
   // now-wider carriageway so it can't end up inside a lane.
   const laneRestampAhead = () => {
     if (typeof si === "undefined" || !si || !si.vehicleNode) return;
+    if (WR_lanes()) return;
     let node = si.vehicleNode;
     for (let i = 0; i < LANE_LOOKAHEAD && node.next; i++) node = node.next;
     const from = node.prev || node;
@@ -3465,6 +3472,617 @@
   // Per-node spawn width at the (distant) midline frontier: just the current
   // target. Near-car tapers are handled by laneRestampAhead when the config
   // changes; between changes the config is stable so the frontier matches.
+  const WR_get = () => {
+    try {
+      return typeof window !== "undefined" && window.WorldRoads ? window.WorldRoads : null;
+    } catch (wrErr) {
+      return null;
+    }
+  };
+  // True when a guided world drives the midline. Constant for a session.
+  const WR_on = () => {
+    try {
+      const wr = WR_get();
+      return !!(wr && wr._on && wr._on());
+    } catch (wrErr) {
+      return false;
+    }
+  };
+  // Steer that creates node k + 1. Non-finite values fall back to straight so
+  // a bad table can never produce a NaN node (which stalls the whole world).
+  // The first bad steer is logged; the facade counts all of them.
+  let WR_steerWarned = false;
+  const WR_badSteer = (k, detail) => {
+    if (!WR_steerWarned) {
+      WR_steerWarned = true;
+      console.warn("WorldRoads: non-finite steer for node " + (k + 1) + " (" + detail + "); continuing straight");
+    }
+    try {
+      const wr = WR_get();
+      if (wr && wr._engineSteerError) wr._engineSteerError(k, detail);
+    } catch (wrErr) {}
+  };
+  const WR_steer = k => {
+    let v;
+    try {
+      v = WR_get()._steer(k);
+    } catch (wrErr) {
+      WR_badSteer(k, wrErr && wrErr.message ? wrErr.message : wrErr);
+      return 0;
+    }
+    if (typeof v === "number" && isFinite(v)) return Math.max(-2.5, Math.min(2.5, v));
+    WR_badSteer(k, v);
+    return 0;
+  };
+  // Saved-progress key suffix (seam S6). Empty for the native rural road, so
+  // native keys are unchanged; a guided world never resumes a rural drive.
+  const WR_suffix = () => {
+    try {
+      const wr = WR_get();
+      const s = wr && wr._on && wr._on() && wr._suffix ? wr._suffix() : "";
+      return typeof s === "string" ? s : "";
+    } catch (wrErr) {
+      return "";
+    }
+  };
+  // Per-frame follow-up (seam S7), beside trafficTick. Attaches lazily once the
+  // car sits on a node, like RoadTraffic.
+  let WR_attached = false;
+  const WR_tick = dt => {
+    if (!WR_on()) return;
+    try {
+      const wr = WR_get();
+      if (!WR_attached) {
+        if (!si || !si.vehicleNode) return;
+        WR_attached = true;
+        if (wr._engineAttach) wr._engineAttach({ roadState: si, ego: Ae, sceneConfig: jh, THREE: r, world: zl });
+      }
+      if (wr._engineUpdate) wr._engineUpdate(dt);
+    } catch (wrErr) {}
+  };
+  // Map worlds (WP15) fetch and check their corridor before the road exists:
+  // true holds the engine's generate(), which the facade calls again once
+  // the corridor checks out, or never when it fails (the facade then shows a
+  // blocking overlay). False, at once, on the rural road and every other
+  // world.
+  const WR_defer = run => {
+    if (!WR_on()) return false;
+    try {
+      const wr = WR_get();
+      return !!(wr._defer && wr._defer(run));
+    } catch (wrErr) {
+      return false;
+    }
+  };
+  // The engine is rebuilding the road (seam S7).
+  const WR_reset = () => {
+    if (!WR_on()) return;
+    WR_attached = false;
+    try {
+      const wr = WR_get();
+      if (wr._engineReset) wr._engineReset();
+    } catch (wrErr) {}
+  };
+  // The midline starts a road from this seed (every load, every retry and
+  // every live regeneration), before its first steer. A synthetic world lays
+  // its road out from it; a suburban world plans its houses from a little
+  // behind the car's start node (initial) on.
+  const WR_begin = (seed, initial) => {
+    if (!WR_on()) return;
+    try {
+      const wr = WR_get();
+      if (wr._engineBegin) wr._engineBegin({ seed: seed, initial: initial });
+    } catch (wrErr) {}
+  };
+  // Pose { x, z, a } of node 0, or null to keep the engine's own origin.
+  const WR_pose0 = () => {
+    try {
+      const wr = WR_get();
+      const p = wr && wr._on && wr._on() && wr._pose0 ? wr._pose0() : null;
+      return p && isFinite(p.x) && isFinite(p.z) && isFinite(p.a) ? p : null;
+    } catch (wrErr) {
+      return null;
+    }
+  };
+  // Terrain profile (seam S4): { heightmap, roadWidth, smoothWindow } that
+  // replaces the topography's entry, or the entry itself when no world is
+  // active or the profile is incomplete (a NaN height would bury the road).
+  const WR_terrain = topo => {
+    if (!WR_on()) return topo;
+    try {
+      const wr = WR_get();
+      const t = wr._terrain ? wr._terrain() : null;
+      const h = t && t.heightmap;
+      if (h && isFinite(h.heightScale) && isFinite(h.heightOffset) && Array.isArray(h.resolutions) && h.resolutions.length > 0 && isFinite(t.roadWidth) && t.roadWidth > 0 && Number.isInteger(t.smoothWindow) && t.smoothWindow > 0) {
+        return t;
+      }
+      if (t) console.warn("WorldRoads: incomplete terrain profile; keeping the topography's terrain");
+    } catch (wrErr) {}
+    return topo;
+  };
+  // Water carved into a map world's terrain (WP23, worlds-plan AA.6): the
+  // heightmap answers its height less WorldRoads._carve(x, z) to the
+  // terrain's own calls, which pass two arguments. The road's midline calls
+  // pass a third (midlineDepth), so the road, the feelers and the car's start
+  // keep their height. Only a world that says it may carve (a map world) is
+  // wrapped; the carve itself is 0 until its map has loaded.
+  const WR_carve = hm => {
+    if (!WR_on() || !hm) return;
+    try {
+      const wr = WR_get();
+      if (!(wr._carveOn && wr._carveOn() === true && typeof wr._carve === "function")) return;
+      const carve = wr._carve;
+      const depth = (x, z) => {
+        try {
+          const d = carve(x, z);
+          return d > 0 ? d : 0;
+        } catch (wrErr) {
+          return 0;
+        }
+      };
+      const getXZ = hm.getXZ;
+      const getXZLayer = hm.getXZLayer;
+      hm.getXZ = function (e, t, i) {
+        const h = getXZ.call(this, e, t, i);
+        return arguments.length >= 3 ? h : h - depth(e, t);
+      };
+      hm.getXZLayer = function (e, t, i) {
+        return getXZLayer.call(this, e, t, i) - depth(e, t);
+      };
+    } catch (wrErr) {}
+  };
+  // Lane stamps (seam S3). True when the world stamps every node's lanes
+  // itself, so a LaneRoads change must leave the road alone. Constant for a
+  // session.
+  const WR_lanes = () => {
+    if (!WR_on()) return false;
+    try {
+      const wr = WR_get();
+      return !!(wr._lanes && wr._lanes());
+    } catch (wrErr) {
+      return false;
+    }
+  };
+  // Cached WR_on() for hot paths (terrain vertices, walls). Constant for a page.
+  let WR_onCache = null;
+  const WR_onC = () => (WR_onCache === null ? (WR_onCache = WR_on()) : WR_onCache);
+  // Traffic hand (worlds-plan WP11): 1 left-hand traffic (the engine's own,
+  // always on the rural road), -1 right-hand. Lane stamps measure positions
+  // toward the ego's side of the road; the sites that turn them into the node
+  // normal's direction (autopilot line, lane markings, warning signs, metrics)
+  // multiply by this. Constant for a page.
+  let WR_handCache = 0;
+  const WR_hand = () => {
+    if (WR_handCache === 0) {
+      let h = 1;
+      try {
+        const wr = WR_get();
+        if (WR_onC() && wr._hand && wr._hand() === -1) h = -1;
+      } catch (wrErr) {}
+      WR_handCache = h;
+    }
+    return WR_handCache;
+  };
+  // Warning signs stand on the near side of the road (the driver's left in
+  // left-hand traffic): in right-hand traffic, mirror the spot the engine
+  // chose across the node's centre point.
+  const WR_mirrorSign = (pos, node) => {
+    if (WR_hand() !== -1 || !pos || !node || !node.p) return;
+    pos.x = 2 * node.p.x - pos.x;
+    pos.z = 2 * node.p.z - pos.z;
+  };
+  // Decoration (seam S5): true when the world has a decoration table, so the
+  // gates below run. Constant for a page; false on the rural road.
+  let WR_decoCache = null;
+  const WR_decoC = () => {
+    if (WR_decoCache === null) {
+      WR_decoCache = false;
+      if (WR_onC()) {
+        try {
+          const wr = WR_get();
+          WR_decoCache = !!(wr._deco && wr._deco());
+        } catch (wrErr) {}
+      }
+    }
+    return WR_decoCache;
+  };
+  // Replace the LaneRoads stamp of a new node with the world's stamp for its
+  // index: the lane fields, the half-width w (computed as laneRestampAhead
+  // does) and the speed limit vmax in m/s. A missing or unusable stamp keeps
+  // the LaneRoads stamp, so a bad table never leaves a node without a width.
+  // Then the node's decoration (seam S5), which needs the final width.
+  let WR_stampWarned = false;
+  const WR_stampLanes = (wr, node) => {
+    const s = wr._stamp ? wr._stamp(node.i) : null;
+    if (!s) return;
+    if (!(isFinite(s.laneTotal) && s.laneTotal >= 1 && isFinite(s.laneWidth) && s.laneWidth > 0 && isFinite(s.laneDivRatio) && isFinite(s.laneEgoRatio))) {
+      if (!WR_stampWarned) {
+        WR_stampWarned = true;
+        console.warn("WorldRoads: unusable lane stamp for node " + node.i + "; keeping the LaneRoads lanes");
+      }
+      return;
+    }
+    node.laneTotal = s.laneTotal;
+    node.laneDivRatio = s.laneDivRatio;
+    node.laneEgoRatio = s.laneEgoRatio;
+    node.laneWidth = s.laneWidth;
+    node.laneIsDefault = false;
+    node.w = node.laneTotal * node.laneWidth / 2;
+    if (typeof s.vmax === "number" && isFinite(s.vmax) && s.vmax > 0) node.vmax = s.vmax;
+  };
+  const WR_stamp = node => {
+    if (!WR_on()) return;
+    try {
+      WR_stampLanes(WR_get(), node);
+    } catch (wrErr) {}
+    try {
+      // A map world's bridge over water (WP23): the engine's bridge (deck
+      // sides, supports, no roadside signs) over ground the terrain does
+      // not hold at road level (wrDeck, patch "WorldRoads bridge deck").
+      const wr = WR_get();
+      if (wr._bridge && wr._bridge(node) === true) {
+        node.bridge = true;
+        node.wrDeck = true;
+      }
+    } catch (wrErr) {}
+    if (!WR_decoC()) return;
+    try {
+      // A shared frozen profile, or null where the engine decorates as usual.
+      node.wrDeco = WR_get()._decoNode(node) || null;
+    } catch (wrErr) {
+      node.wrDeco = null;
+    }
+    try {
+      // Flat ground beyond the verge under the street kit's pavement (WP8)
+      // or the highway kit's cross-section (WP10).
+      const ap = WR_get()._apron ? WR_get()._apron(node.i, node.w) : 0;
+      node.wrApron = typeof ap === "number" && isFinite(ap) && ap > 0 ? Math.min(ap, 20) : 0;
+    } catch (wrErr) {
+      node.wrApron = 0;
+    }
+    try {
+      // The highway kit's guardrail (driver's left) and median barrier
+      // (right) stop the car as the engine's own walls do (WP10). Set before
+      // the engine's wall generators run, which then leave the node alone.
+      const wl = WR_get()._walls ? WR_get()._walls(node.i, node.w) : null;
+      if (wl) {
+        if (typeof wl.left === "number" && isFinite(wl.left) && wl.left > node.w) node.lWallDist = wl.left;
+        if (typeof wl.right === "number" && isFinite(wl.right) && wl.right > node.w) node.rWallDist = wl.right;
+      }
+    } catch (wrErr) {}
+  };
+  // Apron (WP8) at a road projection l (node l.n, fraction l.t to the next
+  // node): metres added to the flat strip of the terrain. 0 on the rural road.
+  const WR_apron = l => {
+    if (!WR_decoC()) return 0;
+    const a = l.n;
+    const b = a && a.next;
+    const wa = a && a.wrApron > 0 ? a.wrApron : 0;
+    const wb = b && b.wrApron > 0 ? b.wrApron : 0;
+    return wa === wb ? wa : wa + l.t * (wb - wa);
+  };
+  // --- Decoration gates (seam S5). Each returns the native answer on the
+  // rural road and in a world without a decoration table. ---
+  // Road walls, fences, guardrails, caps and end markers allowed at a node.
+  const WR_wallsAt = node => !(WR_decoC() && node && node.wrDeco && node.wrDeco.walls === false);
+  // Vegetation edgeDist metres outside the carriageway of the segment that
+  // starts at node: 0 none, 1 grass only, 3 grass and trees.
+  const WR_vegLevel = (node, edgeDist) => {
+    const d = node && node.wrDeco;
+    if (!d) return 3;
+    return edgeDist < d.grass ? 0 : edgeDist < d.trees ? 1 : 3;
+  };
+  // Edge distance of world (x, z) for a decoration gate. edgeDist is the
+  // engine's (ii: from the segment whose node normal lines bracket the
+  // point). Inside a tight turn those lines cross a few metres from the road,
+  // and past the crossing the bracketing segment need not be the nearest, so
+  // ii can overstate the distance (by about a metre 12 m inside an 80° turn in
+  // two nodes). The chords of the two segments either side are checked too; a
+  // chord lies inside the curve, so this only ever makes a gate stricter.
+  const WR_edgeNear = (node, edgeDist, x, z) => {
+    let e = edgeDist;
+    let a = node;
+    for (let k = 0; k < 2 && a.prev; k++) a = a.prev;
+    for (let k = 0; k < 5 && a && a.next; k++, a = a.next) {
+      const b = a.next;
+      const dx = b.p.x - a.p.x;
+      const dz = b.p.z - a.p.z;
+      const len2 = dx * dx + dz * dz;
+      if (!(len2 > 0)) continue;
+      let u = ((x - a.p.x) * dx + (z - a.p.z) * dz) / len2;
+      u = u < 0 ? 0 : u > 1 ? 1 : u;
+      const d = Math.hypot(a.p.x + u * dx - x, a.p.z + u * dz - z) - (a.w + u * (b.w - a.w));
+      if (d < e) e = d;
+    }
+    return e;
+  };
+  // Record the vegetation level of near-terrain vertex t (row * res1 + col,
+  // as heights and treeMask; at world x, z) on its cell, for the grass
+  // placer. A grass blade or bush lands up to half a metre from its vertex on
+  // each axis (Ao), so the vertex must be that much farther out for the blade
+  // to stay outside the grass band, and a vertex that close to a zone line
+  // (the normal line of the node where a zone starts) takes the stricter zone.
+  const WR_GRASS_JITTER = Math.SQRT1_2;
+  const WR_ahead = (node, x, z) => node.n.z * (x - node.p.x) - node.n.x * (z - node.p.z);
+  const WR_vegOf = (d, edge) => (!d ? 3 : d.grass > 0 && edge < d.grass + WR_GRASS_JITTER ? 0 : edge < d.trees ? 1 : 3);
+  // A suburban world's cul-de-sacs (WP18): paving at world (x, z), within a
+  // blade's reach, where no grass grows. The facade says once whether its
+  // world has any (_paves); the others never pay for the call.
+  let WR_pavedFn;
+  const WR_pavedAt = (x, z) => {
+    if (WR_pavedFn === undefined) {
+      try {
+        const w = WR_get();
+        WR_pavedFn = w && typeof w._pavedAt === "function" && typeof w._paves === "function" && w._paves() === true ? w._pavedAt : null;
+      } catch (wrErr) {
+        WR_pavedFn = null;
+      }
+    }
+    if (!WR_pavedFn) return false;
+    try {
+      return WR_pavedFn(x, z) === true;
+    } catch (wrErr) {
+      return false;
+    }
+  };
+  const WR_vegNear = (cell, t, node, edgeDist, x, z) => {
+    const size = cell.res1 * cell.res1;
+    if (!cell.wrVeg || cell.wrVeg.length !== size) cell.wrVeg = new Uint8Array(size);
+    if (!node) {
+      cell.wrVeg[t] = 3;
+      return;
+    }
+    const d = node.wrDeco;
+    const dPrev = node.prev ? node.prev.wrDeco : d;
+    const dNext = node.next ? node.next.wrDeco : d;
+    if (!d && !dPrev && !dNext) {
+      cell.wrVeg[t] = 3;
+      return;
+    }
+    const edge = WR_edgeNear(node, edgeDist, x, z);
+    let level = WR_vegOf(d, edge);
+    if (dPrev !== d && WR_ahead(node, x, z) < WR_GRASS_JITTER) level = Math.min(level, WR_vegOf(dPrev, edge));
+    if (dNext !== d && WR_ahead(node.next, x, z) > -WR_GRASS_JITTER) level = Math.min(level, WR_vegOf(dNext, edge));
+    if (level > 0 && WR_pavedAt(x, z)) level = 0;
+    cell.wrVeg[t] = level;
+  };
+  // A map world's building stands at world (x, z) (WP16): no tree there.
+  const WR_builtAt = (x, z) => {
+    try {
+      const w = WR_get();
+      return !!w && typeof w._builtAt === "function" && w._builtAt(x, z) === true;
+    } catch (wrErr) {
+      return false;
+    }
+  };
+  // A near tree at world (x, z), edgeDist outside the carriageway by ii.
+  const WR_nearTreeOk = (node, edgeDist, x, z) => (!(node && node.wrDeco) || WR_vegLevel(node, WR_edgeNear(node, edgeDist, x, z)) === 3) && !WR_builtAt(x, z);
+  // Trees and field walls cleared at world (x, z), beyond the near terrain.
+  const WR_clearAt = (x, z) => {
+    try {
+      return WR_get()._clearAt(x, z) === true;
+    } catch (wrErr) {
+      return false;
+    }
+  };
+  // A roadside object (engine type name) at node index k: warning signs
+  // follow the zone's signs flag; wall caps and verge (wall-end) markers its
+  // walls flag; anything else (bridge supports) stays.
+  const WR_objectOk = (type, k) => {
+    if (type !== "WarningSign" && type !== "WallCap" && type !== "VergeMarker") return true;
+    let d = null;
+    try {
+      d = WR_get()._decoAt(k);
+    } catch (wrErr) {
+      return true;
+    }
+    if (!d) return true;
+    return type === "WarningSign" ? d.signs !== false : d.walls !== false;
+  };
+  // Trim a road wall segment (startNode .. endNode, both drawn) to the nodes
+  // whose zone allows walls: the first allowed run from its start. A segment
+  // that loses an end is a copy, so the generator's own record (which a later
+  // contiguous segment updates) is untouched. Null when nothing is left.
+  const WR_wallSeg = e => {
+    if (!WR_decoC()) return e;
+    let s = e.startNode;
+    const end = e.endNode;
+    while (s && s.i < end.i && !WR_wallsAt(s)) s = s.next;
+    if (!s || s.i >= end.i) return null;
+    let t = s;
+    while (t.i < end.i && t.next && WR_wallsAt(t.next)) t = t.next;
+    if (t.i - s.i < 1) return null;
+    if (s === e.startNode && t === end) return e;
+    const c = new e.constructor(s, t, e.type, e.distance);
+    c.contiguousStart = s === e.startNode && e.contiguousStart;
+    return c;
+  };
+  // Collision distance of a road wall at a node: in a guided world never
+  // inside the node's carriageway plus verge, wherever the segment's own
+  // distance came from (the rule laneRestampAhead applies on the rural road).
+  const WR_wallMag = (node, dist) => (WR_onC() ? Math.max(dist, node.w + Ut) : dist);
+  // Autopilot speed limit at the car (m/s): the lowest per-node vmax over the
+  // next WR_VMAX_NODES nodes, each raised by the distance from the car (x, z)
+  // left to brake for it at WR_VMAX_DECEL (v^2 = vmax^2 + 2 a d). A node's
+  // limit holds from that node on, so the one the car is past (the vehicle
+  // node) applies now. Infinity when nothing ahead has a limit, and always on
+  // the rural road. While the limit binds, the autopilot brakes with
+  // WR_VMAX_BRAKE per unit of relative overspeed (the native gain is 1, which
+  // needs ~15% overspeed to follow a 2 m/s^2 curve).
+  const WR_VMAX_DECEL = 2;
+  const WR_VMAX_NODES = 40;
+  const WR_VMAX_BRAKE = 8;
+  // Share of the limit below it over which the throttle fades out while the
+  // autopilot holds a limit (native: 20% of its target).
+  const WR_VMAX_HOLD = 0.02;
+  const WR_vmaxAhead = (node, x, z) => {
+    if (!node || !WR_on()) return Infinity;
+    let lim = Infinity;
+    let d = 0;
+    for (let j = 0; j < WR_VMAX_NODES && node; j++) {
+      if (node.vmax > 0) {
+        const v = Math.sqrt(node.vmax * node.vmax + 2 * WR_VMAX_DECEL * d);
+        if (v < lim) lim = v;
+      }
+      const nx = node.next;
+      if (!nx) break;
+      const ex = nx.p.x - node.p.x;
+      const ez = nx.p.z - node.p.z;
+      const len = Math.sqrt(ex * ex + ez * ez);
+      // First edge: only what is left of it in front of the car.
+      d += j === 0 && len > 0 ? Math.max(0, len - Math.max(0, ((x - node.p.x) * ex + (z - node.p.z) * ez) / len)) : len;
+      node = nx;
+    }
+    return lim;
+  };
+  // Autopilot cruise speed on a straight (m/s). The engine cruises at a share
+  // of the vehicle's top speed (native: topSpeed * 0.6 in a lane, 0.8 on the
+  // centre line), 97 km/h for the Roadster. Where a guided world sets a limit
+  // at the car's node, the straight-road target is raised to 10% over it (up
+  // to 95% of the top speed), so on a straight the limit binds and the car
+  // holds it (WR_vmaxAhead, WR_VMAX_HOLD): a highway is driven at 130 km/h.
+  // Bends still slow it as before. Rural: the native speed.
+  const WR_cruiseTop = (native, node, topSpeed) => {
+    if (!WR_onC() || !node || !(node.vmax > 0)) return native;
+    return Math.max(native, Math.min(node.vmax * 1.1, topSpeed * 0.95));
+  };
+  // Open worlds (WP20): every street of a world pack, the engine's own road an
+  // idle dummy far from the town. Constant for a page; false on the rural road
+  // and in every other world, where the seams below do nothing.
+  let WR_openCache = null;
+  const WR_openC = () => {
+    if (WR_openCache === null) {
+      let v = false;
+      try {
+        const wr = WR_get();
+        v = !!(WR_onC() && wr._open && wr._open());
+      } catch (wrErr) {}
+      WR_openCache = v;
+    }
+    return WR_openCache;
+  };
+  // What a wheel at (x, z) stands on in an open world, off the engine's near
+  // cells: a street or a junction pad (road grip, on the road), its verge
+  // band, a sidewalk (paved, a kerb higher, off the road), or the ground (the
+  // engine's own answer, grass, stands). A building or the town edge near it
+  // is a wall (WP22), met through the engine's own wall contact as on its road
+  // (the guardrail's): the facade fills the wall fields for the car's body.
+  const WR_openGround = (x, z, out) => {
+    try {
+      const wr = WR_get();
+      if (wr._openWall) wr._openWall(x, z, out, Ae.position.x, Ae.position.z, Ae.heading, Ae.wheels);
+      const c = wr._openGround(x, z);
+      if (c === 0) {
+        out.f = Wt;
+        out.r = true;
+      } else if (c === 1) {
+        out.f = Et;
+      } else if (c === 3) {
+        out.f = Wt;
+        const k = wr._openKerb;
+        out.h += typeof k === "number" && isFinite(k) ? k : 0.1;
+      }
+    } catch (wrErr) {}
+  };
+  // The odometer and the wrong-way warning in an open world (WP21), from the
+  // facade's locator on the pack's streets instead of the idle dummy road:
+  // the same HUD distance, U-turn icon and wrongWay update the engine gives on
+  // its own road.
+  const WR_openNode = () => {
+    try {
+      const st = WR_get()._openNode();
+      if (!st) return;
+      if (isFinite(st.dist)) Bh.dist = st.dist;
+      if (st.wrongWay && !Ae.wrongWay) {
+        el.sendUpdate("wrongWay");
+        Ae.wrongWay = true;
+        gd.set(ld.UTurn);
+      } else if (!st.wrongWay && Ae.wrongWay) {
+        Ae.wrongWay = false;
+        if (gd.value == ld.UTurn) {
+          gd.set(ld.None);
+        }
+      }
+    } catch (wrErr) {}
+  };
+  // Where setPose puts the car in an open world ({ x, z, h }), or null.
+  const WR_openPose = (x, z, h) => {
+    try {
+      const p = WR_get()._openPose(x, z, h);
+      return p && isFinite(p.x) && isFinite(p.z) && isFinite(p.h) ? p : null;
+    } catch (wrErr) {
+      return null;
+    }
+  };
+  // The car's offset from its lane's centre in an open world ({ off, half },
+  // + to the driver's left), for the metrics; null off the streets.
+  const WR_openLane = () => {
+    try {
+      const l = WR_get()._openLane();
+      return l && isFinite(l.off) && isFinite(l.half) ? l : null;
+    } catch (wrErr) {
+      return null;
+    }
+  };
+  // The autopilot in an open world (WP24): the facade's planner gives the
+  // point to steer to on the network and the speed to drive there; the car
+  // steers to it as the engine's autopilot steers to its target on its own
+  // road (an arc from the rear axle through the target, the same steering
+  // lerp) and holds the speed with the engine's accelerator and brake. It
+  // asks for a reset (onto the nearest street) when the car is lost or stuck.
+  // True when it drove this frame; false leaves the engine's own update.
+  const WR_openAuto = (ad, dt) => {
+    try {
+      const t = WR_get()._openDrive(Ae.position.x, Ae.position.z, Ae.heading, Ae.speed, dt);
+      const inp = ad.inputs;
+      if (!t || !isFinite(t.x) || !isFinite(t.z) || !isFinite(t.speed)) {
+        inp.accel = 0;
+        inp.brake = 1;
+        inp.steer = ad.pSteer * 0.5;
+        ad.pSteer = inp.steer;
+        return true;
+      }
+      if (t.reset) {
+        ad.reset();
+        ad.resetVehicle();
+        return true;
+      }
+      const dx = t.x - Ae.position.x;
+      const dz = t.z - Ae.position.z;
+      const dist = Math.max(0.5, Math.sqrt(dx * dx + dz * dz));
+      let ang = Ae.heading - Fl(dx, dz);
+      if (ang > Math.PI) {
+        ang -= Ed;
+      } else if (ang < -Math.PI) {
+        ang += Ed;
+      }
+      let steer = Math.atan(Ae.wheels.length / (dist / 2 / Math.sin(Math.abs(ang))));
+      if (!isFinite(steer)) steer = 0;
+      if (ang > 0) steer = -steer;
+      steer = Math.max(Math.min(Ae.metrics.maxSteer, steer), -Ae.metrics.maxSteer);
+      inp.steer = ad.pSteer * 0.5 + steer * 0.5;
+      ad.pSteer = inp.steer;
+      ad.targetSpeed = t.speed;
+      const v = Ae.speed;
+      if (v > t.speed + 0.2) {
+        inp.accel = 0;
+        inp.brake = Math.min(1, 0.1 + (v - t.speed) * 0.25);
+      } else if (v < t.speed) {
+        inp.accel = Ae.metrics.accel * Math.max(0.1, Math.min(1, (t.speed - v) / 2));
+        inp.brake = 0;
+      } else {
+        inp.accel = 0;
+        inp.brake = 0;
+      }
+      if (t.speed <= 0 && v < 0.3) {
+        inp.accel = 0;
+        inp.brake = 1;
+      }
+      return true;
+    } catch (wrErr) {
+      return false;
+    }
+  };
   const laneNextWidth = prevW => {
     laneSync();
     return Yt;
@@ -3492,6 +4110,10 @@
   // texture is flattened to clean asphalt first so its baked centre line is gone.
   Xt.onBeforeCompile = e => {
     e.uniforms.uMarkings = laneU.uMarkings;
+    try {
+      laneU.uHand.value = WR_hand();
+    } catch (wrErr) {}
+    e.uniforms.uHand = laneU.uHand;
     e.vertexShader = e.vertexShader.replace(
       "#include <common>",
       "#include <common>\n  attribute vec3 laneParam;\n  varying vec3 vLaneParam;\n"
@@ -3502,11 +4124,11 @@
     );
     e.fragmentShader = e.fragmentShader.replace(
       "#include <map_pars_fragment>",
-      "#include <map_pars_fragment>\n  varying vec3 vLaneParam;\n  uniform float uMarkings;\n"
+      "#include <map_pars_fragment>\n  varying vec3 vLaneParam;\n  uniform float uMarkings;\n  uniform float uHand;\n"
     );
     e.fragmentShader = e.fragmentShader.replace(
       "#include <map_fragment>",
-      "#include <map_fragment>\n\n  if(uMarkings > 0.5) {\n    float hw = max(0.5, vLaneParam.x);        // local road half-width (m)\n    float total = max(1.0, vLaneParam.y);     // lane count across the road\n    float dratio = vLaneParam.z;              // divider offset / half-width\n    float S = (vUv.x - 0.5) * 2.0 * hw;        // signed lateral position (m)\n    float laneW = 2.0 * hw / total;\n    float divOff = hw * dratio;\n    float bwd = total * (1.0 + dratio) * 0.5;  // oncoming-lane count\n    float aa = 0.05;\n    float lw = 0.10;                           // half line width (m)\n    // flatten texture to clean asphalt (removes any baked-in markings)\n    float gy = min(dot(diffuseColor.rgb, vec3(0.3333)), 0.46);\n    diffuseColor.rgb = vec3(gy);\n    float k = floor((S - divOff) / laneW + 0.5);\n    float boundary = divOff + k * laneW;\n    // same-direction lane lines: dashed (longitudinal UV drives the dash)\n    float dash = step(0.4, fract(vUv.y * 0.5));\n    // fade a lane line as it nears the carriageway edge, so a lane that grows in\n    // (or merges out) as the road widens/narrows appears/disappears smoothly\n    float edgeFade = smoothstep(hw - 0.10, hw - 0.45, abs(boundary));\n    float laneLine = 0.0;\n    if(abs(k) >= 1.0) {\n      laneLine = (1.0 - smoothstep(lw - aa, lw + aa, abs(S - boundary))) * dash * edgeFade;\n    }\n    // edge lines: solid\n    float edge = 1.0 - smoothstep(lw - aa, lw + aa, abs(abs(S) - (hw - 0.30)));\n    float white = max(laneLine, edge);\n    diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.93, 0.93, 0.93), white);\n    // opposing-traffic divider: solid yellow (only when there are oncoming lanes)\n    if(bwd > 0.5) {\n      float yellow = 1.0 - smoothstep(lw - aa, lw + aa, abs(S - divOff));\n      diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.90, 0.74, 0.20), yellow);\n    }\n  }\n"
+      "#include <map_fragment>\n\n  if(uMarkings > 0.5) {\n    float hw = max(0.5, vLaneParam.x);        // local road half-width (m)\n    float total = max(1.0, vLaneParam.y);     // lane count across the road\n    float dratio = vLaneParam.z;              // divider offset / half-width\n    float S = (0.5 - vUv.x) * 2.0 * hw * uHand; // lateral position (m), + toward the ego side\n    float laneW = 2.0 * hw / total;\n    float divOff = hw * dratio;\n    float bwd = total * (1.0 + dratio) * 0.5;  // oncoming-lane count\n    float aa = 0.05;\n    float lw = 0.10;                           // half line width (m)\n    // flatten texture to clean asphalt (removes any baked-in markings)\n    float gy = min(dot(diffuseColor.rgb, vec3(0.3333)), 0.46);\n    diffuseColor.rgb = vec3(gy);\n    float k = floor((S - divOff) / laneW + 0.5);\n    float boundary = divOff + k * laneW;\n    // same-direction lane lines: dashed (longitudinal UV drives the dash)\n    float dash = step(0.4, fract(vUv.y * 0.5));\n    // fade a lane line as it nears the carriageway edge, so a lane that grows in\n    // (or merges out) as the road widens/narrows appears/disappears smoothly\n    float edgeFade = smoothstep(hw - 0.10, hw - 0.45, abs(boundary));\n    float laneLine = 0.0;\n    if(abs(k) >= 1.0) {\n      laneLine = (1.0 - smoothstep(lw - aa, lw + aa, abs(S - boundary))) * dash * edgeFade;\n    }\n    // edge lines: solid\n    float edge = 1.0 - smoothstep(lw - aa, lw + aa, abs(abs(S) - (hw - 0.30)));\n    float white = max(laneLine, edge);\n    diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.93, 0.93, 0.93), white);\n    // opposing-traffic divider: solid yellow (only when there are oncoming lanes)\n    if(bwd > 0.5) {\n      float yellow = 1.0 - smoothstep(lw - aa, lw + aa, abs(S - divOff));\n      diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.90, 0.74, 0.20), yellow);\n    }\n  }\n"
     );
   };
   let Jt = lt.wallGenHorizon;
@@ -3928,11 +4550,16 @@
       i.gfa = i.n.gfa + i.t * (i.n.next.gfa - i.n.gfa);
       i.ga = Math.max(Math.abs(i.g), Math.abs(i.h)) / 3.6;
       i.w += Ut + i.ga;
+      if (WR_decoC()) {
+        i.w += WR_apron(i);
+      }
       i.y -= 0.01 + i.gfa * 0.01;
       i.ga = 1 - i.ga * i.ga;
       ai.rm = 4 + Math.min(0.75, Math.max(0.4, i.ga)) * 16;
       if (i.d < i.w + ai.rm) {
-        if (i.d < i.w && !i.n.bridge) {
+        if (i.n.wrDeck) {
+          ai.lh = Math.min(this.getHeight(e, t), i.y);
+        } else if (i.d < i.w && !i.n.bridge) {
           ai.lh = i.y;
         } else {
           ai.lt = Math.max(0, Math.min(1, (i.d - i.w) * 2 / ai.rm));
@@ -3960,7 +4587,9 @@
       i.ga = 1 - i.ga * i.ga;
       ai.rm = 4 + Math.min(0.75, Math.max(0.4, i.ga)) * 16;
       if (i.d < i.w + ai.rm) {
-        if (i.d < i.w && !i.n.bridge) {
+        if (i.n.wrDeck) {
+          n = Math.min(s(e, t), i.y);
+        } else if (i.d < i.w && !i.n.bridge) {
           n = i.y;
         } else {
           let a = Math.max(0, Math.min(1, (i.d - i.w) * 2 / ai.rm));
@@ -4056,6 +4685,7 @@
         }
         this.heights[t] = s;
         this.roadProx[t] = i;
+        if (WR_decoC()) WR_vegNear(this, t, n.n, i, a, o);
         this.treeMask[t] = 0;
         this.verts[e] = a - this.tileset.origin.x;
         this.verts[e + 1] = s - this.tileset.origin.y;
@@ -4711,6 +5341,9 @@
     clearCache() {
       if (!(this.cacheCount <= this.maxCached)) {
         for (vi.ox in this.cache) {
+          if (!this.cacheAccess[vi.ox]) {
+            this.cacheAccess[vi.ox] = {};
+          }
           for (vi.oz in this.cache[vi.ox]) {
             if (this.cacheAccess[vi.ox][vi.oz]) {
               this.cacheAccess[vi.ox][vi.oz] = false;
@@ -6494,8 +7127,8 @@
       if (e.i - t.i < 1) {
         if (e.i == t.i) {
           this.p.copy(e.p);
-          this.p.x += e.n.x * (Yt + 1.1) * this.side;
-          this.p.z += e.n.z * (Yt + 1.1) * this.side;
+          this.p.x += e.n.x * ((WR_onC() ? e.w : Yt) + 1.1) * this.side;
+          this.p.z += e.n.z * ((WR_onC() ? e.w : Yt) + 1.1) * this.side;
           ta.addObject(ea.WallCap, this.p, Math.PI - e.a, e.i);
         }
         return null;
@@ -6531,7 +7164,7 @@
       this.mesh.material = Jn;
     }
     getDistFromGradient(e) {
-      return Yt + 1;
+      return (WR_onC() && this.drawNode ? this.drawNode.w : Yt) + 1;
     }
     drawSegment(e) {
       this.seg = e;
@@ -6727,6 +7360,9 @@
       this.active.splice(a, 0, e);
     }
     addObject(e, t, i, s, n = null) {
+      if (WR_decoC() && !WR_objectOk(e, s)) {
+        return;
+      }
       if (!(e in $n)) {
         console.error("Unrecognised roadside object type ", e);
         return;
@@ -7824,10 +8460,15 @@
       if (!e) {
         return;
       }
+      e = WR_wallSeg(e);
+      if (!e) {
+        return;
+      }
       let t = e.startNode;
       while (t.i < e.endNode.i) {
-        if (!t.rWallDist || t.rWallDist > e.distance) {
-          t.rWallDist = e.distance;
+        const wrDist = WR_wallMag(t, e.distance);
+        if (!t.rWallDist || t.rWallDist > wrDist) {
+          t.rWallDist = wrDist;
           t.wallSide = -1;
         }
         t = t.next;
@@ -7838,10 +8479,15 @@
       if (!e) {
         return;
       }
+      e = WR_wallSeg(e);
+      if (!e) {
+        return;
+      }
       let t = e.startNode;
       while (t.i < e.endNode.i) {
-        if (!t.lWallDist || t.lWallDist > -e.distance) {
-          t.lWallDist = -e.distance;
+        const wrDist = WR_wallMag(t, -e.distance);
+        if (!t.lWallDist || t.lWallDist > wrDist) {
+          t.lWallDist = wrDist;
           t.wallSide = 1;
         }
         t = t.next;
@@ -7964,13 +8610,14 @@
           var e;
           var t;
           var i;
-          if (this.placementNode.da < -0.1) {
+          if (this.placementNode.da * WR_hand() < -0.1) {
             s = Fa - ((e = this.placementNode.prev) === null || e === undefined || (t = e.prev) === null || t === undefined || (i = t.prev) === null || i === undefined ? undefined : i.a) || this.placementNode.a;
             this.placementPos.set(this.placementNode.p.x + this.placementNode.n.x * (this.placementNode.w + 1), this.placementNode.p.y, this.placementNode.p.z + this.placementNode.n.z * (this.placementNode.w + 1));
           } else {
             s = Fa - this.placementNode.a;
             this.placementPos.set(this.placementNode.p.x - this.placementNode.n.x * (this.placementNode.w + 1), this.placementNode.p.y, this.placementNode.p.z - this.placementNode.n.z * (this.placementNode.w + 1));
           }
+          WR_mirrorSign(this.placementPos, this.placementNode);
           if (this.turnTail.i >= this.lastSignIndex && this.turnTail.i - this.lastSignIndex < 5) {
             this.combineWithLastGradSign(this.turnTail.i, s);
           }
@@ -8039,12 +8686,13 @@
           var i;
           var s;
           e = Fa - this.placementNode.a;
-          if (this.placementNode.da < -0.1) {
+          if (this.placementNode.da * WR_hand() < -0.1) {
             this.placementPos.set(this.placementNode.p.x + this.placementNode.n.x * (this.placementNode.w + 1), this.placementNode.p.y, this.placementNode.p.z + this.placementNode.n.z * (this.placementNode.w + 1));
             e = Fa - ((t = this.placementNode.prev) === null || t === undefined || (i = t.prev) === null || i === undefined || (s = i.prev) === null || s === undefined ? undefined : s.a) || this.placementNode.a;
           } else {
             this.placementPos.set(this.placementNode.p.x - this.placementNode.n.x * (this.placementNode.w + 1), this.placementNode.p.y, this.placementNode.p.z - this.placementNode.n.z * (this.placementNode.w + 1));
           }
+          WR_mirrorSign(this.placementPos, this.placementNode);
           this.lastSignIndex = this.gradTail.i;
           this.lastSignPos.copy(this.placementPos);
           this.lastSignRot = e;
@@ -9806,13 +10454,13 @@
           };
           s = ii(e.position[0] * Tt + this.originPos.x, e.position[1] * Tt + this.originPos.z, this.originNode, false);
           s.e = Ut + Math.abs(s.da);
-          if (s.d - (s.w + s.e) > 2) {
+          if (s.d - (s.w + s.e) > 2 && (!WR_decoC() || WR_nearTreeOk(s.n, s.d - s.w, e.position[0] * Tt + this.originPos.x, e.position[1] * Tt + this.originPos.z))) {
             this.trees.push(e);
           }
         }
       } else if (this.originNode.dswl || this.originNode.dswr) {
         let e = ii(this.originPos.x + 5, this.originPos.z + 5, this.originNode);
-        if (e.d < e.w + 4 && (e.s > 0 && this.originNode.dswl || e.s < 0 && this.originNode.dswr)) {
+        if (e.d < e.w + 4 && (e.s > 0 && this.originNode.dswl || e.s < 0 && this.originNode.dswr) && (!WR_decoC() || WR_nearTreeOk(e.n, e.d - e.w, this.originPos.x + 5, this.originPos.z + 5))) {
           let t = (e.w + 2 - e.d) / 10;
           if (t > 0 && t < 0.2) {
             this.trees.push({
@@ -9874,8 +10522,8 @@
         if (Mo.r < 2) {
           Mo.tm *= Mo.r / 2;
         }
-        this.treeMask[Mo.ind] = Mo.tm;
-        if (this.renderFoliage && (Mo.grassProb = Mo.j < this.res1 && Mo.r > 0.2 && Mo.r < 20 ? Mo.h > 2 ? this.grads[Mo.ind] < 0.2 ? 1 : 0.4 - this.grads[Mo.ind] : Mo.h - 1 : 0, Mo.grassProb > bo.next())) {
+        this.treeMask[Mo.ind] = this.wrVeg && this.wrVeg[Mo.ind] < 3 ? 0 : Mo.tm;
+        if (this.renderFoliage && !(this.wrVeg && this.wrVeg[Mo.ind] === 0) && (Mo.grassProb = Mo.j < this.res1 && Mo.r > 0.2 && Mo.r < 20 ? Mo.h > 2 ? this.grads[Mo.ind] < 0.2 ? 1 : 0.4 - this.grads[Mo.ind] : Mo.h - 1 : 0, Mo.grassProb > bo.next())) {
           if (Mo.r < Ut) {
             Mo.h -= Ut - Mo.r;
           } else {
@@ -10397,7 +11045,7 @@
                   this.leftWallNodes.push(Po.rd.n);
                   Po.leftIndex = this.wallsToDraw.length;
                 }
-                Po.d = Lo + 0.1;
+                Po.d = (WR_onC() ? Po.rd.n.w + 1.25 : Lo) + 0.1;
                 Po.na.set(Po.rd.n.p.x - Po.rd.n.n.x * Po.d * Po.rd.s, Po.rd.n.p.z - Po.rd.n.n.z * Po.d * Po.rd.s);
                 this.wallsToDraw.push([Po.node[0], Po.node[1], Po.na.x - this.originPos.x - Po.offset[0], Po.na.y - this.originPos.z - Po.offset[1], Po.rd.n]);
                 this.wallOffsets.push(Po.offset);
@@ -10471,8 +11119,12 @@
           Po.nextVert.x += Po.fieldToTile.x;
           Po.nextVert.y += Po.fieldToTile.z;
           Po.byWater = Po.h < 5;
+          Po.wrClear = WR_decoC() && WR_clearAt(Po.nextVert.x + this.originPos.x, Po.nextVert.y + this.originPos.z);
+          if (Po.wrClear) {
+            Po.byWater = true;
+          }
           Po.h -= Po.hOffset;
-          if (Po.nearWall && jh.value.detailLodIndex > 0) {
+          if (Po.nearWall && jh.value.detailLodIndex > 0 && !Po.wrClear) {
             this.verts[this.curVertIndex++] = Po.nextVert.x + Po.ti.x * 0.2;
             this.verts[this.curVertIndex++] = Po.h;
             this.verts[this.curVertIndex++] = Po.nextVert.y + Po.ti.y * 0.2;
@@ -10557,10 +11209,10 @@
           Po.target = this.leftWallNodes[Po.ci + 1];
           if (Po.target.i - Po.curNode.i < 30) {
             while (Po.curNode.i <= Po.target.i) {
-              Po.curNode.dswl = Lo;
+              if (WR_wallsAt(Po.curNode)) Po.curNode.dswl = WR_onC() ? Po.curNode.w + 1.25 : Lo;
               Po.curNode = Po.curNode.next;
             }
-          } else if (!Po.curNode.prev?.dswl) {
+          } else if (!Po.curNode.prev?.dswl && WR_wallsAt(Po.curNode)) {
             Po.curNode.dsel = true;
           }
         }
@@ -10573,10 +11225,10 @@
           Po.target = this.rightWallNodes[Po.ci + 1];
           if (Po.target.i - Po.curNode.i < 30) {
             while (Po.curNode.i <= Po.target.i) {
-              Po.curNode.dswr = -Lo;
+              if (WR_wallsAt(Po.curNode)) Po.curNode.dswr = WR_onC() ? -(Po.curNode.w + 1.25) : -Lo;
               Po.curNode = Po.curNode.next;
             }
-          } else if (!Po.curNode.prev?.dswr) {
+          } else if (!Po.curNode.prev?.dswr && WR_wallsAt(Po.curNode)) {
             Po.curNode.dser = true;
           }
         }
@@ -10819,6 +11471,9 @@
         Zo.index = e * this.res1 * 3 + Zo.i * 3;
         Zo.index3 = e * this.res1 + Zo.i;
         Zo.tm = this.treeMap[Zo.index3];
+        if (Zo.tm != 0 && WR_decoC() && WR_clearAt(this.originPos.x + e * 10 + 5, this.originPos.z + Zo.i * 10 + 5)) {
+          Zo.tm = 0;
+        }
         if (Zo.tm != 0 && (Zo.doContinue = false, this.heights[Zo.index3] < 0 && (this.treeMask[Zo.index3] = 0, Zo.doContinue = true), this.heights[Zo.index3 + 1] < 0 && (this.treeMask[Zo.index3 + 1] = 0, Zo.doContinue = true), this.heights[Zo.index3 + this.res1] < 0 && (this.treeMask[Zo.index3 + this.res1] = 0, Zo.doContinue = true), this.heights[Zo.index3 + 1 + this.res1] < 0 && (this.treeMask[Zo.index3 + 1 + this.res1] = 0, Zo.doContinue = true), !Zo.doContinue)) {
           if (this.grads[Zo.index] > 0.2) {
             this.treeMask[Zo.index3] = 0;
@@ -11078,9 +11733,11 @@
       let s = t.topography;
       this.topoIndex = this.topoList.indexOf(s);
       delete this.heightmap;
-      this.heightmap = new wi(e, Vs.topography[s].heightmap);
-      bt(Vs.topography[s].smoothWindow);
-      Vt(Vs.topography[s].roadWidth);
+      const wrTerrain = WR_terrain(Vs.topography[s]);
+      this.heightmap = new wi(e, wrTerrain.heightmap);
+      WR_carve(this.heightmap);
+      bt(wrTerrain.smoothWindow);
+      Vt(wrTerrain.roadWidth);
       if (!Hs) {
         this.initSea();
       }
@@ -13609,6 +14266,10 @@
       return this.sceneMeta;
     }
     set(e, t, i = false) {
+      if (e == "sceneName" && t === "Planet") {
+        console.warn("SceneConfig: the Off-world (Planet) scene is unavailable (its assets are not shipped); staying on " + this.value.sceneName);
+        return;
+      }
       if (i || !d.value) {
         if (e == "verticalFov") {
           Ct = t;
@@ -13627,7 +14288,10 @@
       for (t in this.value) {
         e = window.localStorage.getItem(Dh[t]) || Ch[t];
         if (t == "sceneName") {
-          if (!(e in yh)) {
+          if (e === "Planet") {
+            console.warn("SceneConfig: the Off-world (Planet) scene is unavailable (its assets are not shipped); loading Hills");
+            e = Ch.sceneName;
+          } else if (!(e in yh)) {
             console.warn("Loaded unrecognsied scene name " + e + ", restoring default");
             e = Ch.sceneName;
           }
@@ -13710,7 +14374,7 @@
       } catch (Cu) {}
     }
     getConfigKey() {
-      return this.value.seed + "_" + this.value.sceneName + "_" + this.value.topography;
+      return this.value.seed + "_" + this.value.sceneName + "_" + this.value.topography + WR_suffix();
     }
   }();
   var jh = Nh;
@@ -13882,8 +14546,9 @@
       return this.playerProfile;
     }
     recordSeed(e) {
-      if (!this.playerProfile.seeds.includes(e)) {
-        this.playerProfile.seeds.push(e);
+      const pdSeeds = this.playerProfile && this.playerProfile.seeds;
+      if (Array.isArray(pdSeeds) && !pdSeeds.includes(e)) {
+        pdSeeds.push(e);
       }
     }
     savePlayerProfile() {
@@ -14255,6 +14920,7 @@
       this.revert();
       laneSync();
       this.rand = new window.alea(e);
+      WR_begin(e, jh.initialNode);
       si.head = {
         i: 0,
         p: new r.W(t.x, this.heightmap.getXZ(t.x, t.z, this.heightmap.midlineDepth), t.z),
@@ -14262,7 +14928,7 @@
           x: 1,
           z: 0
         },
-        a: Math.PI / 2,
+        a: WR_pose0() ? WR_pose0().a : Math.PI / 2,
         da: 0,
         t: 0,
         c: new r.W(),
@@ -14276,6 +14942,7 @@
         prev: null
       };
       laneStampNode(si.head);
+      WR_stamp(si.head);
       si.tail = si.head;
       si.vehicleNode = si.head;
       si.vehicleIndex = si.head.i;
@@ -14422,6 +15089,7 @@
       cl.gradLon = (cl.feelAvg - cl.feelA) / cl.feelDist;
       cl.gradLon /= dl;
       cl.bT = 0;
+      if (!WR_on()) {
       if (cl.feelDif !== 0) {
         cl.bT = (cl.feelAvg - cl.feelA) / cl.feelDif;
       }
@@ -14730,6 +15398,9 @@
       if (this.isStraight) {
         cl.bT = 0;
       }
+      } else {
+        cl.bT = WR_steer(si.tail.i);
+      }
       this.prevT = cl.bT;
       cl.bDir = si.tail.a - cl.bT * rl;
       if (cl.bDir < -Math.PI) {
@@ -14772,6 +15443,7 @@
         prev: si.tail
       };
       laneStampNode(i);
+      WR_stamp(i);
       if (this.bridging || this.isStraight && i.p.y <= 2) {
         i.bridge = true;
       }
@@ -15594,6 +16266,7 @@
       i.h = this.heightmap.getXZ(e, t);
       i.n.length = 0;
       i.n.push(0, 1, 0);
+      if (WR_openC()) WR_openGround(e, t, i);
       return i;
     }
     testHeight(e, t) {
@@ -16720,6 +17393,11 @@
       return s || this.heightmap.getXZ(e.x, e.z, i);
     }
     getOriginPose(e = 0) {
+      const wrPose = WR_pose0();
+      if (wrPose) {
+        this.vehicleOrigin.set(wrPose.x, this.getHeightAt(wrPose.x, wrPose.z), wrPose.z);
+        return this.vehicleOrigin;
+      }
       let t = new window.alea(Ze);
       let i = 0 + e * 500;
       let s = e * 500;
@@ -17802,7 +18480,7 @@
       console.log("Got a new record!");
     }
     submitRecord(e, t, i, s, n = "Anonymous") {
-      if (Wh.value) {
+      if (Wh.value && !WR_on()) {
         Wh.value.emit("challengeRecord", {
           key: i,
           topography: e,
@@ -17853,7 +18531,7 @@
       }
     }
     checkRecordBreak(e, t, i) {
-      return !(e < 1) && (this.tr = t.personal[od.view.topography][od.view.vehicle], (e < this.tr || this.tr < 0) && (t.personal[od.view.topography][od.view.vehicle] = e, true));
+      return !WR_on() && !(e < 1) && (this.tr = t.personal[od.view.topography][od.view.vehicle], (e < this.tr || this.tr < 0) && (t.personal[od.view.topography][od.view.vehicle] = e, true));
     }
     updateFastestMile(e) {
       nd.live.value += e * 1000 / 1000;
@@ -18637,6 +19315,7 @@
       this.steerSpeed = 0;
     }
     update(e) {
+      if (WR_openC() && WR_openAuto(this, e)) return;
       this.vehicleAccel = (Ae.speed - this.pVehicleSpeed) / e;
       this.pVehicleSpeed = Ae.speed;
       Yd.m = ii(Ae.frontAxlePosition.x, Ae.frontAxlePosition.z, si.vehicleNode, true);
@@ -18656,7 +19335,7 @@
       if (!(_laneHalf > 0.2)) _laneHalf = Math.max(0.2, _hw - Ae.wheels.width / 2);
       // ego-lane centre derived from the local node geometry; egoRatio ramps with
       // the road so the line slides into the new lane exactly where the road does.
-      let _egoTarget = _hw * _egoRatio;
+      let _egoTarget = _hw * _egoRatio * WR_hand();
       this.roadEdgeProximity = (Yd.m.d * Yd.m.s - _egoTarget) / _laneHalf;
       if (this.roadEdgeProximity < 0) {
         this.roadEdgeProximity = Math.max(-1, Math.min(0, (this.roadEdgeProximity + 0.5) * 2));
@@ -18746,6 +19425,9 @@
       }
       this.inputs.steer = Math.max(Math.min(Ae.metrics.maxSteer, this.inputs.steer), -Ae.metrics.maxSteer);
       this.targetSpeed = this.lookahead;
+      const wrVmax = WR_vmaxAhead(si.vehicleNode, Ae.position.x, Ae.position.z);
+      const wrVmaxBound = wrVmax < this.targetSpeed;
+      if (wrVmaxBound) this.targetSpeed = wrVmax;
       if (Ae.speed > this.targetSpeed) {
         this.targetDecel = (this.targetSpeed * this.targetSpeed - Ae.speed * Ae.speed) / (Yd.dist * 2);
         this.inputs.accel = 0;
@@ -18754,11 +19436,13 @@
         } else {
           this.brakeThreshold = Math.max(1.05, 1.5 - this.bendinessMax * Ae.metrics.brake / 4);
         }
+        if (wrVmaxBound) this.brakeThreshold = Math.min(this.brakeThreshold, 1.01);
         this.brakeFactor = 1 + this.bendinessMax * 3;
         this.brakeFactor *= 1 - (Ae.slip * 5 + Math.abs(this.inputs.steer) * 3);
         if (Ae.speed / this.targetSpeed > this.brakeThreshold) {
           this.inputs.brake = Ae.speed / this.targetSpeed - 1;
           this.inputs.brake *= this.brakeFactor;
+          if (wrVmaxBound) this.inputs.brake = Math.max(this.inputs.brake, (Ae.speed / this.targetSpeed - 1) * WR_VMAX_BRAKE);
           this.inputs.brake = Math.min(1, this.inputs.brake);
         } else {
           this.inputs.brake = 0;
@@ -18769,6 +19453,7 @@
       } else {
         if (Ae.speed > this.targetSpeed * 0.8) {
           this.inputs.accel = Ae.metrics.accel * (1 - Math.max(0.1, (Ae.speed - this.targetSpeed * 0.8) / (this.targetSpeed * 0.2)));
+          if (wrVmaxBound) this.inputs.accel = Ae.metrics.accel * Math.min(1, Math.max(0.1, (this.targetSpeed - Ae.speed) / (this.targetSpeed * WR_VMAX_HOLD)));
         } else {
           this.inputs.accel = Ae.metrics.accel;
         }
@@ -18789,10 +19474,10 @@
     updateTarget() {
       const pdBend = Ae.metrics.bendSpeed || 15;
       if (Fe.value.autodriveSide == 0) {
-        this.lookahead = pdBend + this.bendinessVal * (Ae.metrics.topSpeed * 0.8 - pdBend);
+        this.lookahead = pdBend + this.bendinessVal * (WR_cruiseTop(Ae.metrics.topSpeed * 0.8, si.vehicleNode, Ae.metrics.topSpeed) - pdBend);
         this.maxTargetDist = 10 + Math.max(0, Math.min(this.lookahead, Ae.speed) - 10);
       } else {
-        this.lookahead = pdBend + this.bendinessVal * (Ae.metrics.topSpeed * 0.6 - pdBend);
+        this.lookahead = pdBend + this.bendinessVal * (WR_cruiseTop(Ae.metrics.topSpeed * 0.6, si.vehicleNode, Ae.metrics.topSpeed) - pdBend);
         this.maxTargetDist = Ae.wheels.length + 2 + Ae.speed / 4;
       }
       if (this.targetPos.distanceTo(Ae.position) < this.maxTargetDist) {
@@ -18825,7 +19510,8 @@
       // enabled the side setting is overridden to the forward lane — "None"
       // (road centre) and "Right" (oncoming lane) would drive the autopilot
       // head-on into traffic.
-      const adSide = trafficLaneCentred() ? -1 : Fe.value.autodriveSide;
+      // Right-hand traffic: the ego's side is +n (WR_hand() -1).
+      const adSide = WR_hand() * (trafficLaneCentred() ? -1 : Fe.value.autodriveSide);
       const adOffset =
         (adNode.laneIsDefault === false && adNode.laneEgoRatio != null
           ? adNode.laneEgoRatio * adNode.w
@@ -19438,6 +20124,15 @@
       Ae.setHeadlightColour(Ae.headlightColour);
     }
     setPose(e, t, i, s, n = false) {
+      if (WR_openC()) {
+        const wrPose = WR_openPose(Ae.position.x, Ae.position.z, Ae.heading);
+        if (wrPose) {
+          e = wrPose.x;
+          i = wrPose.z;
+          s = wrPose.h;
+          t = zl.getHeightAt(e, i);
+        }
+      }
       for (; s < 0;) {
         s += Math.PI * 2;
       }
@@ -19649,17 +20344,32 @@
           // s: sign, w: interpolated road width, ... } (see deobfuscated ~3209).
           let _moff = NaN;
           let _mhalf = null;
-          if (si.vehicleNode) {
+          if (WR_openC()) {
+            // Open world (WP20): the street under the car, from the facade.
+            const _ol = WR_openLane();
+            if (_ol) {
+              _moff = _ol.off;
+              _mhalf = _ol.half;
+            }
+          } else if (si.vehicleNode) {
             const _mp = ii(Ae.position.x, Ae.position.z, si.vehicleNode, true);
             if (_mp) {
-              // Lane position relative to the EGO LANE CENTER. With multi-lane
-              // roads the engine publishes the resolved lane geometry on
-              // window.LaneRoads._resolved; use it when present and non-default.
-              let _geom = null;
-              try { _geom = (typeof window !== "undefined" && window.LaneRoads) ? window.LaneRoads._resolved : null; } catch (_g) { _geom = null; }
-              if (_geom && !_geom.isDefault) {
-                _moff = (_mp.d * _mp.s) - _geom.egoCenterSigned; // signed deviation from ego-lane center
-                _mhalf = _geom.laneWidth / 2; // lane half-width (center to boundary)
+              // Lane position relative to the EGO LANE CENTER, from the lane
+              // stamps of the road under the car, so a lane change tapering in,
+              // or a guided world's stamps, apply exactly where the road
+              // changes. _mp.n is the node behind the car and _mp.t the
+              // fraction to the next one; the lane fields are interpolated
+              // along that segment like the half-width _mp.w, so the lane
+              // centre moves smoothly through a taper.
+              const _ln = _mp.n;
+              if (_ln && _ln.laneIsDefault === false && _ln.laneEgoRatio != null && _ln.laneWidth > 0) {
+                const _lx = _ln.next && _ln.next.laneIsDefault === false && _ln.next.laneEgoRatio != null && _ln.next.laneWidth > 0 ? _ln.next : _ln;
+                const _lt = _mp.t || 0;
+                const _ler = _ln.laneEgoRatio + (_lx.laneEgoRatio - _ln.laneEgoRatio) * _lt;
+                // The stamp measures toward the ego's side (the driver's left
+                // in left-hand traffic); d * s is + to the left.
+                _moff = (_mp.d * _mp.s) - WR_hand() * _ler * _mp.w; // signed deviation from ego-lane center
+                _mhalf = (_ln.laneWidth + (_lx.laneWidth - _ln.laneWidth) * _lt) / 2; // lane half-width (center to boundary)
               } else {
                 // Default single carriageway: original behaviour. The engine
                 // treats |rawProx| = 0.5 as the nominal driving line, so the
@@ -19683,7 +20393,8 @@
             lateralOffset: _moff,
             laneHalfL: _mhalf,
             laneHalfR: _mhalf,
-            nodeIndex: si.vehicleIndex,
+            // An open world has no road nodes (the dummy road stands still).
+            nodeIndex: WR_openC() ? null : si.vehicleIndex,
             onRoad: Ae.onRoad,
             collided: this.didCollide,
             vehicle: Fe.value.type,
@@ -20262,7 +20973,7 @@
         Ae.onRoad = Ae.onRoad || t.onRoad;
         $d.airborne = $d.airborne || t.groundHeight < t.worldPos.y - 1;
         $d.grounded = $d.grounded || t.onRoad && t.worldPos.y < t.groundHeight + 0.1;
-        if ($d.ground.w && ie.Barriers) {
+        if ($d.ground.w && (ie.Barriers || $d.ground.wSolid === true)) {
           t.wd = $d.ground.wd;
           t.wn = $d.ground.wn;
           t.ws = $d.ground.ws;
@@ -20374,7 +21085,7 @@
       this.collisionStrength = 0;
     }
     collideWallEnd(e) {
-      if (!this.collisionsDisabled) {
+      if (!this.collisionsDisabled && !(e.groundState && e.groundState.wSolid === true)) {
         this.tVec.copy(e.tPos);
         e.tPos.copy(e.pPos);
         e.pPos.copy(this.tVec);
@@ -20424,7 +21135,7 @@
             if ($d.closest.n.i > si.vehicleNode.i) {
               this.targetVehicleNodeIndex = $d.closest.n.i;
             }
-            if (!ql.value.edge && !zl.testFarGrid(Ae.position.x, Ae.position.z)) {
+            if (!WR_openC() && !ql.value.edge && !zl.testFarGrid(Ae.position.x, Ae.position.z)) {
               ql.set("edge", true);
               el.sendUpdate("achievment", "edge");
             }
@@ -20468,6 +21179,7 @@
           }
         }
         Bh.dist = (si.vehicleNode.i - si.initIndex + jh.accumulatedProgress) * 10;
+        if (WR_openC()) WR_openNode();
         if (this.analytics.rawDS > this.nextUpdateDistance) {
           this.nextUpdateDistance = this.analytics.rawDS + this.nextUpdateIncrement;
           if (this.nextUpdateIncrement < this.maxUpdateIncrement) {
@@ -20664,7 +21376,7 @@
       // side.
       const rnOffset =
         (e.laneIsDefault === false && e.laneEgoRatio != null ? e.laneEgoRatio * e.w : Yt / 2) *
-        (trafficLaneCentred() ? -1 : Fe.value.autodriveSide);
+        WR_hand() * (trafficLaneCentred() ? -1 : Fe.value.autodriveSide);
       if (this.autodrive) {
         this.setPose(e.p.x + e.n.x * rnOffset, e.p.y, e.p.z + e.n.z * rnOffset, Math.PI / 2 - t, true);
       } else {
@@ -21183,6 +21895,7 @@
     }
     pregenerate() {
       d.set(true);
+      WR_reset();
       el.sendUpdate("sceneConfigChange", {
         ...jh.value,
         initNode: jh.initialNode,
@@ -21259,6 +21972,7 @@
       It.shadow.map = null;
     }
     generate() {
+      if (WR_defer(() => this.generate())) return;
       this.loadProgress = 0;
       this.midlineDidReset = true;
       this.loadStages.push({
@@ -21543,6 +22257,7 @@
         this.camController.update(e);
         zl.update(e, t);
         trafficTick(e, this.vehicleController);
+        WR_tick(e);
       } catch (Cu) {
         console.error(Cu);
         this.onError(Cu.stack.toString());
@@ -21637,7 +22352,13 @@
           className: "splash-link",
           href: "http://creativecommons.org/licenses/by-nc-nd/4.0/",
           children: "CC BY-NC-ND 4.0 International License"
-        })]
+        }), Object(vc.jsx)("br", {}), "Map data \u00a9 ", Object(vc.jsx)("a", {
+          className: "splash-link",
+          href: "https://www.openstreetmap.org/copyright",
+          target: "_blank",
+          rel: "noopener noreferrer",
+          children: "OpenStreetMap contributors"
+        }), " (ODbL)"]
       }), t ? Object(vc.jsx)(Ic, {
         loadProgress: n,
         gameHasBegun: i,
@@ -21674,6 +22395,12 @@
               className: "about-link",
               href: "https://threejs.org/",
               children: "three.js"
+            }), Object(vc.jsx)("br", {}), "Map data - ", Object(vc.jsx)("a", {
+              className: "about-link",
+              href: "https://www.openstreetmap.org/copyright",
+              target: "_blank",
+              rel: "noopener noreferrer",
+              children: "\u00a9 OpenStreetMap contributors (ODbL)"
             }), Object(vc.jsx)("br", {}), "Off-world textures - ", Object(vc.jsx)("a", {
               className: "about-link",
               href: "https://mars.nasa.gov/mars2020/multimedia/raw-images/",
@@ -22885,8 +23612,8 @@
             },
             children: "scene"
           }), Object(vc.jsx)(Rp, {
-            options: ["HILLS", "OFF-WORLD"],
-            bgs: [Ap, yp],
+            options: ["HILLS"],
+            bgs: [Ap],
             selectedIndex: Ih.indexOf(v),
             onSelectIndex: e => {
               if (e < 2) {

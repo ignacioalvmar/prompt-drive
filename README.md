@@ -53,7 +53,9 @@ npm run build
 | `src/wheel/`                                | Steering-wheel & pedal input (`window.WheelControls`) |
 | `src/console/`                              | In-cabin center console / center stack (`window.CenterConsole`) |
 | `src/api/`                                  | Integration API (`window.PromptDrive`) — see [`API.md`](API.md) |
+| `worlds/`, `maps/`                          | OpenStreetMap world packs and routes through them (see below) |
 | `api-test.html`                             | Local API test console                      |
+| `world-viewer.html`, `tools/world-viewer/`  | World viewer: see a world pack, build a draft route, pick where the car starts |
 | `src-extracted/deobfuscated.js`             | Deobfuscated game bundle; input for patches |
 | `scripts/build-*.js`                        | Build pipeline                              |
 | `static/js/main.ca6b3355.chunk.original.js` | Minified upstream bundle for re-extraction  |
@@ -141,9 +143,52 @@ integration map are in
 - **Programmatic API** — `window.LaneRoads`: `get()`, `set({forward, backward, width})`
   (persists and applies ahead, ±1-clamped while driving), `apply()` (rebuild from start
   now), `subscribe(fn)`, `presets`, `resolved()` (the engine-published target geometry —
-  `{halfWidth, laneWidth, dividerOffset, egoCenterSigned, egoRatio, …}`, also read by the
-  metrics subsystem so lane metrics track the **ego lane**), `applied()` (the rounded
-  `{forward, backward}` layout currently under the car) and `driving()`.
+  `{halfWidth, laneWidth, dividerOffset, egoCenterSigned, egoRatio, …}`), `applied()`
+  (the rounded `{forward, backward}` layout currently under the car), `driving()` and
+  `locked()`. Lane metrics read the lane layout of the road under the car, so they track
+  the **ego lane** through a taper too.
+- **Guided worlds** — a guided world with its own lane table (`?world=test:lanes`, see
+  [`API.md`](API.md#guided-worlds-preview)) sets the lanes and speed limits of every road
+  node. The **road lanes** panel is then read-only and `LaneRoads.locked()` names the world;
+  changes made through the API are stored for roads without a table. A world can also
+  decorate its own roadside, zone by zone (`?world=test:deco`): urban, suburban, motorway
+  and industrial zones drop the engine's walls, guardrails and warning signs, and keep a
+  band beside the road free of grass and trees. Urban, suburban and industrial zones get
+  kerbs and sidewalks along both edges, streamed with the road and lit, darkened and fogged
+  like the rest of the scene (visual only: the car can drive over them;
+  `WorldRoads.scenery`, see [`API.md`](API.md#guided-worlds-preview)). The **highway**
+  (`?world=highway`) is an endless motorway laid out from the scene seed: long straights
+  and wide curves (radius 600-2,000 m) that never bring the road back on itself. You drive
+  one carriageway of 3 lanes at 130 km/h. Hard shoulders and guardrails line it, and a
+  concrete-barrier median separates it from the mirrored carriageway. Overpasses come every
+  1.2-2.5 km, with sign gantries and noise walls in between. The guardrails and the median
+  barrier stop the car, and the autopilot cruises its lane at about 128 km/h. The same seed
+  always gives the same highway. The **suburb** (`?world=suburban`) is an endless, curvy
+  collector laid out from the scene seed: straights of 80-300 m and curves of radius
+  40-200 m, one lane each way at 50 km/h, with kerbs and sidewalks. Detached houses stand on
+  20 m lots along it, most with gabled roofs, one or two storeys, some with a garage, and
+  about every other 160 m a cul-de-sac with a turning circle and houses of its own leaves
+  the road at rounded kerbs (scenery only: the car cannot turn into it). Trees and grass keep off the houses
+  and the paving. The same seed always gives the same streets and houses, chunk for chunk
+  (`WorldRoads.scenery.hashes()`). The **city** (`?world=urban`) is an endless walk through
+  a lattice of blocks laid out from the scene seed, on flat ground: it runs north and turns
+  east or west at about every other cross street, then back north, and never heads south,
+  so it never meets itself. One lane each way at 50 km/h between kerbs and 2.2 m sidewalks,
+  paved up to an unbroken street wall of 3-6 storey blocks (about one in eight an office),
+  with a cut-off corner building at every turn. Cross streets leave the road at rounded kerbs
+  for one block, joining it again further on or ending at closing buildings (scenery only). Every turn is a
+  tight 25 m corner, which the autopilot takes at the limit. At night about half of the
+  windows are lit, in a fixed pattern that changes from floor to floor; the facades glow,
+  and no light is added. The same seed always gives the same city, chunk for chunk. The
+  highway, the suburb, the city and the test worlds can also run
+  **right-hand traffic** (`?world=highway;hand:right`, or **Traffic** in the world section):
+  the ego, the autopilot, traffic, the lane markings, warning signs and the highway kit are
+  mirrored, on the same road. The rural road stays left-hand traffic. A **map world**
+  (`?map=ingolstadt-01@2026.12`) follows a real route through an OpenStreetMap extract
+  (see [OpenStreetMap world packs](#openstreetmap-world-packs)). The **world** section of the settings
+  sidebar shows the world running now and loads another one (the highway, the suburb, the city, a test table,
+  a map or a custom spec) or goes back to the rural road; agents use `PromptDrive.world.*` and the
+  `world.*` config keys ([`API.md`](API.md#worlds--world)).
 - **Width range** — very wide carriageways (≳18 m) forced onto hilly terrain bank steeply
   and look uneven, so lane width is capped to a well-behaved range; 1+1, 2+2 and one-way
   layouts render cleanly.
@@ -172,7 +217,10 @@ road with the ego vehicle. Design + engine integration map:
   per-node lane geometry from the lanes subsystem). A **front sensor** (~60 m,
   time-headway follower) slows a vehicle behind anything in its lane — another
   traffic vehicle or the ego — down to a **full stop**, and resumes when the
-  lane clears. Oncoming lanes are populated too (optional).
+  lane clears. Oncoming lanes are populated too (optional). Where a lane ends,
+  its vehicles keep to the narrowing carriageway and **zip-merge** with the
+  next lane, taking turns in road order. On a guided world with speed limits
+  ([`worlds-plan.md`](worlds-plan.md)), traffic keeps to the limit.
 - **Configuration** — settings panel → **traffic** section (below *road
   lanes*): enable, number of vehicles (density), speed, oncoming on/off; applies
   on reload (*Apply & restart*). Persists in `localStorage`
@@ -191,6 +239,12 @@ road with the ego vehicle. Design + engine integration map:
   scrape audio plays and the **driving-metrics collision counter records it**),
   pushes the vehicle, and marks it as a stopped hazard other traffic queues
   behind. Traffic vehicles clamp to the roadside barriers when shoved.
+- **Open worlds** — on `?world=open:…` the traffic drives the town's whole
+  street network: each vehicle picks its own turns, keeps its lane, follows
+  the vehicle ahead and takes junctions by street class, then turns across
+  oncoming traffic yield, then from the right. The autopilot follows and
+  yields too. Vehicles appear out of view or behind buildings and are
+  recycled 450 m away ([`worlds-plan.md`](worlds-plan.md) Appendix AD).
 - **Stopped-vehicle event** — spawn a stationary vehicle at a given distance
   ahead in a chosen lane, live: settings panel row, `RoadTraffic.spawnStopped(
   { distance, lane })`, or `PromptDrive.traffic.spawnStopped(...)` over any API
@@ -301,9 +355,13 @@ the same query against the same pack always gives the same answer.
 - **Effects** — call screen + ring-back + voice prompt, message banner,
   now-playing with a placeholder loop, route drawn on the map with ETA and
   arrival, and a roadside sign in the 3D world for every POI.
-- **Map** — `synth-town-01@2026.11` (Hills, seed `b4e6eba7`) has stable
+- **Maps** — `synth-town-01@2026.11` (Hills, seed `b4e6eba7`) has stable
   `road_node_id`s (`n_<i>`), an exported road graph and `slots.json`
-  (`npm run content:slots`) under [`maps/`](maps/).
+  (`npm run content:slots`) under [`maps/`](maps/). `ingolstadt-01@2026.12`
+  runs on the Ingolstadt map world: its road graph and slots are derived from
+  the route (`npm run world:route`), and each slot has a zone type
+  (residential, commercial, highway or rural) from the OpenStreetMap land use.
+  `content.map.apply(id, version)` loads either map.
 - **Logging** — session header, per-call records, effects, task start/end with
   automatic failure labels, transcripts; buffered across reloads and network
   loss, delivered in acknowledged batches.
@@ -326,7 +384,9 @@ same extension pattern as the subsystems above: an IIFE bundle (`src/api/` →
 `scripts/build-main.js`.
 
 - **Facade** — `window.PromptDrive`: `schema()`, `get(path?)`, `config.*`
-  (static: `set`/`pending`/`apply`/`autostart`), `dynamic.*` (live: season,
+  (static: `set`/`pending`/`clear`/`apply`/`autostart`, including the `world.*`
+  keys), `world.*` (which world runs, which loads next, the car's position along
+  the road), `health()` (did the engine stop on "Critical Error"), `dynamic.*` (live: season,
   time of day, weather — three independent axes — plus lanes, drive mode,
   grip/speed, autodrive, headlights, camera, cruise, FOV, units, general
   settings, and programmatic drive `input`), `telemetry.*`,
@@ -341,7 +401,9 @@ same extension pattern as the subsystems above: an IIFE bundle (`src/api/` →
 - **Test console** — [`api-test.html`](api-test.html): a **standalone** page
   (configuration + telemetry only, no game rendering) that drives a simulation
   running normally at `localhost:3000` over the `BroadcastChannel` transport.
-  Six tabs: **static** config (incl. vehicle type Roadster/Truck/Shuttle,
+  Six tabs: **static** config (incl. a **Map & world** group whose *Load map now*
+  loads a chosen seed, start node and world in one click and whose *Recover*
+  restarts a sim stuck on "Critical Error", vehicle type Roadster/Truck/Shuttle,
   passenger seat, initial season/time of day/weather), **dynamic** config
   (atmosphere axes, steering-wheel card with live button view and push to
   talk), metrics & logs, center console, vehicle state, and **agent & cabin
@@ -353,6 +415,151 @@ same extension pattern as the subsystems above: an IIFE bundle (`src/api/` →
 **Full reference: [`API.md`](API.md).** Design rationale and the phased roadmap
 are in [`prompt-drive-api-plan.md`](prompt-drive-api-plan.md).
 
+## OpenStreetMap world packs
+
+A **world pack** (`worlds/<id>/<version>/`) is a road network with building
+footprints and land use, imported from OpenStreetMap, projected to metres
+around an origin and pinned by a SHA-256 hash. A **map** (`maps/<id>/<version>/`)
+is a route through one pack (`route.json`) and the engine road that follows it
+(`corridor.json`).
+
+**Driving a map.** Open the sim with `?map=ingolstadt-01@2026.12` (or pick the
+map in the **world** section of the settings sidebar) to drive the route in
+right-hand traffic: the road follows the real streets, with their lanes and
+speed limits, kerbs and pavements where buildings stand, and the map data is
+credited in the top-left corner. Before the engine builds any road, the page
+fetches the route and the pack's manifest and licence files and checks each
+against a SHA-256 hash pinned in the build. If anything is missing or
+different, a dialog says which file failed and offers the rural road instead.
+A map is never swapped for another road without telling you. Agents read the
+street, OpenStreetMap edge and position under the car through
+`PromptDrive.world.*` and telemetry ([`API.md`](API.md#worlds--world)).
+
+The city stands along the route. Buildings are extruded from their
+OpenStreetMap footprints, with tagged heights where they exist, and their
+windows light up at night. Side streets branch off at real junctions, with
+gaps in the kerb where they meet the road. Most of their corners have rounded
+kerbs. Corners at sharp angles, at bends, or squeezed between two streets
+stay square, their pavement running up to the side street's edge. Every
+building keeps clear of the
+road and its pavement: one that would stand too close is cut back or left
+out. Side streets are scenery, so the car stays on its route. The ground is
+level, since OpenStreetMap has no elevation. Lamp posts, street furniture and
+paved ground between the pavements and the buildings come later
+([`worlds-plan.md`](worlds-plan.md) Appendix S).
+
+The route is also a content map (`ingolstadt-01@2026.12`), so a study session
+can place POIs along it ([content layer](#content-layer--vehicle-tools)).
+`world:route` writes its road graph and POI slots with the route, and
+`world:check` rebuilds them. A session on the map fails closed if any other
+road is loaded, or if the map world failed or runs another route.
+
+**Driving anywhere (open world).** A route ends: past its last node the
+road runs straight on through generic country. To drive the whole town
+instead, open the sim with `?world=open:ingolstadt-01@2026.12` (or pick
+**Open world** and the pack in the world section of the settings sidebar).
+Every street of the pack is drivable, and you can turn wherever you like.
+The town is streamed in 250 m tiles round the car, nearest-ahead first, so
+the tiles in front are built long before you reach them. Each tile has its
+streets, with lane markings by their OpenStreetMap lanes, paved junctions
+with rounded kerbs, sidewalks where houses stand, buildings and land use,
+with the Danube and the ponds as water below their quays. The three
+bridges over the Danube have parapets that stop the car, and the shore
+keeps it out of the water. Tunnels are open passages with a portal at
+each end. The odometer counts the metres
+driven, and the wrong-way warning shows on one-way streets (on the street
+itself, not while you turn through a junction). A reload
+resumes where the car was, odometer included; **Forget position** in the
+sidebar starts the next load on a main street near the pack's origin
+instead. `&openStart=x,z,heading` starts it elsewhere for one load, and the
+world viewer (below) opens the game on a street picked on its map.
+**Reset** puts the car back on the nearest street. Buildings are solid.
+The car meets their walls the way it meets the highway guardrail, and a
+low barrier all round the town keeps it inside. Roofs, carports and the
+few buildings a street runs through stay open. A start inside a building
+or outside the town moves to the nearest street. The API's
+`world.position()`, `world.road()`, `toLocal` / `toWgs84` and telemetry
+follow the street under the car ([`API.md`](API.md)).
+
+**Autopilot in the open world.** Switch the autopilot on and the car
+drives the town by itself. It keeps to its street through junctions, takes
+one-way streets only their way, never turns round, never enters a dead
+end and stays inside the town. At each junction it picks the next street
+itself, mostly straight on or along the same street, the same way on
+every load from the same start. It slows for corners and keeps to the
+street's speed limit. Give it a route with `world.route({ waypoints })`
+([`API.md`](API.md)) and it drives there and stops.
+
+**Content in the open world.** A content session runs on the open world
+too (map `ingolstadt-01-open`): POIs stand beside its streets, searches give
+the distance by road (one-way streets and turns included), `navigate_to`
+hands the way to the autopilot, which stops at the place, and the nav and
+map apps on the centre console draw the town's streets round the car.
+
+**The larger region.** `?world=open:ingolstadt-10k@2026.12` drives every
+street of a 10 × 10 km region round Ingolstadt (about 15,000 streets and
+35,000 buildings) the same way. Its streets, junctions and walls are worked
+out as the car comes near them and forgotten once it is 1.8 km away, so it
+loads about as fast as the town and its memory stays bounded. Content
+sessions run on it with its own map, `ingolstadt-10k-open`.
+
+Map worlds have the water too: the Danube runs beside the route, and a
+route over an OSM bridge crosses it on an engine bridge.
+
+See Appendices X-AA.
+
+The tools run in Node, with no dependencies:
+
+```bash
+npm run world:import -- --id <id> --version <ver> --bbox <s,w,n,e> --keep-raw --gzip   # fetch from Overpass
+npm run world:route  -- --world <id>@<ver> --map <id>@<ver> --wp v<vertex> --wp v<vertex>
+npm run world:check     # re-imports every pack from its kept source and rebuilds every map, offline
+```
+
+**World viewer.** [`world-viewer.html`](world-viewer.html) (served beside the
+sim, e.g. `http://localhost:3000/world-viewer.html`, and linked from the API
+console) draws what a pack holds on a 2D map: roads by class, lanes, speed
+limit or where each tag came from, one-way arrows, buildings, land use,
+signals and turn restrictions, the import area and the pinned routes with the
+engine road that follows them. Hover or click anything to inspect it, with a
+link to the OpenStreetMap way. **Other pack…** opens any pack under
+`worlds/`, pinned or not, after checking every file against its manifest.
+
+Click a start, a destination and optional stops anywhere on the network: the
+viewer routes in the browser with the same router and corridor code as
+`world:route`, shows the route, its length, turns and checks, or why it was
+rejected, and prints the `world:route` command that writes the same files
+byte for byte, with the `WORLD_MAPS` pin to commit them. Pick where the car
+starts on any route (on the map or with a slider), then **Drive in the
+simulation**: a pinned route opens with `?map=<id>@<ver>&node=…`, a draft is
+stored in this browser and opens with `?map=draft`. A draft drives exactly
+like a pinned map (the pack is still checked against its hashes) but is
+marked "DRAFT ROUTE, NOT PINNED" in the game, keeps its own saved progress,
+and is not a content map, so content sessions refuse it. While the sim runs
+in another tab of the same browser, the viewer shows the car on the map.
+
+Committed so far:
+
+- `worlds/ingolstadt-01/2026.12/`: 3 × 3 km around Ingolstadt's old town
+  (OpenStreetMap data of 4 December 2026, 2.5 MB, plus its Overpass response
+  gzipped to 0.9 MB so `world:check` can re-import it).
+- `maps/ingolstadt-01/2026.12/`: a 3.05 km route from Neuburger Straße round
+  the north of the old-town ring to Goethestraße.
+- `worlds/fixture-town/2026.12/` and `maps/fixture-town-01/2026.12/`: a
+  synthetic sample used by the tests.
+
+## Licences
+
+Code is MIT ([`LICENSE`](LICENSE)); map data is ODbL. The packs imported from
+OpenStreetMap contain map data © OpenStreetMap contributors, available under
+the [Open Database License 1.0](https://opendatacommons.org/licenses/odbl/1-0/)
+(see <https://www.openstreetmap.org/copyright>). Each such pack carries its
+own `LICENSE` and `NOTICE.md`: keep them with the data, and do not commit OSM
+data outside a pack directory. The splash credits the map data under its
+licence line and in **Attributions** (also reachable while driving: pause with
+Esc), and a map world credits it in the top-left corner while you drive. The
+synthetic `fixture-town` sample is MIT.
+
 ## Deploy
 
 Deploy the repository root as a static site (GitHub Pages, Vercel, Netlify, etc.). No build step is required on deploy if you commit the built `static/js/cluster.js` and `static/js/main.ca6b3355.chunk.js`.
@@ -361,7 +568,7 @@ Before publishing, update social meta tags in `index.html` (`og:url`, `twitter:u
 
 ## Known gaps
 
-The checked-in `static/media/` set is incomplete relative to the full game bundle. Summer/spring gameplay works. The upstream Bike / Coach / Debug vehicle meshes are missing, so those vehicles are not offered.
+The checked-in `static/media/` set is incomplete relative to the full game bundle. Summer/spring gameplay works. The upstream Bike / Coach / Debug vehicle meshes are missing, so those vehicles are not offered. The Off-world scene's meshes and textures are missing too (its loader hung on "Critical Error"), so the scene menu and the API offer Hills only, and a stored Off-world choice loads as Hills.
 ## Cabin feedback layer (`src/feedback/`)
 
 Agent tool calls land in `VehicleState`, but most of the 31 fields have no visible or audible effect in the cabin. `src/feedback/` is the extension point for that feedback: a registry (`CabinFeedback`, `static/js/feedback.js`) plus one file per feature in `src/feedback/features/`. Each feature declares the `VehicleState` fields it listens to and renders them in its own full-screen DOM layer above the canvas, in the center console's status strip (`CenterConsole.registerOverlay`, a band reserved at the top of the screen) or over its app panes (`registerOverlay({ layer: 'content' })`, which reserves no space), or in the 3D scene through `PromptDriveBridge.handles`, with optional sound. Agent interaction states (idle, listening, thinking, speaking, confirm, action, error) reach features through `CabinFeedback.agent(state, detail)`, also exposed to the transports as `PromptDrive.feedback.agent(...)` (see [`API.md`](API.md#cabin-feedback--agent-states--feedback) and the **Agent & cabin feedback** tab of `api-test.html`).

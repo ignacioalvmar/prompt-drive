@@ -106,7 +106,8 @@
       <div>
         <h1>Prompt Drive — API Test Console</h1>
         <p class="sub">Configuration &amp; telemetry only — drives a running sim over a <b>BroadcastChannel</b>.
-          Run the simulation at <a href="/" target="_blank">localhost:3000</a>.</p>
+          Run the simulation at <a href="/" target="_blank">localhost:3000</a>. To see a map world, build a draft
+          route or pick where the car starts, open the <a href="./world-viewer.html" target="_blank">World viewer ↗</a>.</p>
       </div>
       <div class="headright">
         <span class="badge waiting" id="badge">waiting for sim…</span>
@@ -129,17 +130,53 @@
     <!-- ============ STATIC ============ -->
     <div class="tab-panel active" id="tab-static">
       <div class="group">
-        <h3>World &amp; launch</h3>
+        <h3>Map &amp; world</h3>
+        <div class="body">
+          <div class="row"><label>Seed</label>
+            <div class="setrow"><input type="text" id="s-seed" placeholder="blank = keep" spellcheck="false" />
+              <button id="s-seed-rand" class="sec" type="button" title="Fill in a new random seed">random</button></div></div>
+          <div class="row"><label>Start node</label><input type="number" id="s-node" min="0" placeholder="0" /></div>
+          <div class="row"><label>Road complexity</label>
+            <select id="s-topo"><option value="">(keep)</option><option>straight</option><option>casual</option><option>easy</option><option>normal</option><option>hard</option></select></div>
+          <div class="row"><label>World</label>
+            <select id="s-world">
+              <option value="">(keep)</option>
+              <option value="rural">Rural (native road)</option>
+              <option value="test">Test steer table</option>
+              <option value="spec">Custom spec…</option>
+              <option value="map">Map world…</option>
+              <option value="highway">Highway (endless, from the seed)</option>
+              <option value="suburban">Suburban (endless, from the seed)</option>
+              <option value="urban">Urban (endless, from the seed)</option>
+            </select></div>
+          <div class="row" id="s-world-test-row" style="display:none"><label>Test table</label>
+            <select id="s-world-test"><option>basic</option><option>turns</option><option>loop</option><option>long</option><option>lanes</option><option>deco</option></select></div>
+          <div class="row" id="s-world-spec-row" style="display:none"><label id="s-world-spec-label">Spec</label>
+            <input type="text" id="s-world-spec" spellcheck="false" /></div>
+          <div class="row" id="s-world-hand-row" style="display:none"><label>Traffic</label>
+            <select id="s-world-hand"><option value="left">Left-hand (default)</option><option value="right">Right-hand</option></select></div>
+          <div class="btnrow">
+            <button data-call="loadMap" class="go">Load map now</button>
+            <button data-call="recover" class="danger" title="Stored rural world, Hills, normal road, a new random seed, start node 0">Recover</button>
+            <button data-call="worldInfo" class="sec">World info</button>
+            <button data-call="worldPos" class="sec">Position</button>
+          </div>
+          <p class="hint" id="s-world-now">Current world: unknown until a sim answers.</p>
+          <p class="hint"><b>Load map now</b> applies only the fields above (seed, start node, road complexity, world)
+            and reloads the sim. <b>Recover</b> restarts a sim stuck on “Critical Error” or a bad seed. Both work while the
+            engine is not running, as long as the sim page answers. Guided worlds ignore road complexity; the seed shapes their terrain, and lays out the highway and the suburb.</p>
+          <pre class="out" id="world-out" style="display:none"></pre>
+        </div>
+      </div>
+
+      <div class="group">
+        <h3>Launch</h3>
         <div class="body">
           <div class="row"><label>Auto-start</label>
             <label style="display:flex;gap:8px;align-items:center;color:var(--txt)">
               <input type="checkbox" id="autostart" /> Bypass the “begin” splash on load</label></div>
-          <div class="row"><label>Seed</label><input type="text" id="s-seed" placeholder="blank = keep / random" /></div>
-          <div class="row"><label>Start node</label><input type="number" id="s-node" min="0" placeholder="0" /></div>
           <div class="row"><label>Scene</label>
-            <select id="s-scene"><option value="">(keep)</option><option>Hills</option><option>Planet</option></select></div>
-          <div class="row"><label>Topography</label>
-            <select id="s-topo"><option value="">(keep)</option><option>straight</option><option>casual</option><option>easy</option><option>normal</option><option>hard</option></select></div>
+            <select id="s-scene"><option value="">(keep)</option><option>Hills</option></select></div>
           <div class="row"><label>Vehicle</label>
             <select id="s-veh"><option value="">(keep)</option><option>Roadster</option><option>Truck</option><option>Shuttle</option></select></div>
           <div class="row"><label>Antialias</label>
@@ -179,8 +216,8 @@
           <div class="row"><label>Season</label><select id="s-season"><option value="">(keep)</option></select></div>
           <div class="row"><label>Time of day</label><select id="s-time"><option value="">(keep)</option></select></div>
           <div class="row"><label>Weather</label><select id="s-weather"><option value="">(keep)</option></select></div>
-          <p class="hint">Three independent axes. Time of day and weather apply to the <b>Hills</b> scene only;
-            Planet takes a season (raw skin) alone.</p>
+          <p class="hint">Three independent axes, applied to the <b>Hills</b> scene (the only scene offered: the
+            Off-world scene's assets are not shipped).</p>
         </div>
       </div>
 
@@ -714,6 +751,12 @@
   let msgId = 1;
   const pending = new Map();
   let connected = false;
+  // The sim page answers ops although its engine may not run (still loading,
+  // or stuck on "Critical Error"): static config and map loading still work.
+  let reachable = false;
+  // The sim's engine stopped on its "Critical Error" screen (simError event or
+  // health()); the page still answers, so Recover / Load map now work.
+  let simError = null;
   let lastTickAt = 0;
   let live = false;
 
@@ -735,21 +778,27 @@
   };
 
   function handleEvent(event, payload) {
-    if (event === 'tick') { lastTickAt = Date.now(); renderTelem(payload); setLive(true); return; }
+    if (event === 'tick') { if (simError) return; lastTickAt = Date.now(); renderTelem(payload); setLive(true); return; }
     if (event === 'ready' && !connected) waitForReady();
     if (event === 'pushToTalk') renderPtt(payload);
     if (event === 'agentState') renderAgent(payload);
     if (event === 'contentLogBatch' && document.getElementById('ct-ack').checked) op('content.log.ack', payload.batch_id);
     if (event === 'wheelCalibrated' || event === 'wheelBinding' || event === 'wheelConnected' || event === 'wheelDisconnected') renderWheel();
-    const cls = event === 'applied' || event === 'ended' ? 'applied' : (payload && payload.ok === false ? 'err' : '');
+    if (event === 'worldReady') renderWorldNow(payload);
+    if (event === 'simError') { simError = payload || {}; setLive(false); setBadge(); }
+    const cls = event === 'applied' || event === 'ended' || event === 'worldReady' ? 'applied'
+      : (event === 'worldError' || event === 'simError' || (payload && payload.ok === false) ? 'err' : '');
     log(event, payload, cls);
   }
 
   // --- connection / live-feed state ------------------------------------------
   function setBadge() {
     document.body.classList.toggle('is-connected', connected);
+    if (simError) { badge.textContent = 'sim error: use Recover'; badge.className = 'badge waiting'; badge.style.color = 'var(--err)'; badge.style.borderColor = 'var(--err)'; return; }
+    badge.style.color = ''; badge.style.borderColor = '';
     if (live) { badge.textContent = 'live feed ✓'; badge.className = 'badge live'; }
     else if (connected) { badge.textContent = 'connected (paused)'; badge.className = 'badge ready'; }
+    else if (reachable) { badge.textContent = 'sim answers, engine not running'; badge.className = 'badge waiting'; }
     else { badge.textContent = 'waiting for sim…'; badge.className = 'badge waiting'; }
   }
   function setLive(v) {
@@ -760,18 +809,41 @@
     if (live) log('live feed', { source: 'tick stream' }, 'applied');
   }
   setInterval(() => { if (live && Date.now() - lastTickAt > 1800) setLive(false); }, 600);
+  // Without a live feed, check now and then that the engine still answers: a
+  // sim reloaded elsewhere may come back stuck (engine never attaches).
+  let probing = false;
+  setInterval(async () => {
+    if (!connected || live || polling || probing || simError) return;
+    probing = true;
+    const h = await op('health');
+    probing = false;
+    if (!connected || live || simError) return;
+    if (h && h.ok && h.value && h.value.engine === 'error') {
+      simError = h.value.error || {}; setBadge(); log('simError', simError, 'err');
+    } else if (!(h && h.ok && h.value && h.value.attached)) {
+      log('engine lost', h, 'err');
+      waitForReady();
+    }
+  }, 3000);
 
   // Poll for a running sim; reconnects automatically when one appears/reloads.
   let polling = false;
   async function waitForReady() {
     if (polling) return;
     polling = true;
-    connected = false; setLive(false); setBadge();
+    connected = false; reachable = false; simError = null; setLive(false); setBadge();
     while (!connected) {
       const r = await op('get');
       if (r && r.ok !== false && r.scene) {
-        connected = true; setBadge(); log('connected', { transport: 'BroadcastChannel' }, 'applied'); populateLive();
+        connected = true; reachable = true; setBadge(); log('connected', { transport: 'BroadcastChannel' }, 'applied'); populateLive(); populateWorld();
+        // A sim already on its error screen keeps answering get().
+        const h = await op('health');
+        if (h && h.ok && h.value && h.value.engine === 'error') { simError = h.value.error || {}; setLive(false); setBadge(); log('simError', simError, 'err'); }
       } else {
+        // An exception ("engine not ready") is an answer: the page is up.
+        const answers = !!(r && r.error && r.error !== 'timeout');
+        if (answers && !reachable) { reachable = true; setBadge(); log('sim reachable', { engine: 'not running', note: 'Load map now / Recover work' }); populateWorld(); }
+        else if (!answers && reachable) { reachable = false; setBadge(); }
         await new Promise((res) => setTimeout(res, 800));
       }
     }
@@ -798,6 +870,8 @@
       ['autodrive', s.autodrive], ['headlights', s.headlights], ['driveMode', s.driveMode], ['units', s.units],
       ['vehicle', s.vehicle], ['season', s.season], ['timeOfDay', s.timeOfDay], ['weather', s.weather],
       ['agent', s.agent == null ? '—' : s.agent],
+      ['road node', s.road ? s.road.node : '—'],
+      ['limit (km/h)', s.road && s.road.maxspeedKmh != null ? s.road.maxspeedKmh : '—'],
     ];
     telemEl.innerHTML = rows.map(([k, v]) => `<div><span class="k">${k}</span><span class="v">${v}</span></div>`).join('');
     syncSwitch('d-autodrive', s.autodrive);
@@ -1061,8 +1135,110 @@
       width: val('s-width') === '' ? null : num('s-width') };
     p['traffic'] = { enabled: val('s-traffic') === 'true', density: num('s-tdensity'),
       speed: num('s-tspeed'), oncoming: val('s-toncoming') === 'true' };
-    return p;
+    return Object.assign(p, collectWorld());
   }
+
+  // --- map & world -------------------------------------------------------------
+  // The world.* keys of the "Map & world" group ({} for "(keep)").
+  function collectWorld() {
+    const w = val('s-world');
+    const text = val('s-world-spec').trim();
+    // Right-hand traffic needs a guided highway, suburban, urban or test world.
+    const hand = val('s-world-hand') === 'right' ? { 'world.hand': 'right' } : {};
+    if (w === 'rural') return { 'world.kind': w };
+    if (w === 'highway' || w === 'suburban' || w === 'urban') return Object.assign({ 'world.kind': w }, hand);
+    if (w === 'test') return Object.assign({ 'world.test': val('s-world-test') }, hand);
+    if (w === 'spec') return { 'world.spec': text };
+    if (w === 'map') return { 'world.map': text.replace(/^map:/, '') };
+    return {};
+  }
+  // Only the map fields: seed, start node, road complexity and world.
+  function collectMap() {
+    const p = {};
+    if (val('s-seed')) p['scene.seed'] = val('s-seed').trim();
+    if (val('s-node') !== '') p['scene.startNode'] = num('s-node');
+    if (val('s-topo')) p['scene.topography'] = val('s-topo');
+    return Object.assign(p, collectWorld());
+  }
+  // A seed like the engine's own (8 hex digits).
+  function randomSeed() {
+    const a = new Uint8Array(4);
+    crypto.getRandomValues(a);
+    return Array.from(a, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  function renderWorldForm() {
+    const w = val('s-world');
+    document.getElementById('s-world-test-row').style.display = w === 'test' ? '' : 'none';
+    document.getElementById('s-world-spec-row').style.display = w === 'spec' || w === 'map' ? '' : 'none';
+    document.getElementById('s-world-hand-row').style.display = w === 'highway' || w === 'suburban' || w === 'urban' || w === 'test' ? '' : 'none';
+    document.getElementById('s-world-spec-label').textContent = w === 'map' ? 'Map' : 'Spec';
+    document.getElementById('s-world-spec').placeholder = w === 'map'
+      ? '<mapId>@<version>, e.g. ingolstadt-01@2026.12, or draft (the route stored by the World viewer)'
+      : 'test:seg:40x0,3x-1.13;lanes:20x1+1;deco:20xurban;hand:right';
+  }
+  function renderWorldNow(a) {
+    if (!a) return;
+    const extras = [a.terrain ? a.terrain + ' terrain' : null, a.lanes ? 'own lanes' : null, a.deco ? 'own roadside' : null,
+      a.hand === 'right' ? 'right-hand traffic' : null].filter(Boolean);
+    document.getElementById('s-world-now').textContent = 'Current world: ' + (a.guided ? a.spec + ' — ' + a.label : 'rural (native road)') +
+      (extras.length ? ' · ' + extras.join(', ') : '');
+  }
+  // Fill the world choices from what the sim's build can load.
+  async function populateWorld() {
+    const l = await op('world.list');
+    if (l && l.ok && l.value) {
+      const sel = document.getElementById('s-world');
+      for (const k of l.value.kinds) {
+        const o = sel.querySelector('option[value="' + k.kind + '"]');
+        if (o && k.kind !== 'map' && k.kind !== 'test') {
+          o.disabled = !k.available;
+          if (k.available) o.textContent = o.textContent.replace(/ \(later\)$/, '');
+        }
+      }
+      const ts = document.getElementById('s-world-test');
+      const cur = ts.value;
+      ts.innerHTML = '';
+      for (const t of l.value.tests) {
+        const o = document.createElement('option');
+        o.value = t.spec.slice(5);
+        o.textContent = t.spec.slice(5) + ' (' + t.nodes + ' nodes)';
+        o.title = t.label;
+        ts.appendChild(o);
+      }
+      if (cur) ts.value = cur;
+    }
+    const g = await op('world.get');
+    if (g && g.ok && g.value) {
+      renderWorldNow(g.value.active);
+      if (g.value.error) log('world rejected at load', g.value.error, 'err');
+    }
+  }
+  // Clear anything staged, stage `partial`, and reload the sim if every field
+  // was accepted. Works while the engine is not running.
+  async function stageAndReload(label, partial) {
+    if (!reachable) {
+      log(label, { error: 'no sim answers — click Open simulation' }, 'err');
+      window.open('/', 'promptdrive-sim');
+      return undefined;
+    }
+    if (!Object.keys(partial).length) return { ok: false, error: 'nothing_to_load', message: 'fill in a seed, start node, road complexity or world' };
+    await op('config.clear');
+    const r = await op('config.set', partial);
+    showOut('world-out', r);
+    const bad = Object.keys(r || {}).filter((k) => r[k] && r[k].ok === false);
+    if (!r || r.ok === false || bad.length) {
+      await op('config.clear');
+      return { ok: false, error: 'not_loaded', fields: bad, result: r };
+    }
+    op('config.apply', { mode: 'reload' }); // reloads the sim tab; response may not return
+    log(label, { staged: partial, note: 'reloading sim…' }, 'applied');
+    connected = false; reachable = false; simError = null; setLive(false); setBadge();
+    setTimeout(waitForReady, 1500);
+    return undefined;
+  }
+  document.getElementById('s-world').addEventListener('change', renderWorldForm);
+  document.getElementById('s-seed-rand').addEventListener('click', () => { document.getElementById('s-seed').value = randomSeed(); });
+  renderWorldForm();
   const METRIC_FAMILIES = ['lane', 'longitudinal', 'steering', 'safety', 'events'];
   async function applyMetricFamilies() {
     for (const f of METRIC_FAMILIES) await op('metrics.selectFamily', f, checked('m-' + f));
@@ -1115,7 +1291,7 @@
     stage: async () => { await applyMetricFamilies(); return op('config.set', collectStatic()); },
     pending: () => op('config.pending'),
     apply: async () => {
-      if (!connected) { log('apply', { error: 'no sim connected — click Open simulation' }, 'err'); window.open('/', 'promptdrive-sim'); return; }
+      if (!reachable) { log('apply', { error: 'no sim connected — click Open simulation' }, 'err'); window.open('/', 'promptdrive-sim'); return; }
       await applyMetricFamilies();
       const set = await op('config.set', collectStatic());
       showOut('static-out', set);
@@ -1123,6 +1299,22 @@
       log('config.apply', { mode: 'reload', note: 'reloading sim…' }, 'applied');
       setTimeout(waitForReady, 1500);
     },
+    loadMap: () => stageAndReload('loadMap', collectMap()),
+    // Back to a state that loads: the rural world on Hills with the normal road,
+    // a new seed and the start of the route.
+    recover: () => {
+      const seed = randomSeed();
+      document.getElementById('s-seed').value = seed;
+      return stageAndReload('recover', {
+        'scene.sceneName': 'Hills',
+        'scene.topography': 'normal',
+        'scene.seed': seed,
+        'scene.startNode': 0,
+        'world.kind': 'rural',
+      });
+    },
+    worldInfo: async () => { const r = await op('world.info'); showOut('world-out', r); return r; },
+    worldPos: async () => { const r = await op('world.position'); showOut('world-out', r); return r; },
     wheelRange: async () => { const r = await op('wheel.set', { steering: { rangeDeg: num('w-range') } }); renderWheel(); return r; },
     wheelCalSteer: () => op('wheel.calibrate', 'steer'),
     wheelCalThrottle: () => op('wheel.calibrate', 'throttle'),
