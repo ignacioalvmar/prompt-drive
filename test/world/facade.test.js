@@ -385,7 +385,10 @@ test('list() names every kind and the built-in test tables', () => {
   assert.deepEqual(l.kinds.map((k) => k.terrain), [null, 'gentle', 'gentle', 'flat', 'flat', 'flat', 'gentle']);
   assert.deepEqual(l.terrains.map((t) => t.name), ['gentle', 'flat']);
   assert.deepEqual(l.maps.map((m) => [m.spec, m.map, m.hand, m.world]), [['map:ingolstadt-01@2026.12', 'ingolstadt-01@2026.12', 'right', 'ingolstadt-01@2026.12']]);
-  assert.deepEqual(l.open.map((m) => [m.spec, m.pack, m.hand, m.world]), [['open:ingolstadt-01@2026.12', 'ingolstadt-01@2026.12', 'right', 'ingolstadt-01@2026.12']]);
+  assert.deepEqual(l.open.map((m) => [m.spec, m.pack, m.hand, m.world]), [
+    ['open:ingolstadt-01@2026.12', 'ingolstadt-01@2026.12', 'right', 'ingolstadt-01@2026.12'],
+    ['open:ingolstadt-10k@2026.12', 'ingolstadt-10k@2026.12', 'right', 'ingolstadt-10k@2026.12'],
+  ]);
   assert.deepEqual(l.tests.map((t) => [t.spec, t.nodes, t.lanes, t.deco]), [
     ['test:basic', 162, false, false], ['test:turns', 114, false, false], ['test:loop', 85, false, false], ['test:long', 5000, false, false],
     ['test:lanes', 276, true, false], ['test:deco', 702, true, true],

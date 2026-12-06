@@ -153,7 +153,9 @@ export const WORLD_MAPS = {
 /**
  * World packs an open world may drive (WP20), pinned like a map world's pack:
  * `world` names worlds/<id>/<version>/, `worldSha256` is the pack id (the
- * SHA-256 of its canonical manifest), `hand` its traffic hand.
+ * SHA-256 of its canonical manifest), `hand` its traffic hand. `regional`
+ * (WP26): the pack is indexed on demand round the car (owIndex's regional
+ * mode), as a 10 x 10 km pack must be to load in time.
  * test/world/open.test.js checks the pins against the committed files.
  */
 export const WORLD_OPEN_PACKS = {
@@ -162,6 +164,13 @@ export const WORLD_OPEN_PACKS = {
     hand: 'right',
     world: 'ingolstadt-01@2026.12',
     worldSha256: 'c01be2d55429cd3b525376edc12075ba5ba7293f75ed782f2094617c42ae07f2',
+  },
+  'ingolstadt-10k@2026.12': {
+    label: 'Ingolstadt region: every street of 10 x 10 km round the city (OpenStreetMap, right-hand traffic)',
+    hand: 'right',
+    world: 'ingolstadt-10k@2026.12',
+    worldSha256: '59040e90fc172e23f250bd8a0912ba9d0a9698521edf2ad7a24e0ed4c7d115e8',
+    regional: true,
   },
 };
 

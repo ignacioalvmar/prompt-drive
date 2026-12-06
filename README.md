@@ -496,7 +496,12 @@ the distance by road (one-way streets and turns included), `navigate_to`
 hands the way to the autopilot, which stops at the place, and the nav and
 map apps on the centre console draw the town's streets round the car.
 
-Still missing ([`worlds-plan.md`](worlds-plan.md) WP25-WP26): traffic.
+**The larger region.** `?world=open:ingolstadt-10k@2026.12` drives every
+street of a 10 × 10 km region round Ingolstadt (about 15,000 streets and
+35,000 buildings) the same way. Its streets, junctions and walls are worked
+out as the car comes near them and forgotten once it is 1.8 km away, so it
+loads about as fast as the town and its memory stays bounded. Content
+sessions run on it with its own map, `ingolstadt-10k-open`.
 
 Map worlds have the water too: the Danube runs beside the route, and a
 route over an OSM bridge crosses it on an engine bridge.

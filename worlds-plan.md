@@ -1,6 +1,6 @@
 # Worlds plan — highway, suburban, urban and OpenStreetMap map worlds
 
-**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 (router and corridor) done on 2026-12-04, results in Appendix P. WP14 (Ingolstadt pack) done on 2026-12-04, results in Appendix Q. WP15 (map runtime) done on 2026-12-04, results in Appendix R. WP16 (map scenery, **Milestone B**) done on 2026-12-04, results in Appendix S. WP17 (content integration) done on 2026-12-04, results in Appendix T. WP18 (suburban) done on 2026-12-04, results in Appendix U. WP19 (urban, **Milestone C**) done on 2026-12-04, results in Appendix V. Every scheduled WP is done. After WP19: the world viewer and draft routes (2026-12-04), in Appendix W. WP20 (open-world spike: drive every street of a pack) done on 2026-12-05, results in Appendix X. WP21 (open core) done on 2026-12-05, results in Appendix Y. WP22 (edges and collisions) done on 2026-12-05, results in Appendix Z. WP23 (water and bridges) done on 2026-12-05 in both modes, results in Appendix AA. WP24 (network autopilot) done on 2026-12-05, results in Appendix AB. WP25's content half (content and the console apps on the open network) done on 2026-12-05, results in Appendix AC. WP25's traffic half (traffic on the open network) done on 2026-12-05, results in Appendix AD. WP26 planned.
+**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 (router and corridor) done on 2026-12-04, results in Appendix P. WP14 (Ingolstadt pack) done on 2026-12-04, results in Appendix Q. WP15 (map runtime) done on 2026-12-04, results in Appendix R. WP16 (map scenery, **Milestone B**) done on 2026-12-04, results in Appendix S. WP17 (content integration) done on 2026-12-04, results in Appendix T. WP18 (suburban) done on 2026-12-04, results in Appendix U. WP19 (urban, **Milestone C**) done on 2026-12-04, results in Appendix V. Every scheduled WP is done. After WP19: the world viewer and draft routes (2026-12-04), in Appendix W. WP20 (open-world spike: drive every street of a pack) done on 2026-12-05, results in Appendix X. WP21 (open core) done on 2026-12-05, results in Appendix Y. WP22 (edges and collisions) done on 2026-12-05, results in Appendix Z. WP23 (water and bridges) done on 2026-12-05 in both modes, results in Appendix AA. WP24 (network autopilot) done on 2026-12-05, results in Appendix AB. WP25's content half (content and the console apps on the open network) done on 2026-12-05, results in Appendix AC. WP25's traffic half (traffic on the open network) done on 2026-12-05, results in Appendix AD. WP26 (scale) done on 2026-12-06 except its frame target, results in Appendix AE.
 **Audience:** AI coding agents implementing and verifying the work packages in §6. Every claim is anchored to a file (and line where load-bearing). `D` = `src-extracted/deobfuscated.js`. Verify anchors before patching — line numbers drift.
 
 Companion docs: [`AGENTS.md`](AGENTS.md) (build pipeline, extension pattern, engine symbol map), [`API.md`](API.md) (integration API), [`docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md`](docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md) (content packs; names `wgs84` / OSM as the future extension point).
@@ -455,6 +455,7 @@ Sizes are T-shirt sizes. Every WP ends with `npm run build`, the tests, and the 
 - **Goal:** a window sized by view distance. Large building items split, so none takes more than 4 ms: WP20 found one building taking 36.5 ms, and route mode has the same single-item peak (28.5 ms). Building plans moved to a Worker. Far tiles merged or drawn as impostors. Larger packs, up to 10 × 10 km.
 - **Depends on:** WP21.
 - **Acceptance:** no layer frame over 4 ms over 10 km, in either mode. A 10 × 10 km pack loads within route mode's time plus 1 s, with heap growth of at most 50 MB over 10 km.
+- **As built:** a 10 × 10 km pack (`ingolstadt-10k@2026.12`, 15,140 edges, 34,709 buildings) is committed and pinned `regional`. Its index is computed by region as the car comes near, in small steps the map layer runs within its budget, and is forgotten 1.8 km away (AE.3, AE.4). It loads as fast as the route (5.7-7.0 s), and over 10.13 km the heap stayed within +44 MB. The open ground is built in steps (AE.4). **Not met:** while the page was visible, 8 layer frames went over 4 ms in 3.5 km, items of 4-6 ms and pauses (AE.5). **Not built, by need:** the window by view distance with far tiles (the fog hides them), a Worker, and splitting buildings (the largest takes 0.53 ms); AE.1 says why.
 
 ### Later (not scheduled)
 
@@ -3468,3 +3469,106 @@ The ego takes part as id 0. Its state is `sim.ego`: `commits`, `waitS`, `lead` a
 - The browser runs used a copy of `index.html` with a Worker-driven frame pump (at most one frame per wake while visible), so evaluations were not starved. That copy is not committed.
 - Traffic was enabled through `localStorage['pd-traffic-config']`. Remove that key, `pd-open-pose:*` and `pd-world-config` after browser tests.
 - The seed sweeps ran the pure simulation in Node with the autopilot's driver as the ego, 600 s each at 30 Hz.
+
+---
+
+## Appendix AE — WP26 results (scale)
+
+WP26 makes the open world scale to a 10 × 10 km pack. A pack pinned `regional` gets an index computed region by region as the car comes near, and forgotten once it is 1.8 km away. The map layer computes each tile in small steps ahead of the car, and builds a tile's ground in steps too. The Ingolstadt town keeps the whole index, unchanged, and so do the rural road and the map worlds.
+
+### AE.1 Summary
+
+| Check | Result |
+| --- | --- |
+| A 10 × 10 km pack | **Done.** `ingolstadt-10k@2026.12` (AE.2) is committed with its `LICENSE`, `NOTICE.md` and gzipped source, pinned in `WORLD_OPEN_PACKS` with `regional: true`, re-imported byte for byte by `world:check`, and pinned by `test/world/open.test.js`. It has its own content map, `ingolstadt-10k-open` |
+| Load within route mode's time + 1 s | **Pass.** First tiles up (`stats.warmAt`) 5.7-7.0 s after navigation in four fresh tabs, against 5.7-7.8 s for the Ingolstadt route (AE.4) |
+| Heap growth ≤ 50 MB over 10 km | **Pass.** 10.13 km on the autopilot: the heap's lows (each minute's least, after the collector) stayed within −6 to +44 MB of the start. Without eviction it had passed +72 MB by 6 km |
+| No layer frame over 4 ms over 10 km | **Not met.** While the page was visible (3.5 km of the run), 8 layer frames went over 4 ms: items of 4-6 ms and pauses. The other 6.6 km ran with the pane hidden, where the page is throttled and 230 frames went over (AE.5). Route mode had 0 in its visible first 3 minutes |
+| Regional = whole index | **Pass.** On Ingolstadt, every tile record and 20,000 random points (ground, wall, nearest street) are equal, with half the tiles computed by steps in a random order, and again after evictions round random points (AE.3) |
+| Rural path and map worlds unchanged | **Pass.** `content.map.check('synth-town-01', '2026.11')` passes on seed `b4e6eba7` with no world. The Ingolstadt map world loads with `violations` 0 and `content.map.check('ingolstadt-01', '2026.12')` passes. A full build changes no bundle but `world.js` and `content.js` (the new content map's entry). `world:check`: 3 worlds and 4 maps identical |
+| Tests | `test:world` 357 pass, `test:content` 53, `test:build` 6, the world-plan package 244. New: three regional-index tests in `packages/world-plan/test/open.test.js` (equality, steps, eviction) and the 10k pin in `test/world/open.test.js` |
+
+The plan's five parts, by need:
+
+- **Packs up to 10 × 10 km:** built (AE.2-AE.4).
+- **Heavy items split:** built for the open ground, painted in steps of about 3,000 ring vertices (it took up to 12.7 ms in one item). Not built for buildings: warm, the largest building in the Ingolstadt pack takes 0.53 ms (`r105073`, 2,376 vertices out). WP20's 36.5 ms building and the 14.7 ms building seen here were pauses that landed on a building (AE.5).
+- **A window by view distance, far tiles merged or drawn as impostors:** not built. The open world's fog starts at 700 m and the window reaches 625-875 m round the car, with the horizon plane beyond. Far tiles would add tiles to compute and keep, against the heap target, for scenery that the fog hides.
+- **Building plans in a Worker:** not built. The tile steps fit the frame budget (AE.4), and what is left over 4 ms is pauses (AE.5), which a Worker would not remove: the physics reads the index synchronously on the main thread, so its data has to be allocated there.
+
+### AE.2 The pack
+
+- **Box:** 48.7201-48.8101 N, 11.3556-11.4918 E (10.0 × 10.0 km), origin 48.7651, 11.4237 (Ingolstadt's, so the town's coordinates are the same in both packs).
+- **Fetch:** the §4.7 query with `--timeout 600`, OSM base 2026-12-05T20:54:35Z. `OSM_BBOX_MAX_DEG` is now 0.15 (10 km of longitude up to 60° N), and `WORLD_PACK_FILE_BUDGET` 16 MiB.
+
+  ```
+  npm run world:import -- --id ingolstadt-10k --version 2026.12 --bbox 48.7201,11.3556,48.8101,11.4918 --origin 48.7651,11.4237 --timeout 600 --keep-raw --gzip
+  ```
+
+- **Content:** 15,140 edges (8,095 routable, 1,979 one-way, 1,033 turn restrictions), 11,983 vertices, 34,709 buildings (100,355 triangles) and 2,828 zones. `network.json` is 7.6 MB, `areas.json` 6.3 MB and the gzipped source 4.7 MB.
+- **Content map:** `maps/ingolstadt-10k-open/2026.12/` (`ingolstadt-10k-open@2026.12` in `src/content/maps.js`, pinned to the pack id), from `npm run world:open-content -- --pack ingolstadt-10k@2026.12` in 9.2 s: 8,095 edges and 8,054 slots (residential 5,719, commercial 516, rural 1,819). `world:check` rebuilds it byte for byte. `test/content/open-world.test.js` runs a content session on it to ready, on the regional index, with network distances.
+
+### AE.3 The regional index
+
+`owIndex(world, { regional: true })` (`packages/world-plan/src/open/tiles.js`, `OW_REGION`) builds at load only what is cheap and global:
+
+- the streets, buildings and zones, with the pack's ids and order;
+- the street ends by vertex;
+- coarse lists by 64 m block: segments (widened by half-width + 20 m), junctions (60 m round the vertex), solid-building candidates and shore segments.
+
+Everything else is computed when first asked and kept:
+
+- a street's pads, ribbon, sidewalk sides and bridge works, and a building's open test, are getters (`OwStreet`, `OwBuilding`);
+- each cell list (`grid`, `pgrid`, `wgrid`, `bwall`, `wwall`, `twall`, `sgrid`) is an `OwCells`, built a block (8 × 8 cells) at a time;
+- a tile's record is memoised (`tiles.get`).
+
+The queries (`owGround`, `owWall`, `owNearest`, `owTile`) are unchanged: they read the same fields. Ids are not counters, so a thing computed again gets the same id: a pad's is its vertex's rank, a sidewalk's its street's index × 4,096 + its number (pads from 2^40), a railing's and span's its street's index × 64 + its number, and a portal's its street's index × 2 + its end. These differ from the whole index's ids, but never their order.
+
+To refactor the eager build without changing it, its parts became shared helpers (`owPadAt`, `owWalkMaker`, `owBridgeWorks`, `owPortalsOf`, `owQuaySeg` and others). Ingolstadt's pinned counts and `OPEN_VERSION` (4) did not change.
+
+`index.lazy.evict(x, z, r, ms)` forgets tiles farther than `r` − 400 m, blocks farther than `r`, and the ribbons, sidewalks, bridge works and pads that no block within `r` can list. One pass looks at everything computed, `ms` a call, and goes on at the next call against the car's latest position. `source-open.js` calls it every 10 frames with 1.8 km and 0.5 ms.
+
+| Index, 10 × 10 km pack | Result |
+| --- | --- |
+| Built at load (Node, after a collection) | 0.66 s, 28 MB retained; in the browser 0.28-0.40 s |
+| A whole index, for comparison | 6.8 s (2 s of it collections, 1.5 s the string-keyed cell maps), 504 MB heap |
+| Retained along a 10.1 km loop round the old town, 7 × 7 tiles round the car | 145 MB without eviction; at most 51 MB with it. After forgetting everything, 6.5 MB stays (the open tests and the maps' capacity) |
+
+### AE.4 The layer and the load
+
+- **Steps ahead of the car.** `src.prepare(c)` gives a regional tile's steps (`owPrepTile`), which the layer runs within its budget before `items(c)`. Once nothing wanted is missing, it prepares the next ring out (`src.prefetch()`). A cell list or tile built outside the steps counts in `stats.lazy.miss`: 7 in the 10 km run (3.7 ms in all), all at load, while the start pose was found.
+- **Ground in steps.** `src.groundSteps` paints the land use in batches, then makes the texture, the ground quad, the water quad and the works, each an item with its own time estimate.
+- **Warm-up.** The layer's warm-up (its larger budget) ends once the car's 3 × 3 tiles are built (`src.warmSet()`); the rest of the window builds at the normal budget. `stats.warmAt` is when that was, on the page's clock: the load time.
+- **Hashing.** The open loader hashes the pack's files with `crypto.subtle` and hands the digests to `decodeWorldPack(files, { expect, hashes })` (about 0.45 s less on this pack). Map worlds hash in JS as before.
+- **The drive's network.** `odCreate`'s shortest-path search is a binary-heap Dijkstra: 644 → 251 ms on this pack, with the same core (hashes compared).
+
+| Load | Result |
+| --- | --- |
+| Pack fetched, checked and indexed (`open().ms`) | 0.9-1.8 s |
+| First tiles up (`warmAt`), 10 × 10 km pack, fresh tabs | 5,728, 6,080, 6,720, 7,032 ms |
+| First tiles up, Ingolstadt route | 5,721-6,767 ms (earlier runs); 7,153 and 7,761 ms this session |
+| Heap at the start of the drive | 178-188 MB |
+
+### AE.5 Slow layer frames
+
+`stats.slow` counts layer frames over 4 ms once warm, and `stats.slowFrames` keeps the last 20. Each record splits the frame into its parts (source hook, wanted, drop, finish), the measured work of its items and steps (`n`, `work`, the longest in `top`), and `gap`, the time no part accounts for.
+
+The 10 km drive (fourth run, `SC_OPEN_EVICT` 1.8 km):
+
+| Stretch | Distance | Frames over 4 ms |
+| --- | --- | --- |
+| Pane visible | 1.65 km, then 1.87 km | 6, then 2 |
+| Pane hidden (the page throttled) | 6.6 km | 230 |
+
+The drive itself: 0 resets, 0 frames off a street, 0 wrong-way frames, peak lateral acceleration 2.68 m/s². The index computed 379 tile records and forgot 35,397 things.
+
+Of the visible frames over 4 ms, about half are items of 4-6 ms (a sidewalk, a building) on top of the 2 ms budget, and half are pauses: time that falls in trivial code (`wanted`, the source hook) or in no part at all (`gap`).
+
+Two earlier runs found the eviction's own costs. With 1.5 km, tiles at the edge of the prefetch ring were forgotten and computed again as the car turned: 7,621 tile records in 10 km. And a whole pass every 30 frames took 4-10 ms once more was kept. The pass now resumes across calls (0.5 ms each), and the radius is 1.8 km.
+
+In Node, on the same pack, the tile steps have mean costs of 0.01-0.86 ms. The few over 4 ms (about 25 of 90,000) fall on steps of every kind, and match the scavenges, which took 14-29 ms there (`--trace-gc`): data computed for the index outlives its step and is copied out of the young generation.
+
+### AE.6 Known limits
+
+- **Frames over 4 ms.** The acceptance is not met: items of 4-6 ms and pauses remain (AE.5). No 10 km run had the pane visible throughout, so the visible rate (8 in 3.5 km) is a sample.
+- **Pauses.** Part of the remaining frames over 4 ms are pauses of the collector or the page (AE.5). They occur in both modes, and did before WP26.
+- **No far view.** Beyond the window, the horizon plane and the fog (AE.1).

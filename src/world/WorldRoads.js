@@ -1100,7 +1100,8 @@ function adoptOpen(res) {
   const t0 = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
   let index = null;
   try {
-    index = owIndex(res.world);
+    // A large pack is indexed on demand round the car (WP26).
+    index = owIndex(res.world, { regional: !!(worldOpen.pin && worldOpen.pin.regional) });
   } catch (e) {
     failOpen({ code: 'bad_content', file: 'network.json', message: 'the pack could not be indexed: ' + (e && e.message ? e.message : e), ms: res.ms });
     return;

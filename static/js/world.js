@@ -2871,8 +2871,8 @@ function pkCanonicalJson(value) {
 // content is an error, never a partial world.
 const WORLD_PACK_FORMAT = 'prompt-drive/world';
 const WORLD_PACK_FORMAT_VERSION = 1;
-/** Largest file in a pack, in bytes (§4.5). */
-const WORLD_PACK_FILE_BUDGET = 5 * 1024 * 1024;
+/** Largest file in a pack, in bytes (§4.5; 5 MiB until WP26 brought 10 × 10 km packs). */
+const WORLD_PACK_FILE_BUDGET = 16 * 1024 * 1024;
 /** Files every pack carries besides manifest.json. */
 const WORLD_PACK_FILES = Object.freeze(['network.json', 'areas.json', 'LICENSE', 'NOTICE.md']);
 
@@ -3004,10 +3004,11 @@ function encodeWorldPack(world) {
   return { ok: true, files: out, sha256: pkSha256Hex(pkCanonicalJson(manifest)) };
 }
 
-// Hash of one pack file's text (canonical JSON for .json data, LF text otherwise).
-function pkHashText(name, text) {
+// Hash of one pack file's text (canonical JSON for .json data, LF text
+// otherwise); pre, if a string, is the LF text's SHA-256 computed already.
+function pkHashText(name, text, pre) {
   if (PK_JSON[name]) return pkSha256Hex(pkCanonicalJson(JSON.parse(text)));
-  return pkSha256Hex(String(text).replace(/\r\n/g, '\n'));
+  return typeof pre === 'string' ? pre : pkSha256Hex(String(text).replace(/\r\n/g, '\n'));
 }
 
 /**
@@ -3015,13 +3016,14 @@ function pkHashText(name, text) {
  * newline, so the stored text (less that newline) usually hashes to the
  * expected value as it is; equal hashes mean it is that canonical JSON, and
  * building it again is skipped (most of the time of a browser load). Any
- * other text is hashed as canonical JSON of its value, as before.
+ * other text is hashed as canonical JSON of its value, as before. pre, if a
+ * string, is the SHA-256 of that text (less the newline) computed already.
  */
-function pkHashJson(text, value, expect) {
+function pkHashJson(text, value, expect, pre) {
   const t = String(text);
   const body = t.endsWith('\n') ? t.slice(0, -1) : t;
   if (expect && body.length && body.indexOf('\r') < 0) {
-    const fast = pkSha256Hex(body);
+    const fast = typeof pre === 'string' ? pre : pkSha256Hex(body);
     if (fast === expect) return fast;
   }
   return pkSha256Hex(pkCanonicalJson(value));
@@ -3125,7 +3127,9 @@ function pkCheckAreas(a) {
 
 /**
  * Read pack files `{ name: text }`. Options: `expect`, the pack identity a map
- * pins (manifest SHA-256). Returns `{ ok: true, world, sha256, extra }`
+ * pins (manifest SHA-256); `hashes`, `{ name: hex }` SHA-256 of files' text
+ * computed already (a JSON file's less its final newline, another's with LF
+ * line ends; WP26: the browser's own digest). Returns `{ ok: true, world, sha256, extra }`
  * (`extra`: files the manifest does not list, ignored) or
  * `{ ok: false, code, file?, message }` with code `missing_file`, `bad_json`,
  * `bad_format`, `unsupported_version`, `hash_mismatch`, `pinned_mismatch` or
@@ -3159,6 +3163,7 @@ function decodeWorldPack(files, opts) {
     return pkFail('pinned_mismatch', 'pack is ' + sha256 + ', expected ' + opts.expect, 'manifest.json');
   }
   const parsed = {};
+  const pre = (opts && opts.hashes) || {};
   for (const name of Object.keys(listed).sort()) {
     const text = f[name];
     if (typeof text !== 'string') return pkFail('missing_file', name + ' is missing', name);
@@ -3166,9 +3171,9 @@ function decodeWorldPack(files, opts) {
     try {
       if (PK_JSON[name]) {
         parsed[name] = JSON.parse(text);
-        hash = pkHashJson(text, parsed[name], listed[name].sha256);
+        hash = pkHashJson(text, parsed[name], listed[name].sha256, pre[name]);
       } else {
-        hash = pkHashText(name, text);
+        hash = pkHashText(name, text, pre[name]);
       }
     } catch (e) {
       return pkFail('bad_json', name + ': ' + e.message, name);
@@ -9353,7 +9358,21 @@ function owArcAt(p, len, atStart, cx, cz, d) {
  * { pads, stats }.
  */
 function owJunctions(streets) {
-  const L = OW_LIMITS;
+  const byV = owEndsByVertex(streets);
+  const pads = [];
+  const stats = { pads: 0, joins: 0, arc: 0, sharp: 0, reflex: 0, chord: 0, fork: 0 };
+  const keys = [...byV.keys()].sort((p, q) => p - q);
+  for (const v of keys) {
+    const pad = owPadAt(v, byV.get(v), stats);
+    if (!pad) continue;
+    pad.i = pads.length;
+    pads.push(pad);
+  }
+  return { pads, stats };
+}
+
+/** Each vertex's street ends: Map vertex -> [{ s, atStart }], in street order. */
+function owEndsByVertex(streets) {
   const byV = new Map();
   for (const s of streets) {
     if (s.from == null || s.to == null) continue;
@@ -9364,117 +9383,122 @@ function owJunctions(streets) {
       list.push({ s, atStart });
     }
   }
-  const pads = [];
-  const stats = { pads: 0, joins: 0, arc: 0, sharp: 0, reflex: 0, chord: 0, fork: 0 };
-  // Direction of end e from (cx, cz) toward its street's point `reach` along.
-  const aim = (e, cx, cz, reach) => {
-    const s = e.s;
-    const f = owFrameAt(s.pts, e.atStart ? reach : s.length - reach, !e.atStart);
-    let tx = f.x - cx;
-    let tz = f.z - cz;
-    const l = Math.hypot(tx, tz);
-    if (l > 1e-6) {
-      tx /= l;
-      tz /= l;
-    } else {
-      tx = e.atStart ? f.tx : -f.tx;
-      tz = e.atStart ? f.tz : -f.tz;
-    }
-    e.tx = tx;
-    e.tz = tz;
-    e.phi = Math.atan2(tz, tx);
-  };
-  // Corners between consecutive ends counter-clockwise, and each end's setback.
-  const fit = (ends, cx, cz) => {
-    ends.sort((p, q) => p.phi - q.phi || p.s.i - q.s.i || (p.atStart ? 0 : 1) - (q.atStart ? 0 : 1));
-    const n = ends.length;
-    const corners = [];
-    for (let k = 0; k < n; k++) {
-      const a = ends[k];
-      const b = ends[(k + 1) % n];
-      corners.push(owCorner(cx, cz, a, b, b.phi - a.phi + (k === n - 1 ? 2 * Math.PI : 0)));
-    }
-    for (let k = 0; k < n; k++) {
-      const e = ends[k];
-      e.set = Math.min(e.smax, Math.max(L.padMin, corners[k].needA, corners[(k + n - 1) % n].needB));
-    }
-    return corners;
-  };
-  const keys = [...byV.keys()].sort((p, q) => p - q);
-  for (const v of keys) {
-    const ends = byV.get(v);
-    if (ends.length < 2) continue;
-    let cx = 0;
-    let cz = 0;
-    for (const e of ends) {
-      const p = e.s.pts;
-      const m = p.length >> 1;
-      cx += e.atStart ? p[0] : p[2 * m - 2];
-      cz += e.atStart ? p[1] : p[2 * m - 1];
-    }
-    cx /= ends.length;
-    cz /= ends.length;
-    for (const e of ends) {
-      e.hw = e.s.hw;
-      e.smax = Math.min(L.padMax, e.s.length / 2);
-      aim(e, cx, cz, Math.min(L.endReach, e.s.length / 2));
-    }
-    if (ends.length === 2 && ends[0].tx * ends[1].tx + ends[0].tz * ends[1].tz <= Math.cos(L.straight) && Math.abs(ends[0].hw - ends[1].hw) <= L.straightHw) {
-      stats.joins += 1;
-      continue;
-    }
-    let corners = fit(ends, cx, cz);
-    for (let pass = 0; pass < 4; pass++) {
-      const before = ends.map((e) => e.set);
-      for (const e of ends) aim(e, cx, cz, owArcAt(e.s.pts, e.s.length, e.atStart, cx, cz, e.set));
-      corners = fit(ends, cx, cz);
-      if (ends.every((e, k) => Math.abs(e.set - before[k]) < 0.05)) break;
-    }
-    const n = ends.length;
-    for (let k = 0; k < n; k++) {
-      const e = ends[k];
-      const cn = corners[k];
-      const cp = corners[(k + n - 1) % n];
-      stats[cn.kind] += 1;
-      // The cross-section at the setback, square to the end's direction, on
-      // the lines the corners were fitted to (the street's ribbon is cut
-      // where the street is as far from the vertex, and starts on it).
-      e.mx = -e.tz;
-      e.mz = e.tx;
-      e.cut = owArcAt(e.s.pts, e.s.length, e.atStart, cx, cz, e.set);
-      const qx = cx + e.tx * e.set;
-      const qz = cz + e.tz * e.set;
-      e.ax = qx - e.mx * e.hw;
-      e.az = qz - e.mz * e.hw;
-      e.bx = qx + e.mx * e.hw;
-      e.bz = qz + e.mz * e.hw;
-      // Sidewalks end at the kerb return's tangent point, else at the pad.
-      e.walkNext = cn.kind === 'arc' ? owArcAt(e.s.pts, e.s.length, e.atStart, cx, cz, Math.min(e.set, cn.needA)) : e.cut;
-      e.walkPrev = cp.kind === 'arc' ? owArcAt(e.s.pts, e.s.length, e.atStart, cx, cz, Math.min(e.set, cp.needB)) : e.cut;
-      if (e.atStart) e.s.padStart = e;
-      else e.s.padEnd = e;
-    }
-    // Outline: each end's cross-section, then the corner to the next end
-    // (points within 1 cm of the last one dropped).
-    const loop = [];
-    const put = (x, z) => {
-      const m = loop.length;
-      if (m && Math.hypot(x - loop[m - 2], z - loop[m - 1]) < 0.01) return;
-      loop.push(x, z);
-    };
-    // A fork's two streets share one side: from the first's far edge to the
-    // second's.
-    for (let k = 0; k < n; k++) {
-      const e = ends[k];
-      if (corners[(k + n - 1) % n].kind !== 'fork') put(e.ax, e.az);
-      if (corners[k].kind !== 'fork') put(e.bx, e.bz);
-      for (const q of corners[k].pts) put(q[0], q[1]);
-    }
-    while (loop.length > 6 && Math.hypot(loop[0] - loop[loop.length - 2], loop[1] - loop[loop.length - 1]) < 0.01) loop.length -= 2;
-    pads.push({ i: pads.length, v, x: cx, z: cz, ends, corners, loop, box: owBox(loop) });
-    stats.pads += 1;
+  return byV;
+}
+
+/** Direction of end e from (cx, cz) toward its street's point `reach` along. */
+function owAim(e, cx, cz, reach) {
+  const s = e.s;
+  const f = owFrameAt(s.pts, e.atStart ? reach : s.length - reach, !e.atStart);
+  let tx = f.x - cx;
+  let tz = f.z - cz;
+  const l = Math.hypot(tx, tz);
+  if (l > 1e-6) {
+    tx /= l;
+    tz /= l;
+  } else {
+    tx = e.atStart ? f.tx : -f.tx;
+    tz = e.atStart ? f.tz : -f.tz;
   }
-  return { pads, stats };
+  e.tx = tx;
+  e.tz = tz;
+  e.phi = Math.atan2(tz, tx);
+}
+
+/** Corners between consecutive ends counter-clockwise, and each end's setback. */
+function owFit(ends, cx, cz) {
+  ends.sort((p, q) => p.phi - q.phi || p.s.i - q.s.i || (p.atStart ? 0 : 1) - (q.atStart ? 0 : 1));
+  const n = ends.length;
+  const corners = [];
+  for (let k = 0; k < n; k++) {
+    const a = ends[k];
+    const b = ends[(k + 1) % n];
+    corners.push(owCorner(cx, cz, a, b, b.phi - a.phi + (k === n - 1 ? 2 * Math.PI : 0)));
+  }
+  for (let k = 0; k < n; k++) {
+    const e = ends[k];
+    e.set = Math.min(e.smax, Math.max(OW_LIMITS.padMin, corners[k].needA, corners[(k + n - 1) % n].needB));
+  }
+  return corners;
+}
+
+/**
+ * The pad at vertex v of its street ends (owJunctions), or null (fewer than
+ * two ends, or a join). Sets the ends' streets' padStart / padEnd; counts in
+ * stats. The pad's i is left to the caller.
+ */
+function owPadAt(v, ends, stats) {
+  const L = OW_LIMITS;
+  if (!ends || ends.length < 2) return null;
+  let cx = 0;
+  let cz = 0;
+  for (const e of ends) {
+    const p = e.s.pts;
+    const m = p.length >> 1;
+    cx += e.atStart ? p[0] : p[2 * m - 2];
+    cz += e.atStart ? p[1] : p[2 * m - 1];
+  }
+  cx /= ends.length;
+  cz /= ends.length;
+  for (const e of ends) {
+    e.hw = e.s.hw;
+    e.smax = Math.min(L.padMax, e.s.length / 2);
+    owAim(e, cx, cz, Math.min(L.endReach, e.s.length / 2));
+  }
+  if (ends.length === 2 && ends[0].tx * ends[1].tx + ends[0].tz * ends[1].tz <= Math.cos(L.straight) && Math.abs(ends[0].hw - ends[1].hw) <= L.straightHw) {
+    stats.joins += 1;
+    return null;
+  }
+  let corners = owFit(ends, cx, cz);
+  for (let pass = 0; pass < 4; pass++) {
+    const before = ends.map((e) => e.set);
+    for (const e of ends) owAim(e, cx, cz, owArcAt(e.s.pts, e.s.length, e.atStart, cx, cz, e.set));
+    corners = owFit(ends, cx, cz);
+    if (ends.every((e, k) => Math.abs(e.set - before[k]) < 0.05)) break;
+  }
+  const n = ends.length;
+  for (let k = 0; k < n; k++) {
+    const e = ends[k];
+    const cn = corners[k];
+    const cp = corners[(k + n - 1) % n];
+    stats[cn.kind] += 1;
+    // The cross-section at the setback, square to the end's direction, on
+    // the lines the corners were fitted to (the street's ribbon is cut
+    // where the street is as far from the vertex, and starts on it).
+    e.mx = -e.tz;
+    e.mz = e.tx;
+    e.cut = owArcAt(e.s.pts, e.s.length, e.atStart, cx, cz, e.set);
+    const qx = cx + e.tx * e.set;
+    const qz = cz + e.tz * e.set;
+    e.ax = qx - e.mx * e.hw;
+    e.az = qz - e.mz * e.hw;
+    e.bx = qx + e.mx * e.hw;
+    e.bz = qz + e.mz * e.hw;
+    // Sidewalks end at the kerb return's tangent point, else at the pad.
+    e.walkNext = cn.kind === 'arc' ? owArcAt(e.s.pts, e.s.length, e.atStart, cx, cz, Math.min(e.set, cn.needA)) : e.cut;
+    e.walkPrev = cp.kind === 'arc' ? owArcAt(e.s.pts, e.s.length, e.atStart, cx, cz, Math.min(e.set, cp.needB)) : e.cut;
+    if (e.atStart) e.s.padStart = e;
+    else e.s.padEnd = e;
+  }
+  // Outline: each end's cross-section, then the corner to the next end
+  // (points within 1 cm of the last one dropped).
+  const loop = [];
+  const put = (x, z) => {
+    const m = loop.length;
+    if (m && Math.hypot(x - loop[m - 2], z - loop[m - 1]) < 0.01) return;
+    loop.push(x, z);
+  };
+  // A fork's two streets share one side: from the first's far edge to the
+  // second's.
+  for (let k = 0; k < n; k++) {
+    const e = ends[k];
+    if (corners[(k + n - 1) % n].kind !== 'fork') put(e.ax, e.az);
+    if (corners[k].kind !== 'fork') put(e.bx, e.bz);
+    for (const q of corners[k].pts) put(q[0], q[1]);
+  }
+  while (loop.length > 6 && Math.hypot(loop[0] - loop[loop.length - 2], loop[1] - loop[loop.length - 1]) < 0.01) loop.length -= 2;
+  stats.pads += 1;
+  return { i: -1, v, x: cx, z: cz, ends, corners, loop, box: owBox(loop) };
 }
 
 /** Grid key of cell (a, b) for every cell box b reaches (padded by r). */
@@ -9636,18 +9660,66 @@ function owInZone(z, x, zz) {
  * a frame only: tunnels are streets and the car drives through).
  */
 function owWaterWorks(streets, waters) {
-  const L = OW_LIMITS;
-  const wet = (x, z) => {
+  const wet = owWetFn(waters);
+  const bridges = streets.filter((s) => s.bridge);
+  const spans = [];
+  const thin = [];
+  const decks = [];
+  const piers = [];
+  for (const s of streets) {
+    if (!s.bridge || !s.rs || waters.length === 0) continue;
+    const w = owBridgeWorks(s, wet, bridges);
+    for (const sp of w.spans) spans.push(sp);
+    for (const t of w.thin) {
+      t.i = thin.length;
+      thin.push(t);
+    }
+    for (const d of w.decks) decks.push(d);
+    for (const p of w.piers) piers.push(p);
+  }
+  const ends = owDryEnds(streets);
+  const portals = [];
+  for (const st of streets) {
+    for (const p of owPortalsOf(st, ends)) {
+      p.i = portals.length;
+      portals.push(p);
+    }
+  }
+  return { spans, thin, decks, piers, portals };
+}
+
+/** Whether (x, z) lies in any of `waters`, as a function. */
+function owWetFn(waters) {
+  return (x, z) => {
     for (const w of waters) if (owInZone(w, x, z)) return true;
     return false;
   };
+}
+
+/** Vertices of streets that are no tunnel (a tunnel's portal stands there). */
+function owDryEnds(streets) {
+  const ends = new Map();
+  for (const st of streets) {
+    if (st.tunnel) continue;
+    for (const v of [st.from, st.to]) if (v != null) ends.set(v, true);
+  }
+  return ends;
+}
+
+/**
+ * Bridge street s's works over the water (owWaterWorks): { spans (with
+ * pts and hw), thin (i left to the caller), decks, piers }. wet: owWetFn;
+ * bridges: every bridge street, in street order (for the median test).
+ */
+function owBridgeWorks(s, wet, bridges) {
+  const L = OW_LIMITS;
   const spans = [];
   const thin = [];
   const decks = [];
   const piers = [];
   // A ribbon along street s from arc length a to b, offset hw either side:
   // { left, right } as [x, z, v] (v: arc length along the street).
-  const ribbon = (s, a, b, hw) => {
+  const ribbon = (a, b, hw) => {
     const pts = mkResample(owSubLine(s.pts, a, b, s.length), L.step);
     const secs = mkSections(pts, hw, 0);
     const left = [];
@@ -9658,103 +9730,100 @@ function owWaterWorks(streets, waters) {
     }
     return { left, right };
   };
-  for (const s of streets) {
-    if (!s.bridge || !s.rs || waters.length === 0) continue;
-    // Wet stretches, sampled every metre along the centre line.
-    const runs = [];
-    const n = Math.max(1, Math.ceil(s.length));
-    let open = null;
-    for (let k = 0; k <= n; k++) {
-      const a = (s.length * k) / n;
-      const f = owFrameAt(s.pts, a, false);
-      if (wet(f.x, f.z)) {
-        if (open && a - open.b <= L.spanMerge) open.b = a;
-        else runs.push((open = { a, b: a }));
-      }
+  // Wet stretches, sampled every metre along the centre line.
+  const runs = [];
+  const n = Math.max(1, Math.ceil(s.length));
+  let open = null;
+  for (let k = 0; k <= n; k++) {
+    const a = (s.length * k) / n;
+    const f = owFrameAt(s.pts, a, false);
+    if (wet(f.x, f.z)) {
+      if (open && a - open.b <= L.spanMerge) open.b = a;
+      else runs.push((open = { a, b: a }));
     }
-    const t0 = s.padStart ? s.padStart.cut : 0;
-    const t1 = s.length - (s.padEnd ? s.padEnd.cut : 0);
-    for (const r of runs) {
-      const a = Math.max(t0, r.a - L.spanRun);
-      const b = Math.min(t1, r.b + L.spanRun);
-      if (!(b - a > 1)) continue;
-      const span = { s: s.i, a, b, wa: r.a, wb: r.b };
-      spans.push(span);
-      // Railings either side: the inner face railGap beyond the carriageway.
-      const inner = ribbon(s, a, b, s.hw + L.railGap);
-      const outer = ribbon(s, a, b, s.hw + L.railGap + L.railWidth);
-      const mid = owFrameAt(s.pts, (a + b) / 2, false);
-      for (const side of [1, -1]) {
-        // No railing where it would stand on another bridge's carriageway (a
-        // dual carriageway's two halves side by side): that side is a median.
-        const off = s.hw + L.railGap + L.railWidth / 2;
-        const px = mid.x - mid.tz * off * side;
-        const pz = mid.z + mid.tx * off * side;
-        let median = false;
-        for (const o of streets) {
-          if (o === s || !o.bridge) continue;
-          const reach = o.hw + L.railGap + L.railWidth;
-          for (let j = 0; j + 3 < o.pts.length && !median; j += 2) if (owSegDist(o.pts, j, px, pz).d < reach) median = true;
-          if (median) break;
+  }
+  const t0 = s.padStart ? s.padStart.cut : 0;
+  const t1 = s.length - (s.padEnd ? s.padEnd.cut : 0);
+  for (const r of runs) {
+    const a = Math.max(t0, r.a - L.spanRun);
+    const b = Math.min(t1, r.b + L.spanRun);
+    if (!(b - a > 1)) continue;
+    spans.push({ s: s.i, a, b, wa: r.a, wb: r.b, pts: owSubLine(s.pts, a, b, s.length), hw: s.hw });
+    // Railings either side: the inner face railGap beyond the carriageway.
+    const inner = ribbon(a, b, s.hw + L.railGap);
+    const outer = ribbon(a, b, s.hw + L.railGap + L.railWidth);
+    const mid = owFrameAt(s.pts, (a + b) / 2, false);
+    for (const side of [1, -1]) {
+      // No railing where it would stand on another bridge's carriageway (a
+      // dual carriageway's two halves side by side): that side is a median.
+      const off = s.hw + L.railGap + L.railWidth / 2;
+      const px = mid.x - mid.tz * off * side;
+      const pz = mid.z + mid.tx * off * side;
+      let median = false;
+      for (const o of bridges) {
+        if (o === s) continue;
+        const reach = o.hw + L.railGap + L.railWidth;
+        for (let j = 0; j + 3 < o.pts.length && !median; j += 2) if (owSegDist(o.pts, j, px, pz).d < reach) median = true;
+        if (median) break;
+      }
+      if (median) continue;
+      const fi = side > 0 ? inner.right : inner.left;
+      const fo = side > 0 ? outer.right : outer.left;
+      const segs = [];
+      for (let k = 0; k + 5 < fi.length; k += 3) {
+        const ax = fi[k];
+        const az = fi[k + 1];
+        const bx = fi[k + 3];
+        const bz = fi[k + 4];
+        const l = Math.hypot(bx - ax, bz - az);
+        if (!(l > 1e-6)) continue;
+        // Toward the street: from the outer face to the inner one.
+        let nx = -(bz - az) / l;
+        let nz = (bx - ax) / l;
+        if (nx * (fi[k] - fo[k]) + nz * (fi[k + 1] - fo[k + 1]) < 0) {
+          nx = -nx;
+          nz = -nz;
         }
-        if (median) continue;
-        const fi = side > 0 ? inner.right : inner.left;
-        const fo = side > 0 ? outer.right : outer.left;
-        const segs = [];
-        for (let k = 0; k + 5 < fi.length; k += 3) {
-          const ax = fi[k];
-          const az = fi[k + 1];
-          const bx = fi[k + 3];
-          const bz = fi[k + 4];
-          const l = Math.hypot(bx - ax, bz - az);
-          if (!(l > 1e-6)) continue;
-          // Toward the street: from the outer face to the inner one.
-          let nx = -(bz - az) / l;
-          let nz = (bx - ax) / l;
-          if (nx * (fi[k] - fo[k]) + nz * (fi[k + 1] - fo[k + 1]) < 0) {
-            nx = -nx;
-            nz = -nz;
-          }
-          segs.push(ax, az, bx, bz, nx, nz);
-        }
-        // mesh.js: the walk's inner edge is its left for side +1.
-        const walk = side > 0 ? { side: 1, left: fi, right: fo } : { side: -1, left: fo, right: fi };
-        thin.push({ i: thin.length, kind: 'rail', s: s.i, segs, walk });
+        segs.push(ax, az, bx, bz, nx, nz);
       }
-      decks.push(Object.assign({ s: s.i }, ribbon(s, a, b, s.hw + L.railGap + L.railWidth + L.deckEdge)));
-      // Piers over the water, centred on it.
-      const len = r.b - r.a;
-      const count = Math.max(1, Math.floor(len / L.pierStep));
-      const step = len / count;
-      for (let k = 0; k < count; k++) {
-        const at = r.a + step * (k + 0.5);
-        const f = owFrameAt(s.pts, at, false);
-        piers.push({ s: s.i, x: f.x, z: f.z, tx: f.tx, tz: f.tz, along: L.pierLength, across: 2 * s.hw * L.pierFill });
-      }
+      // mesh.js: the walk's inner edge is its left for side +1.
+      const walk = side > 0 ? { side: 1, left: fi, right: fo } : { side: -1, left: fo, right: fi };
+      thin.push({ i: -1, kind: 'rail', s: s.i, segs, walk });
+    }
+    decks.push(Object.assign({ s: s.i }, ribbon(a, b, s.hw + L.railGap + L.railWidth + L.deckEdge)));
+    // Piers over the water, centred on it.
+    const len = r.b - r.a;
+    const count = Math.max(1, Math.floor(len / L.pierStep));
+    const step = len / count;
+    for (let k = 0; k < count; k++) {
+      const at = r.a + step * (k + 0.5);
+      const f = owFrameAt(s.pts, at, false);
+      piers.push({ s: s.i, x: f.x, z: f.z, tx: f.tx, tz: f.tz, along: L.pierLength, across: 2 * s.hw * L.pierFill });
     }
   }
-  // Tunnel portals: a frame across a tunnel's ribbon where it meets a street
-  // that is no tunnel (at its pad's cut, or the vertex without a pad).
-  const ends = new Map();
-  for (const st of streets) {
-    if (st.tunnel) continue;
-    for (const v of [st.from, st.to]) if (v != null) ends.set(v, true);
+  return { spans, thin, decks, piers };
+}
+
+/**
+ * Tunnel portals of street st: a frame across a tunnel's ribbon where it
+ * meets a street that is no tunnel (at its pad's cut, or the vertex without
+ * a pad); i left to the caller. ends: owDryEnds.
+ */
+function owPortalsOf(st, ends) {
+  const L = OW_LIMITS;
+  const out = [];
+  if (!st.tunnel || !st.rs) return out;
+  for (const atEnd of [false, true]) {
+    const v = atEnd ? st.to : st.from;
+    if (v == null || !ends.has(v)) continue;
+    const at = atEnd ? st.cum[st.cum.length - 1] : st.cum[0];
+    const f = owFrameAt(st.pts, at, atEnd);
+    // Into the tunnel: against the street at its end, along it at its start.
+    const tx = atEnd ? -f.tx : f.tx;
+    const tz = atEnd ? -f.tz : f.tz;
+    out.push({ i: -1, x: f.x, z: f.z, tx, tz, hw: st.hw + L.portalMargin, s: st.i });
   }
-  const portals = [];
-  for (const st of streets) {
-    if (!st.tunnel || !st.rs) continue;
-    for (const atEnd of [false, true]) {
-      const v = atEnd ? st.to : st.from;
-      if (v == null || !ends.has(v)) continue;
-      const at = atEnd ? st.cum[st.cum.length - 1] : st.cum[0];
-      const f = owFrameAt(st.pts, at, atEnd);
-      // Into the tunnel: against the street at its end, along it at its start.
-      const tx = atEnd ? -f.tx : f.tx;
-      const tz = atEnd ? -f.tz : f.tz;
-      portals.push({ i: portals.length, x: f.x, z: f.z, tx, tz, hw: st.hw + L.portalMargin, s: st.i });
-    }
-  }
-  return { spans, thin, decks, piers, portals };
+  return out;
 }
 
 /** Which sides (+1 right, -1 left) of street s have a building centroid within OW_LIMITS.walkNear. */
@@ -9790,50 +9859,237 @@ function owWalkSides(s, bgrid) {
   return out;
 }
 
+/** A street record of network edge e (owIndex), index i; null if it has no line. */
+function owStreetRec(e, i) {
+  if (!e || !Array.isArray(e.geom) || e.geom.length < 4) return null;
+  const pts = e.geom.map((v) => v / 10);
+  return {
+    i,
+    id: e.id,
+    cls: e.cls,
+    name: typeof e.name === 'string' ? e.name : null,
+    ref: typeof e.ref === 'string' ? e.ref : null,
+    hw: owHalfWidth(e),
+    lanesF: e.lanesF || 0,
+    lanesB: e.lanesB || 0,
+    oneway: e.oneway === true,
+    vmaxF: typeof e.vmaxF === 'number' ? e.vmaxF : null,
+    vmaxB: typeof e.vmaxB === 'number' ? e.vmaxB : null,
+    routable: e.routable !== false,
+    from: e.from == null ? null : e.from,
+    to: e.to == null ? null : e.to,
+    bridge: e.bridge === true,
+    tunnel: e.tunnel === true,
+    layer: typeof e.layer === 'number' ? e.layer : 0,
+    rank: Object.prototype.hasOwnProperty.call(OW_RANK, e.cls) ? OW_RANK[e.cls] : 0,
+    marked: !!OW_MARKED[e.cls],
+    pts,
+    length: owLength(pts),
+    // Set by the pads and the ribbon: the pads at either end, the ribbon
+    // between them, the sides with a sidewalk.
+    padStart: null,
+    padEnd: null,
+    walkR: false,
+    walkL: false,
+    rs: null,
+    cum: null,
+  };
+}
+
+/** Street s's ribbon between its pads: rs (resampled centre line) and cum (arc length from the street's start). */
+function owRibbon(s) {
+  const t0 = s.padStart ? s.padStart.cut : 0;
+  const t1 = s.length - (s.padEnd ? s.padEnd.cut : 0);
+  if (t1 - t0 < 0.05) return;
+  const rs = mkResample(owSubLine(s.pts, t0, t1, s.length), OW_LIMITS.step);
+  const cum = [t0];
+  for (let i = 2; i < rs.length; i += 2) cum.push(cum[cum.length - 1] + Math.hypot(rs[i] - rs[i - 2], rs[i + 1] - rs[i - 1]));
+  s.rs = rs;
+  s.cum = cum;
+}
+
+/** A building record of area building b (owIndex), index i; null if it has no footprint. */
+function owBuildingRec(b, i) {
+  if (!b || !Array.isArray(b.outer) || b.outer.length < 6) return null;
+  const outer = b.outer.map((v) => v / 10);
+  let cx = 0;
+  let cz = 0;
+  const nv = outer.length >> 1;
+  for (let k = 0; k < nv; k++) {
+    cx += outer[2 * k];
+    cz += outer[2 * k + 1];
+  }
+  cx /= nv;
+  cz /= nv;
+  return { i, src: b, outer, cx, cz, box: owBox(outer), solid: !OW_OPEN_KINDS[b.kind], open: OW_OPEN_KINDS[b.kind] ? 'kind' : null };
+}
+
+/** Building centroids by OW_LIMITS.walkNear cells (owWalkSides). */
+function owBuildingNear(buildings) {
+  const R = OW_LIMITS.walkNear;
+  const bgrid = new Map();
+  for (const b of buildings) {
+    const key = owKey(Math.floor(b.cx / R), Math.floor(b.cz / R));
+    let list = bgrid.get(key);
+    if (!list) bgrid.set(key, (list = []));
+    list.push(b.cx, b.cz);
+  }
+  return bgrid;
+}
+
+/**
+ * Runs of polyline pts by the tile of each segment's midpoint: push({ tile,
+ * a, b }) per run of points a..b.
+ */
+function owRunsOf(pts, push) {
+  const T = OW_LIMITS.tile;
+  const n = pts.length >> 1;
+  let run = null;
+  for (let j = 0; j + 1 < n; j++) {
+    const id = owTileId(Math.floor((pts[2 * j] + pts[2 * j + 2]) / 2 / T), Math.floor((pts[2 * j + 1] + pts[2 * j + 3]) / 2 / T));
+    if (run && run.tile === id) {
+      run.b = j + 1;
+      continue;
+    }
+    run = { tile: id, a: j, b: j + 1 };
+    push(run);
+  }
+}
+
+/**
+ * Sidewalks (worlds-plan Appendix Y): beside streets of the walk classes on
+ * each side where a building stands near, from corner to corner, round the
+ * pads' kerb returns, along their straight sides and round the outside of
+ * bends; sections on another carriageway or a pad are left out. gridGet /
+ * pgridGet: the segment and pad cell lists by key; padOf(i): pad i.
+ * Returns { street(s, out), pad(pad, out) }, each pushing its walks ({ i
+ * (-1, the caller's), kind, side, street, left, right, centre, length }).
+ */
+function owWalkMaker(streets, gridGet, pgridGet, padOf) {
+  const L = OW_LIMITS;
+  const W = L.walk;
+  const cell = L.cell;
+  const blocked = (x, z, own1, own2) => {
+    const key = owKey(Math.floor(x / cell), Math.floor(z / cell));
+    const list = gridGet(key);
+    if (list) {
+      for (let n = 0; n < list.length; n += 2) {
+        const si = list[n];
+        if (si === own1 || si === own2) continue;
+        const st = streets[si];
+        if (owSegDist(st.pts, list[n + 1], x, z).d < st.hw + L.walkGap) return true;
+      }
+    }
+    const pl = pgridGet(key);
+    if (pl) for (const pi of pl) if (owInPoly(padOf(pi).loop, x, z)) return true;
+    return false;
+  };
+  // left / right: [x, z, v, ...] of equal counts; the kerb is on the left
+  // (side +1) or the right (side -1).
+  const addWalk = (out, kind, side, left, right, own1, own2) => {
+    const n = left.length / 3;
+    let run = [];
+    const flush = () => {
+      if (run.length >= 2) {
+        const L3 = [];
+        const R3 = [];
+        const C = [];
+        let len = 0;
+        for (let q = 0; q < run.length; q++) {
+          const k = run[q];
+          L3.push(left[3 * k], left[3 * k + 1], left[3 * k + 2]);
+          R3.push(right[3 * k], right[3 * k + 1], right[3 * k + 2]);
+          C.push((left[3 * k] + right[3 * k]) / 2, (left[3 * k + 1] + right[3 * k + 1]) / 2);
+          if (q > 0) len += Math.hypot(C[2 * q] - C[2 * q - 2], C[2 * q + 1] - C[2 * q - 1]);
+        }
+        if (len >= L.walkMinLen) out.push({ i: -1, kind, side, street: own1, left: L3, right: R3, centre: C, length: len });
+      }
+      run = [];
+    };
+    for (let k = 0; k < n; k++) {
+      const mx = (left[3 * k] + right[3 * k]) / 2;
+      const mz = (left[3 * k + 1] + right[3 * k + 1]) / 2;
+      const ox = side > 0 ? right[3 * k] : left[3 * k];
+      const oz = side > 0 ? right[3 * k + 1] : left[3 * k + 1];
+      if (blocked(mx, mz, own1, own2) || blocked(ox, oz, own1, own2)) flush();
+      else run.push(k);
+    }
+    flush();
+  };
+  const street = (s, out) => {
+    for (const side of [1, -1]) {
+      if (!(side > 0 ? s.walkR : s.walkL)) continue;
+      // A pad's end: its next side is the street's right at the street's
+      // start, its left at the street's end.
+      const ps = s.padStart;
+      const pe = s.padEnd;
+      const a = ps ? (side > 0 ? ps.walkNext : ps.walkPrev) : 0;
+      const b = s.length - (pe ? (side > 0 ? pe.walkPrev : pe.walkNext) : 0);
+      if (b - a < L.walkMinLen) continue;
+      const secs = mkSections(mkResample(owSubLine(s.pts, a, b, s.length), L.step), W / 2, side * (s.hw + W / 2));
+      const left = [];
+      const right = [];
+      for (const c of secs) {
+        left.push(c.lx, c.lz, c.v + a);
+        right.push(c.rx, c.rz, c.v + a);
+      }
+      addWalk(out, 'street', side, left, right, s.i, -1);
+    }
+  };
+  const pad = (p, out) => {
+    const n = p.ends.length;
+    for (let k = 0; k < n; k++) {
+      const a = p.ends[k];
+      const b = p.ends[(k + 1) % n];
+      const c = p.corners[k];
+      // End a's next side and end b's previous side face this corner.
+      if (!(a.atStart ? a.s.walkR : a.s.walkL) || !(b.atStart ? b.s.walkL : b.s.walkR)) continue;
+      let kerb = null;
+      let outer = null;
+      if (c.kind === 'arc') {
+        const { ox, oz, R, a0, sw, n: m } = c.arc;
+        const r2 = Math.max(0.1, R - W);
+        kerb = c.pts;
+        outer = [];
+        for (let q = 0; q <= m; q++) {
+          const t = a0 + (sw * q) / m;
+          outer.push([ox + r2 * Math.cos(t), oz + r2 * Math.sin(t)]);
+        }
+      } else if (c.kind === 'chord' && c.straight) {
+        kerb = [[a.bx, a.bz], [b.ax, b.az]];
+        outer = [[a.bx + a.mx * W, a.bz + a.mz * W], [b.ax - b.mx * W, b.az - b.mz * W]];
+      } else if (c.kind === 'reflex' && c.outer) {
+        kerb = [[a.bx, a.bz], c.pts[0], [b.ax, b.az]];
+        outer = [[a.bx + a.mx * W, a.bz + a.mz * W], c.outer, [b.ax - b.mx * W, b.az - b.mz * W]];
+      }
+      if (!kerb) continue;
+      const left = [];
+      const right = [];
+      let v = 0;
+      for (let q = 0; q < kerb.length; q++) {
+        if (q > 0) v += Math.hypot(kerb[q][0] - kerb[q - 1][0], kerb[q][1] - kerb[q - 1][1]);
+        left.push(kerb[q][0], kerb[q][1], v);
+        right.push(outer[q][0], outer[q][1], v);
+      }
+      addWalk(out, c.kind, 1, left, right, a.s.i, b.s.i);
+    }
+  };
+  return { street, pad };
+}
+
 /**
  * Index a decoded world pack (see header). Returns
  * { version, streets, buildings, zones, grid, tiles, box, data, town, stats }.
  */
-function owIndex(world) {
+function owIndex(world, opts) {
+  if (opts && opts.regional) return owRegionalIndex(world, opts);
   const L = OW_LIMITS;
   const net = (world && world.network) || {};
   const areas = (world && world.areas) || {};
   const streets = [];
   for (const e of net.edges || []) {
-    if (!e || !Array.isArray(e.geom) || e.geom.length < 4) continue;
-    const pts = e.geom.map((v) => v / 10);
-    const hw = owHalfWidth(e);
-    const rank = Object.prototype.hasOwnProperty.call(OW_RANK, e.cls) ? OW_RANK[e.cls] : 0;
-    streets.push({
-      i: streets.length,
-      id: e.id,
-      cls: e.cls,
-      name: typeof e.name === 'string' ? e.name : null,
-      ref: typeof e.ref === 'string' ? e.ref : null,
-      hw,
-      lanesF: e.lanesF || 0,
-      lanesB: e.lanesB || 0,
-      oneway: e.oneway === true,
-      vmaxF: typeof e.vmaxF === 'number' ? e.vmaxF : null,
-      vmaxB: typeof e.vmaxB === 'number' ? e.vmaxB : null,
-      routable: e.routable !== false,
-      from: e.from == null ? null : e.from,
-      to: e.to == null ? null : e.to,
-      bridge: e.bridge === true,
-      tunnel: e.tunnel === true,
-      layer: typeof e.layer === 'number' ? e.layer : 0,
-      rank,
-      marked: !!OW_MARKED[e.cls],
-      pts,
-      length: owLength(pts),
-      // Filled below: the pads at either end, the ribbon between them.
-      padStart: null,
-      padEnd: null,
-      walkR: false,
-      walkL: false,
-      rs: null,
-      cum: null,
-    });
+    const s = owStreetRec(e, streets.length);
+    if (s) streets.push(s);
   }
 
   // Junction pads, then each street's ribbon between them: its resampled
@@ -9841,16 +10097,7 @@ function owIndex(world) {
   // on through a trim).
   const junctions = owJunctions(streets);
   const pads = junctions.pads;
-  for (const s of streets) {
-    const t0 = s.padStart ? s.padStart.cut : 0;
-    const t1 = s.length - (s.padEnd ? s.padEnd.cut : 0);
-    if (t1 - t0 < 0.05) continue;
-    const rs = mkResample(owSubLine(s.pts, t0, t1, s.length), L.step);
-    const cum = [t0];
-    for (let i = 2; i < rs.length; i += 2) cum.push(cum[cum.length - 1] + Math.hypot(rs[i] - rs[i - 2], rs[i + 1] - rs[i - 1]));
-    s.rs = rs;
-    s.cum = cum;
-  }
+  for (const s of streets) owRibbon(s);
 
   // Grid of segments (of the original geometry) by the cells their
   // carriageway and verge band reach.
@@ -9892,18 +10139,8 @@ function owIndex(world) {
 
   const buildings = [];
   for (const b of areas.buildings || []) {
-    if (!b || !Array.isArray(b.outer) || b.outer.length < 6) continue;
-    const outer = b.outer.map((v) => v / 10);
-    let cx = 0;
-    let cz = 0;
-    const nv = outer.length >> 1;
-    for (let i = 0; i < nv; i++) {
-      cx += outer[2 * i];
-      cz += outer[2 * i + 1];
-    }
-    cx /= nv;
-    cz /= nv;
-    buildings.push({ i: buildings.length, src: b, outer, cx, cz, box: owBox(outer), solid: !OW_OPEN_KINDS[b.kind], open: OW_OPEN_KINDS[b.kind] ? 'kind' : null });
+    const r = owBuildingRec(b, buildings.length);
+    if (r) buildings.push(r);
   }
   owOpenBuildings(streets, buildings);
 
@@ -9912,130 +10149,23 @@ function owIndex(world) {
   // pads' kerb returns, along their straight sides and round the outside of
   // bends; sections on another carriageway or a pad are left out.
   const W = L.walk;
-  const bgrid = new Map();
-  for (const b of buildings) {
-    const key = owKey(Math.floor(b.cx / L.walkNear), Math.floor(b.cz / L.walkNear));
-    let list = bgrid.get(key);
-    if (!list) bgrid.set(key, (list = []));
-    list.push(b.cx, b.cz);
-  }
-  const blocked = (x, z, own1, own2) => {
-    const key = owKey(Math.floor(x / cell), Math.floor(z / cell));
-    const list = grid.get(key);
-    if (list) {
-      for (let n = 0; n < list.length; n += 2) {
-        const si = list[n];
-        if (si === own1 || si === own2) continue;
-        const st = streets[si];
-        if (owSegDist(st.pts, list[n + 1], x, z).d < st.hw + L.walkGap) return true;
-      }
-    }
-    const pl = pgrid.get(key);
-    if (pl) for (const pi of pl) if (owInPoly(pads[pi].loop, x, z)) return true;
-    return false;
-  };
-  const walks = [];
-  const walkStats = { street: 0, arc: 0, chord: 0, reflex: 0 };
-  let walkLength = 0;
-  // left / right: [x, z, v, ...] of equal counts; the kerb is on the left
-  // (side +1) or the right (side -1).
-  const addWalk = (kind, side, left, right, own1, own2) => {
-    const n = left.length / 3;
-    let run = [];
-    const flush = () => {
-      if (run.length >= 2) {
-        const L3 = [];
-        const R3 = [];
-        const C = [];
-        let len = 0;
-        for (let q = 0; q < run.length; q++) {
-          const k = run[q];
-          L3.push(left[3 * k], left[3 * k + 1], left[3 * k + 2]);
-          R3.push(right[3 * k], right[3 * k + 1], right[3 * k + 2]);
-          C.push((left[3 * k] + right[3 * k]) / 2, (left[3 * k + 1] + right[3 * k + 1]) / 2);
-          if (q > 0) len += Math.hypot(C[2 * q] - C[2 * q - 2], C[2 * q + 1] - C[2 * q - 1]);
-        }
-        if (len >= L.walkMinLen) {
-          walks.push({ i: walks.length, kind, side, street: own1, left: L3, right: R3, centre: C, length: len });
-          walkStats[kind] += 1;
-          walkLength += len;
-        }
-      }
-      run = [];
-    };
-    for (let k = 0; k < n; k++) {
-      const mx = (left[3 * k] + right[3 * k]) / 2;
-      const mz = (left[3 * k + 1] + right[3 * k + 1]) / 2;
-      const ox = side > 0 ? right[3 * k] : left[3 * k];
-      const oz = side > 0 ? right[3 * k + 1] : left[3 * k + 1];
-      if (blocked(mx, mz, own1, own2) || blocked(ox, oz, own1, own2)) flush();
-      else run.push(k);
-    }
-    flush();
-  };
+  const bgrid = owBuildingNear(buildings);
   for (const s of streets) {
     if (!OW_WALK_CLS[s.cls]) continue;
     const sides = owWalkSides(s, bgrid);
     s.walkR = sides.right;
     s.walkL = sides.left;
   }
-  for (const s of streets) {
-    for (const side of [1, -1]) {
-      if (!(side > 0 ? s.walkR : s.walkL)) continue;
-      // A pad's end: its next side is the street's right at the street's
-      // start, its left at the street's end.
-      const ps = s.padStart;
-      const pe = s.padEnd;
-      const a = ps ? (side > 0 ? ps.walkNext : ps.walkPrev) : 0;
-      const b = s.length - (pe ? (side > 0 ? pe.walkPrev : pe.walkNext) : 0);
-      if (b - a < L.walkMinLen) continue;
-      const secs = mkSections(mkResample(owSubLine(s.pts, a, b, s.length), L.step), W / 2, side * (s.hw + W / 2));
-      const left = [];
-      const right = [];
-      for (const c of secs) {
-        left.push(c.lx, c.lz, c.v + a);
-        right.push(c.rx, c.rz, c.v + a);
-      }
-      addWalk('street', side, left, right, s.i, -1);
-    }
-  }
-  for (const pad of pads) {
-    const n = pad.ends.length;
-    for (let k = 0; k < n; k++) {
-      const a = pad.ends[k];
-      const b = pad.ends[(k + 1) % n];
-      const c = pad.corners[k];
-      // End a's next side and end b's previous side face this corner.
-      if (!(a.atStart ? a.s.walkR : a.s.walkL) || !(b.atStart ? b.s.walkL : b.s.walkR)) continue;
-      let kerb = null;
-      let outer = null;
-      if (c.kind === 'arc') {
-        const { ox, oz, R, a0, sw, n: m } = c.arc;
-        const r2 = Math.max(0.1, R - W);
-        kerb = c.pts;
-        outer = [];
-        for (let q = 0; q <= m; q++) {
-          const t = a0 + (sw * q) / m;
-          outer.push([ox + r2 * Math.cos(t), oz + r2 * Math.sin(t)]);
-        }
-      } else if (c.kind === 'chord' && c.straight) {
-        kerb = [[a.bx, a.bz], [b.ax, b.az]];
-        outer = [[a.bx + a.mx * W, a.bz + a.mz * W], [b.ax - b.mx * W, b.az - b.mz * W]];
-      } else if (c.kind === 'reflex' && c.outer) {
-        kerb = [[a.bx, a.bz], c.pts[0], [b.ax, b.az]];
-        outer = [[a.bx + a.mx * W, a.bz + a.mz * W], c.outer, [b.ax - b.mx * W, b.az - b.mz * W]];
-      }
-      if (!kerb) continue;
-      const left = [];
-      const right = [];
-      let v = 0;
-      for (let q = 0; q < kerb.length; q++) {
-        if (q > 0) v += Math.hypot(kerb[q][0] - kerb[q - 1][0], kerb[q][1] - kerb[q - 1][1]);
-        left.push(kerb[q][0], kerb[q][1], v);
-        right.push(outer[q][0], outer[q][1], v);
-      }
-      addWalk(c.kind, 1, left, right, a.s.i, b.s.i);
-    }
+  const maker = owWalkMaker(streets, (key) => grid.get(key), (key) => pgrid.get(key), (pi) => pads[pi]);
+  const walks = [];
+  for (const s of streets) maker.street(s, walks);
+  for (const pad of pads) maker.pad(pad, walks);
+  const walkStats = { street: 0, arc: 0, chord: 0, reflex: 0 };
+  let walkLength = 0;
+  for (let i = 0; i < walks.length; i++) {
+    walks[i].i = i;
+    walkStats[walks[i].kind] += 1;
+    walkLength += walks[i].length;
   }
   // Walks by the cells their centre line's capsule reaches.
   const wgrid = new Map();
@@ -10061,28 +10191,15 @@ function owIndex(world) {
     if (!t) tiles.set(id, (t = { runs: [], buildings: [], zones: [], pads: [], walks: [], quays: [], rails: [], decks: [], piers: [], portals: [] }));
     return t;
   };
-  const runsOf = (pts, push) => {
-    const n = pts.length >> 1;
-    let run = null;
-    for (let j = 0; j + 1 < n; j++) {
-      const id = tileOf((pts[2 * j] + pts[2 * j + 2]) / 2, (pts[2 * j + 1] + pts[2 * j + 3]) / 2);
-      if (run && run.tile === id) {
-        run.b = j + 1;
-        continue;
-      }
-      run = { tile: id, a: j, b: j + 1 };
-      push(run);
-    }
-  };
   for (const s of streets) {
     if (!s.rs) continue;
-    runsOf(s.rs, (run) => {
+    owRunsOf(s.rs, (run) => {
       run.s = s.i;
       tileRec(run.tile).runs.push(run);
     });
   }
   for (const w of walks) {
-    runsOf(w.centre, (run) => {
+    owRunsOf(w.centre, (run) => {
       run.w = w.i;
       tileRec(run.tile).walks.push(run);
     });
@@ -10127,33 +10244,13 @@ function owIndex(world) {
     [w.outer].concat(w.holes).forEach((ring, ri) => {
       const m = ring.length >> 1;
       for (let i = 0; i < m; i++) {
-        const j = (i + 1) % m;
-        const ax = ring[2 * i];
-        const az = ring[2 * i + 1];
-        const bx = ring[2 * j];
-        const bz = ring[2 * j + 1];
-        const l = Math.hypot(bx - ax, bz - az);
-        if (!(l > 1e-6)) continue;
-        // The quay's face looks at the water.
-        let nx = -(bz - az) / l;
-        let nz = (bx - ax) / l;
-        if (!owInZone(w, (ax + bx) / 2 + nx * 0.05, (az + bz) / 2 + nz * 0.05)) {
-          nx = -nx;
-          nz = -nz;
-        }
-        const k = Math.max(1, Math.ceil(l / L.quayStep));
-        for (let q = 0; q < k; q++) {
-          const x0 = ax + ((bx - ax) * q) / k;
-          const z0 = az + ((bz - az) * q) / k;
-          const x1 = ax + ((bx - ax) * (q + 1)) / k;
-          const z1 = az + ((bz - az) * (q + 1)) / k;
-          const id = tileOf((x0 + x1) / 2, (z0 + z1) / 2);
-          if (!inRange(id)) continue;
+        const box = owQuaySeg(w, ring, i, (id, x0, z0, x1, z1, nx, nz, l) => {
+          if (!inRange(id)) return;
           tileRec(id).quays.push(x0, z0, x1, z1, nx, nz);
-          quayLength += l / k;
-        }
+          quayLength += l;
+        });
         // The shore segment as a wall: (zone, ring, vertex) by the cells it reaches.
-        const box = { x0: Math.min(ax, bx), z0: Math.min(az, bz), x1: Math.max(ax, bx), z1: Math.max(az, bz) };
+        if (!box) continue;
         owCellsOf(box, L.wallReach, L.wallCell, (key) => {
           let list = wwall.get(key);
           if (!list) wwall.set(key, (list = []));
@@ -10190,9 +10287,6 @@ function owIndex(world) {
   let wetLength = 0;
   for (let k = 0; k < works.spans.length; k++) {
     const sp = works.spans[k];
-    const st = streets[sp.s];
-    sp.pts = owSubLine(st.pts, sp.a, sp.b, st.length);
-    sp.hw = st.hw;
     spanLength += sp.b - sp.a;
     wetLength += sp.wb - sp.wa;
     const p = sp.pts;
@@ -10276,6 +10370,955 @@ function owIndex(world) {
       },
     },
   };
+}
+
+/**
+ * Regional index tuning (WP26, worlds-plan Appendix AE). block: the side of
+ * a block (m), 8 cells of OW_LIMITS.cell and wallCell, the unit the cell
+ * lists are built in; reach: a street's segment is listed in every block its
+ * box reaches, widened by its half-width and this (m) (its ribbon, verge,
+ * sidewalks, railings and decks lie inside); vreach: a junction is listed in
+ * every block within this (m) of its vertex (its pad and the pad's sidewalks
+ * lie inside; a pad that does not is counted in stats.lazy.padFar).
+ */
+const OW_REGION = Object.freeze({
+  block: 64,
+  reach: 20,
+  vreach: 60,
+  // Walk ids: a street's walks from street index × walkIds, a pad's from
+  // walkPads + pad index × walkIds; railings and spans from street index ×
+  // spanIds.
+  walkIds: 4096,
+  walkPads: 2 ** 40,
+  spanIds: 64,
+  // evict(x, z, r): tiles go from r less this (m), so that a tile kept
+  // finds every pad, sidewalk and street it lists.
+  evictTile: 400,
+});
+
+const OW_REGION_KINDS = ['grid', 'pgrid', 'wgrid', 'bwall', 'wwall', 'twall', 'sgrid'];
+
+function owNowMs() {
+  return typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+}
+
+/** Push vals onto the list of key in Map m. */
+function owPut(m, key, a, b, c) {
+  let list = m.get(key);
+  if (!list) m.set(key, (list = []));
+  if (c !== undefined) list.push(a, b, c);
+  else if (b !== undefined) list.push(a, b);
+  else list.push(a);
+}
+
+/** The cells (a, b) of block (A, B) that box b, padded by r, reaches (as owCellsOf). */
+function owCellsIn(box, r, cell, A, B, fn) {
+  const a0 = Math.max(A * 8, Math.floor((box.x0 - r) / cell));
+  const a1 = Math.min(A * 8 + 7, Math.floor((box.x1 + r) / cell));
+  const b0 = Math.max(B * 8, Math.floor((box.z0 - r) / cell));
+  const b1 = Math.min(B * 8 + 7, Math.floor((box.z1 + r) / cell));
+  for (let a = a0; a <= a1; a++) for (let b = b0; b <= b1; b++) fn(owKey(a, b), a, b);
+}
+
+/** Blocks (A, B) a box padded by r reaches: fn(key). */
+function owBlocksOf(box, r, fn) {
+  const S = OW_REGION.block;
+  const A0 = Math.floor((box.x0 - r) / S);
+  const A1 = Math.floor((box.x1 + r) / S);
+  const B0 = Math.floor((box.z0 - r) / S);
+  const B1 = Math.floor((box.z1 + r) / S);
+  for (let A = A0; A <= A1; A++) for (let B = B0; B <= B1; B++) fn(owKey(A, B));
+}
+
+/**
+ * Regional index (WP26, worlds-plan Appendix AE): the same index as owIndex,
+ * built on demand. At load only what is cheap and global: the streets, the
+ * buildings, the zones, the street ends by vertex, the boxes, and coarse
+ * lists of segments, junctions, buildings and shores by block. Everything
+ * else is computed when first asked and kept: a junction's pad, a street's
+ * ribbon, sidewalks and bridge works (its padStart, padEnd, rs, cum, walkR
+ * and walkL are getters), a building's open test (solid, open), a block's
+ * cell lists (grid, pgrid, wgrid, bwall, wwall, twall, sgrid, each a Map's
+ * get over the lazy blocks) and a tile's record (tiles.get). Every answer
+ * equals owIndex's: the same streets, buildings and zones by the same ids,
+ * cell lists and tile records in the same order (a pad's, sidewalk's,
+ * railing's and span's id differs, never its order). owPrepTile gives the
+ * steps that compute a tile's part ahead of the car; a cell list built
+ * outside them is counted in stats.lazy.miss.
+ */
+function owRegionalIndex(world) {
+  const L = OW_LIMITS;
+  const R = OW_REGION;
+  const T = L.tile;
+  const net = (world && world.network) || {};
+  const areas = (world && world.areas) || {};
+  const lz = {
+    blocks: { grid: 0, pgrid: 0, wgrid: 0, bwall: 0, wwall: 0, twall: 0, sgrid: 0 },
+    tiles: 0,
+    pads: 0,
+    ribbons: 0,
+    walkStreets: 0,
+    openTests: 0,
+    miss: 0,
+    missMs: 0,
+    padFar: 0,
+    evicted: 0,
+  };
+  let prepping = 0;
+  const padStats = { pads: 0, joins: 0, arc: 0, sharp: 0, reflex: 0, chord: 0, fork: 0 };
+
+  // Streets, with their pads, ribbon and sidewalk sides on demand.
+  const LAZY = { padStart: 1, padEnd: 1, rs: 1, cum: 1, walkR: 1, walkL: 1 };
+  // Streets holding a ribbon, sidewalks or bridge works (evict looks at these).
+  const live = new Set();
+  let bgrid = null;
+  class OwStreet {
+    constructor(rec) {
+      this._f = 0;
+      this._t = 0;
+      this._r = 0;
+      this._w = 0;
+      this._ps = null;
+      this._pe = null;
+      this._rs = null;
+      this._cum = null;
+      this._wr = false;
+      this._wl = false;
+      for (const k in rec) if (!LAZY[k]) this[k] = rec[k];
+    }
+    get padStart() {
+      if (!this._f) {
+        this._f = 1;
+        if (this.from != null) padAt(this.from);
+      }
+      return this._ps;
+    }
+    set padStart(e) {
+      this._ps = e;
+    }
+    get padEnd() {
+      if (!this._t) {
+        this._t = 1;
+        if (this.to != null) padAt(this.to);
+      }
+      return this._pe;
+    }
+    set padEnd(e) {
+      this._pe = e;
+    }
+    get rs() {
+      if (!this._r) {
+        this._r = 1;
+        live.add(this.i);
+        lz.ribbons += 1;
+        owRibbon(this);
+      }
+      return this._rs;
+    }
+    set rs(v) {
+      this._rs = v;
+    }
+    get cum() {
+      return this.rs ? this._cum : null;
+    }
+    set cum(v) {
+      this._cum = v;
+    }
+    get walkR() {
+      if (!this._w) this._sides();
+      return this._wr;
+    }
+    set walkR(v) {
+      this._wr = v;
+    }
+    get walkL() {
+      if (!this._w) this._sides();
+      return this._wl;
+    }
+    set walkL(v) {
+      this._wl = v;
+    }
+    _sides() {
+      this._w = 1;
+      if (!OW_WALK_CLS[this.cls]) return;
+      const sd = owWalkSides(this, bgrid);
+      this._wr = sd.right;
+      this._wl = sd.left;
+    }
+  }
+  const streets = [];
+  for (const e of net.edges || []) {
+    const rec = owStreetRec(e, streets.length);
+    if (rec) streets.push(new OwStreet(rec));
+  }
+  const bridges = streets.filter((s) => s.bridge);
+
+  // Buildings, with their open test on demand.
+  class OwBuilding {
+    constructor(rec) {
+      this._o = rec.solid ? 0 : 1;
+      this._solid = rec.solid;
+      this._open = rec.open;
+      for (const k in rec) if (k !== 'solid' && k !== 'open') this[k] = rec[k];
+    }
+    get solid() {
+      if (!this._o) openTest(this);
+      return this._solid;
+    }
+    set solid(v) {
+      this._solid = v;
+    }
+    get open() {
+      if (!this._o) openTest(this);
+      return this._open;
+    }
+    set open(v) {
+      this._open = v;
+    }
+  }
+  const buildings = [];
+  for (const b of areas.buildings || []) {
+    const rec = owBuildingRec(b, buildings.length);
+    if (rec) buildings.push(new OwBuilding(rec));
+  }
+  bgrid = owBuildingNear(buildings);
+
+  // Coarse lists by block: segments (street, j), junctions (rank), solid
+  // building candidates (index) and shore segments (packed zone, ring, vertex).
+  const segGrid = new Map();
+  let segments = 0;
+  let length = 0;
+  for (const s of streets) {
+    length += s.length;
+    const p = s.pts;
+    const E = s.hw + R.reach;
+    for (let j = 0; j + 3 < p.length; j += 2) {
+      segments += 1;
+      const box = { x0: Math.min(p[j], p[j + 2]), z0: Math.min(p[j + 1], p[j + 3]), x1: Math.max(p[j], p[j + 2]), z1: Math.max(p[j + 1], p[j + 3]) };
+      owBlocksOf(box, E, (key) => owPut(segGrid, key, s.i, j));
+    }
+  }
+  const byV = owEndsByVertex(streets);
+  const vKeys = [...byV.keys()].filter((v) => byV.get(v).length >= 2).sort((p, q) => p - q);
+  const vRank = new Map();
+  const vGrid = new Map();
+  vKeys.forEach((v, r) => {
+    vRank.set(v, r);
+    const e = byV.get(v)[0];
+    const p = e.s.pts;
+    const m = p.length >> 1;
+    const x = e.atStart ? p[0] : p[2 * m - 2];
+    const z = e.atStart ? p[1] : p[2 * m - 1];
+    owBlocksOf({ x0: x, z0: z, x1: x, z1: z }, R.vreach, (key) => owPut(vGrid, key, r));
+  });
+  const bGrid = new Map();
+  const bTiles = new Map();
+  for (const b of buildings) {
+    if (b._o === 0) owBlocksOf(b.box, L.wallReach, (key) => owPut(bGrid, key, b.i));
+    owPut(bTiles, owTileId(Math.floor(b.cx / T), Math.floor(b.cz / T)), b.i);
+  }
+  const zones = [];
+  for (const z of areas.zones || []) {
+    if (!z || !Array.isArray(z.outer) || z.outer.length < 6) continue;
+    const outer = z.outer.map((v) => v / 10);
+    const holes = (z.holes || []).map((h) => h.map((v) => v / 10));
+    zones.push({ i: zones.length, id: z.id, kind: z.kind, outer, holes, box: owBox(outer), area: owRingArea(outer) });
+  }
+  const waters = zones.filter((z) => z.kind === 'water');
+  const wet = owWetFn(waters);
+  const QZ = 2 ** 32;
+  const QR = 2 ** 20;
+  const wGrid = new Map();
+  for (const w of waters) {
+    [w.outer].concat(w.holes).forEach((ring, ri) => {
+      const m = ring.length >> 1;
+      for (let i = 0; i < m; i++) {
+        const j = (i + 1) % m;
+        const box = { x0: Math.min(ring[2 * i], ring[2 * j]), z0: Math.min(ring[2 * i + 1], ring[2 * j + 1]), x1: Math.max(ring[2 * i], ring[2 * j]), z1: Math.max(ring[2 * i + 1], ring[2 * j + 1]) };
+        owBlocksOf(box, L.wallReach, (key) => owPut(wGrid, key, w.i * QZ + ri * QR + i));
+      }
+    });
+  }
+  let box = { x0: Infinity, z0: Infinity, x1: -Infinity, z1: -Infinity };
+  const sBox = [];
+  for (const s of streets) {
+    const b = owBox(s.pts);
+    sBox.push(b);
+    box = { x0: Math.min(box.x0, b.x0), z0: Math.min(box.z0, b.z0), x1: Math.max(box.x1, b.x1), z1: Math.max(box.z1, b.z1) };
+  }
+  const tileRange = { ix0: Math.floor(box.x0 / T), ix1: Math.floor(box.x1 / T), iz0: Math.floor(box.z0 / T), iz1: Math.floor(box.z1 / T) };
+  const inRange = (ix, iz) => ix >= tileRange.ix0 && ix <= tileRange.ix1 && iz >= tileRange.iz0 && iz <= tileRange.iz1;
+  const data = owDataBox(world, streets);
+  const town = { x0: data.x0 + L.inset, z0: data.z0 + L.inset, x1: data.x1 - L.inset, z1: data.z1 - L.inset };
+  const dryEnds = owDryEnds(streets);
+
+  // On demand: pads, sidewalks, bridge works, open tests.
+  const pads = [];
+  const padMemo = new Map();
+  function padAt(v) {
+    if (padMemo.has(v)) return padMemo.get(v);
+    padMemo.set(v, null);
+    const pad = owPadAt(v, byV.get(v), padStats);
+    if (pad) {
+      pad.i = vRank.get(v);
+      pads[pad.i] = pad;
+      lz.pads += 1;
+      const b = pad.box;
+      const far = R.vreach - 4;
+      if (b.x0 < pad.x - far || b.x1 > pad.x + far || b.z0 < pad.z - far || b.z1 > pad.z + far) lz.padFar += 1;
+    }
+    padMemo.set(v, pad);
+    return pad;
+  }
+  const walks = {};
+  const maker = owWalkMaker(streets, (key) => grid.get(key), (key) => pgrid.get(key), (pi) => pads[pi]);
+  const sWalks = new Map();
+  const streetWalks = (s) => {
+    let out = sWalks.get(s.i);
+    if (out) return out;
+    out = [];
+    live.add(s.i);
+    maker.street(s, out);
+    out.forEach((w, q) => {
+      w.i = s.i * R.walkIds + q;
+      walks[w.i] = w;
+    });
+    lz.walkStreets += 1;
+    sWalks.set(s.i, out);
+    return out;
+  };
+  const pWalks = new Map();
+  const padWalks = (pad) => {
+    let out = pWalks.get(pad.i);
+    if (out) return out;
+    out = [];
+    maker.pad(pad, out);
+    out.forEach((w, q) => {
+      w.i = R.walkPads + pad.i * R.walkIds + q;
+      walks[w.i] = w;
+    });
+    pWalks.set(pad.i, out);
+    return out;
+  };
+  const spans = {};
+  const thin = {};
+  const worksMemo = new Map();
+  const NONE = { spans: [], thin: [], decks: [], piers: [], portals: [] };
+  const worksOf = (s) => {
+    if (!s.bridge && !s.tunnel) return NONE;
+    let w = worksMemo.get(s.i);
+    if (w) return w;
+    w = { spans: [], thin: [], decks: [], piers: [], portals: [] };
+    live.add(s.i);
+    if (s.bridge && s.rs && waters.length > 0) {
+      const b = owBridgeWorks(s, wet, bridges);
+      b.spans.forEach((sp, q) => {
+        const k = s.i * R.spanIds + q;
+        spans[k] = sp;
+        w.spans.push(k);
+      });
+      b.thin.forEach((t, q) => {
+        t.i = s.i * R.spanIds + q;
+        thin[t.i] = t;
+        w.thin.push(t);
+      });
+      w.decks = b.decks;
+      w.piers = b.piers;
+    }
+    w.portals = owPortalsOf(s, dryEnds);
+    w.portals.forEach((p, q) => (p.i = s.i * 2 + q));
+    worksMemo.set(s.i, w);
+    return w;
+  };
+  // The open test of one building (owOpenBuildings, against the segments near it).
+  function openTest(b) {
+    b._o = 1;
+    lz.openTests += 1;
+    if (!b._solid) return;
+    const bb = b.box;
+    const pairs = [];
+    owBlocksOf(bb, 0, (key) => {
+      const list = segGrid.get(key);
+      if (list) for (let n = 0; n < list.length; n += 2) pairs.push(list[n] * 1048576 + list[n + 1]);
+    });
+    pairs.sort((p, q) => p - q);
+    let last = -1;
+    for (const pr of pairs) {
+      if (pr === last) continue;
+      last = pr;
+      const st = streets[Math.floor(pr / 1048576)];
+      const j = pr % 1048576;
+      const p = st.pts;
+      const off = st.hw * L.wallSide;
+      const dx = p[j + 2] - p[j];
+      const dz = p[j + 3] - p[j + 1];
+      const len = Math.hypot(dx, dz);
+      if (!(len > 0)) continue;
+      const sx0 = Math.min(p[j], p[j + 2]) - off;
+      const sz0 = Math.min(p[j + 1], p[j + 3]) - off;
+      const sx1 = Math.max(p[j], p[j + 2]) + off;
+      const sz1 = Math.max(p[j + 1], p[j + 3]) + off;
+      if (bb.x1 < sx0 || bb.x0 > sx1 || bb.z1 < sz0 || bb.z0 > sz1) continue;
+      const tx = dx / len;
+      const tz = dz / len;
+      const n = Math.max(1, Math.ceil(len / L.wallStep));
+      for (let k = 0; k <= n; k++) {
+        const x = p[j] + (dx * k) / n;
+        const z = p[j + 1] + (dz * k) / n;
+        for (let side = -1; side <= 1; side++) {
+          const qx = x - tz * off * side;
+          const qz = z + tx * off * side;
+          if (qx < bb.x0 || qx > bb.x1 || qz < bb.z0 || qz > bb.z1) continue;
+          if (!owInPoly(b.outer, qx, qz)) continue;
+          if (owRingNearest(b.outer, qx, qz).d > L.openDepth) {
+            b._solid = false;
+            b._open = 'street';
+            return;
+          }
+        }
+      }
+    }
+  }
+
+  // Candidates near a block: streets (ascending), junction ranks (ascending).
+  const blockStreets = (key) => {
+    const list = segGrid.get(key);
+    const out = [];
+    if (list) for (let n = 0; n < list.length; n += 2) if (out[out.length - 1] !== list[n]) out.push(list[n]);
+    return out;
+  };
+
+  // Cell lists by block, as owIndex builds them.
+  const cell = L.cell;
+  const wc = L.wallCell;
+  const BUILD = {
+    grid(A, B, m) {
+      const list = segGrid.get(owKey(A, B));
+      if (!list) return;
+      for (let n = 0; n < list.length; n += 2) {
+        const s = streets[list[n]];
+        const j = list[n + 1];
+        const p = s.pts;
+        const r = s.hw + L.band;
+        const cx0 = Math.max(A * 8, Math.floor((Math.min(p[j], p[j + 2]) - r) / cell));
+        const cx1 = Math.min(A * 8 + 7, Math.floor((Math.max(p[j], p[j + 2]) + r) / cell));
+        const cz0 = Math.max(B * 8, Math.floor((Math.min(p[j + 1], p[j + 3]) - r) / cell));
+        const cz1 = Math.min(B * 8 + 7, Math.floor((Math.max(p[j + 1], p[j + 3]) + r) / cell));
+        for (let a = cx0; a <= cx1; a++) {
+          for (let b = cz0; b <= cz1; b++) {
+            const qx = Math.max(a * cell, Math.min((a + 1) * cell, (p[j] + p[j + 2]) / 2));
+            const qz = Math.max(b * cell, Math.min((b + 1) * cell, (p[j + 1] + p[j + 3]) / 2));
+            if (owSegDist(p, j, qx, qz).d > r + cell * Math.SQRT2) continue;
+            owPut(m, owKey(a, b), s.i, j);
+          }
+        }
+      }
+    },
+    pgrid(A, B, m) {
+      const list = vGrid.get(owKey(A, B));
+      if (!list) return;
+      for (const r of list) {
+        const pad = padAt(vKeys[r]);
+        if (pad) owCellsIn(pad.box, 0, cell, A, B, (key) => owPut(m, key, pad.i));
+      }
+    },
+    wgrid(A, B, m) {
+      const key0 = owKey(A, B);
+      const cand = [];
+      for (const si of blockStreets(key0)) for (const w of streetWalks(streets[si])) cand.push(w);
+      const vl = vGrid.get(key0);
+      if (vl) {
+        for (const r of vl) {
+          const pad = padAt(vKeys[r]);
+          if (pad) for (const w of padWalks(pad)) cand.push(w);
+        }
+      }
+      const W = L.walk;
+      for (const w of cand) {
+        const C = w.centre;
+        for (let j = 0; j + 3 < C.length; j += 2) {
+          const bx = { x0: Math.min(C[j], C[j + 2]), x1: Math.max(C[j], C[j + 2]), z0: Math.min(C[j + 1], C[j + 3]), z1: Math.max(C[j + 1], C[j + 3]) };
+          owCellsIn(bx, W / 2, cell, A, B, (key) => owPut(m, key, w.i, j));
+        }
+      }
+    },
+    bwall(A, B, m) {
+      const list = bGrid.get(owKey(A, B));
+      if (!list) return;
+      for (const bi of list) {
+        const b = buildings[bi];
+        if (!b.solid) continue;
+        owCellsIn(b.box, L.wallReach, wc, A, B, (key) => owPut(m, key, b.i));
+      }
+    },
+    wwall(A, B, m) {
+      const list = wGrid.get(owKey(A, B));
+      if (!list) return;
+      for (const q of list) {
+        const zi = Math.floor(q / QZ);
+        const ri = Math.floor((q % QZ) / QR);
+        const i = q % QR;
+        const w = zones[zi];
+        const ring = ri === 0 ? w.outer : w.holes[ri - 1];
+        const n = ring.length >> 1;
+        const j = (i + 1) % n;
+        const ax = ring[2 * i];
+        const az = ring[2 * i + 1];
+        const bx = ring[2 * j];
+        const bz = ring[2 * j + 1];
+        if (!(Math.hypot(bx - ax, bz - az) > 1e-6)) continue;
+        const bxx = { x0: Math.min(ax, bx), z0: Math.min(az, bz), x1: Math.max(ax, bx), z1: Math.max(az, bz) };
+        owCellsIn(bxx, L.wallReach, wc, A, B, (key) => owPut(m, key, zi, ri, i));
+      }
+    },
+    twall(A, B, m) {
+      for (const si of blockStreets(owKey(A, B))) {
+        const s = streets[si];
+        if (!s.bridge) continue;
+        for (const t of worksOf(s).thin) {
+          const g = t.segs;
+          for (let k = 0; k + 5 < g.length; k += 6) {
+            const bx = { x0: Math.min(g[k], g[k + 2]), z0: Math.min(g[k + 1], g[k + 3]), x1: Math.max(g[k], g[k + 2]), z1: Math.max(g[k + 1], g[k + 3]) };
+            owCellsIn(bx, L.wallReach, wc, A, B, (key) => owPut(m, key, t.i, k));
+          }
+        }
+      }
+    },
+    sgrid(A, B, m) {
+      for (const si of blockStreets(owKey(A, B))) {
+        const s = streets[si];
+        if (!s.bridge) continue;
+        for (const k of worksOf(s).spans) {
+          const sp = spans[k];
+          const p = sp.pts;
+          for (let j = 0; j + 3 < p.length; j += 2) {
+            const bx = { x0: Math.min(p[j], p[j + 2]), z0: Math.min(p[j + 1], p[j + 3]), x1: Math.max(p[j], p[j + 2]), z1: Math.max(p[j + 1], p[j + 3]) };
+            owCellsIn(bx, sp.hw + L.bridgeMargin, wc, A, B, (key) => {
+              const list = m.get(key);
+              if (!list || list[list.length - 1] !== k) owPut(m, key, k);
+            });
+          }
+        }
+      }
+    },
+  };
+  class OwCells {
+    constructor(kind) {
+      this.kind = kind;
+      this.m = new Map();
+      // Blocks built: their cells' keys (to forget them, evict).
+      this.done = new Map();
+    }
+    get(key) {
+      const v = this.m.get(key);
+      if (v !== undefined) return v;
+      this.ensure((Math.floor(key / 65536) - 32768) >> 3, ((key % 65536) - 32768) >> 3);
+      return this.m.get(key);
+    }
+    ensure(A, B) {
+      const k = owKey(A, B);
+      if (this.done.has(k)) return;
+      const keys = [];
+      this.done.set(k, keys);
+      const t0 = owNowMs();
+      const m = this.m;
+      BUILD[this.kind](A, B, {
+        get: (key) => m.get(key),
+        set: (key, v) => {
+          keys.push(key);
+          m.set(key, v);
+        },
+      });
+      lz.blocks[this.kind] += 1;
+      if (!prepping) {
+        lz.miss += 1;
+        lz.missMs += owNowMs() - t0;
+      }
+    }
+    /** Forget block (A, B)'s cell lists (evict). */
+    drop(A, B) {
+      const k = owKey(A, B);
+      const keys = this.done.get(k);
+      if (!keys) return;
+      this.done.delete(k);
+      for (const key of keys) this.m.delete(key);
+    }
+    get size() {
+      return this.m.size;
+    }
+  }
+  const grid = new OwCells('grid');
+  const pgrid = new OwCells('pgrid');
+  const wgrid = new OwCells('wgrid');
+  const bwall = new OwCells('bwall');
+  const wwall = new OwCells('wwall');
+  const twall = new OwCells('twall');
+  const sgrid = new OwCells('sgrid');
+  const cells = { grid, pgrid, wgrid, bwall, wwall, twall, sgrid };
+
+  // Tiles: the blocks a tile reaches, and its record as owIndex's.
+  const tileBlocks = (ix, iz) => {
+    const out = [];
+    owBlocksOf({ x0: ix * T, z0: iz * T, x1: (ix + 1) * T, z1: (iz + 1) * T }, 0, (key) => out.push(key));
+    return out;
+  };
+  const tileCands = (ix, iz) => {
+    const ss = new Set();
+    const vs = new Set();
+    const qs = new Set();
+    for (const key of tileBlocks(ix, iz)) {
+      const sl = segGrid.get(key);
+      if (sl) for (let n = 0; n < sl.length; n += 2) ss.add(sl[n]);
+      const vl = vGrid.get(key);
+      if (vl) for (const r of vl) vs.add(r);
+      const wl = wGrid.get(key);
+      if (wl) for (const q of wl) qs.add(q);
+    }
+    const asc = (p, q) => p - q;
+    return { streets: [...ss].sort(asc), ranks: [...vs].sort(asc), shores: [...qs].sort(asc) };
+  };
+  const runMemo = new Map();
+  const runsOf = (key, pts, tag, val) => {
+    let r = runMemo.get(key);
+    if (!r) {
+      r = [];
+      owRunsOf(pts, (run) => {
+        run[tag] = val;
+        r.push(run);
+      });
+      runMemo.set(key, r);
+    }
+    return r;
+  };
+  const tileMemo = new Map();
+  const tileOf = (x, z) => owTileId(Math.floor(x / T), Math.floor(z / T));
+  const tileRec = (id) => {
+    let rec = tileMemo.get(id);
+    if (rec) return rec;
+    const t0 = owNowMs();
+    const { ix, iz } = owTileOf(id);
+    const c = tileCands(ix, iz);
+    rec = { runs: [], buildings: bTiles.get(id) || [], zones: [], pads: [], walks: [], quays: [], rails: [], decks: [], piers: [], portals: [] };
+    const cw = [];
+    for (const si of c.streets) {
+      const s = streets[si];
+      if (s.rs) for (const run of runsOf('s' + si, s.rs, 's', si)) if (run.tile === id) rec.runs.push(run);
+      for (const w of streetWalks(s)) cw.push(w);
+    }
+    const cpads = [];
+    for (const r of c.ranks) {
+      const pad = padAt(vKeys[r]);
+      if (!pad) continue;
+      cpads.push(pad);
+      for (const w of padWalks(pad)) cw.push(w);
+    }
+    for (const w of cw) for (const run of runsOf('w' + w.i, w.centre, 'w', w.i)) if (run.tile === id) rec.walks.push(run);
+    for (const pad of cpads) if (tileOf(pad.x, pad.z) === id) rec.pads.push(pad.i);
+    if (inRange(ix, iz)) {
+      for (const z of zones) {
+        const zb = z.box;
+        if (ix >= Math.floor(zb.x0 / T) && ix <= Math.floor(zb.x1 / T) && iz >= Math.floor(zb.z0 / T) && iz <= Math.floor(zb.z1 / T)) rec.zones.push(z.i);
+      }
+      for (const q of c.shores) {
+        const w = zones[Math.floor(q / QZ)];
+        const ri = Math.floor((q % QZ) / QR);
+        owQuaySeg(w, ri === 0 ? w.outer : w.holes[ri - 1], q % QR, (tid, x0, z0, x1, z1, nx, nz) => {
+          if (tid === id) rec.quays.push(x0, z0, x1, z1, nx, nz);
+        });
+      }
+    }
+    for (const si of c.streets) {
+      const s = streets[si];
+      if (!s.bridge && !s.tunnel) continue;
+      const w = worksOf(s);
+      for (const t of w.thin) if (t.walk) owSplitByTile(t.walk.left, t.walk.right, tileOf, (tid, left, right) => tid === id && rec.rails.push({ side: t.walk.side, left, right }));
+      for (const d of w.decks) owSplitByTile(d.left, d.right, tileOf, (tid, left, right) => tid === id && rec.decks.push({ left, right }));
+      for (const p of w.piers) if (tileOf(p.x, p.z) === id) rec.piers.push(p);
+      for (const p of w.portals) if (tileOf(p.x, p.z) === id) rec.portals.push(p);
+    }
+    tileMemo.set(id, rec);
+    lz.tiles += 1;
+    if (!prepping) {
+      lz.miss += 1;
+      lz.missMs += owNowMs() - t0;
+    }
+    return rec;
+  };
+
+  // Steps computing tile (ix, iz)'s part of the index, each small.
+  const prep = (ix, iz) => {
+    const id = owTileId(ix, iz);
+    if (tileMemo.has(id)) return [];
+    const step = (label, fn) => {
+      const run = () => {
+        prepping += 1;
+        try {
+          fn();
+        } finally {
+          prepping -= 1;
+        }
+      };
+      run.label = label;
+      return run;
+    };
+    const steps = [];
+    const c = tileCands(ix, iz);
+    for (const si of c.streets) {
+      const s = streets[si];
+      steps.push(
+        step('street ' + si, () => {
+          s.rs;
+          s.walkR;
+          if (s.bridge || s.tunnel) worksOf(s);
+        }),
+      );
+    }
+    for (let k = 0; k < c.ranks.length; k += 8) {
+      const part = c.ranks.slice(k, k + 8);
+      steps.push(
+        step('pads ' + part[0], () => {
+          for (const r of part) {
+            const pad = padAt(vKeys[r]);
+            if (pad) padWalks(pad);
+          }
+        }),
+      );
+    }
+    for (const si of c.streets) steps.push(step('walks ' + si, () => streetWalks(streets[si])));
+    const blocks = tileBlocks(ix, iz);
+    for (const key of blocks) {
+      const list = bGrid.get(key);
+      if (!list) continue;
+      for (let k = 0; k < list.length; k += 16) {
+        const part = list.slice(k, k + 16);
+        steps.push(step('buildings ' + part[0], () => part.forEach((bi) => buildings[bi].solid)));
+      }
+    }
+    for (const kind of OW_REGION_KINDS) {
+      for (const key of blocks) {
+        const A = Math.floor(key / 65536) - 32768;
+        const B = (key % 65536) - 32768;
+        steps.push(step(kind + ' ' + A + ',' + B, () => cells[kind].ensure(A, B)));
+      }
+    }
+    steps.push(step('tile ' + id, () => tileRec(id)));
+    return steps;
+  };
+
+  /**
+   * Forget what was computed far from (x, z) (WP26: a drive would otherwise
+   * keep every tile it passed). Tiles whose square lies farther than r -
+   * evictTile go first, then blocks of cell lists farther than r, then the
+   * ribbons, sidewalks and bridge works of streets, and the pads with their
+   * sidewalks, that no block within r can list. Anything asked for again is
+   * computed again, equal to before (ids are not counters). One pass looks
+   * at everything computed; it runs for budgetMs a call and goes on at the
+   * next call, against the latest (x, z, r). Returns how much it dropped.
+   */
+  const at = { x: 0, z: 0, r: 0 };
+  let pass = null;
+  const dist = (b) => Math.hypot(Math.max(0, b.x0 - at.x, at.x - b.x1), Math.max(0, b.z0 - at.z, at.z - b.z1));
+  function* evictPass() {
+    const S = R.block;
+    for (const id of tileMemo.keys()) {
+      const { ix, iz } = owTileOf(id);
+      if (dist({ x0: ix * T, z0: iz * T, x1: (ix + 1) * T, z1: (iz + 1) * T }) > at.r - R.evictTile) {
+        tileMemo.delete(id);
+        yield 1;
+      } else yield 0;
+    }
+    for (const kind of OW_REGION_KINDS) {
+      const c = cells[kind];
+      for (const k of c.done.keys()) {
+        const A = Math.floor(k / 65536) - 32768;
+        const B = (k % 65536) - 32768;
+        if (dist({ x0: A * S, z0: B * S, x1: (A + 1) * S, z1: (B + 1) * S }) > at.r) {
+          c.drop(A, B);
+          yield 1;
+        } else yield 0;
+      }
+    }
+    // A street is listed only in blocks its box reaches, widened by its
+    // half-width and reach; a pad only within vreach of its vertex. A block
+    // kept may reach a block's diagonal beyond r.
+    const M = S * Math.SQRT2;
+    for (const i of live) {
+      const s = streets[i];
+      if (dist(sBox[i]) <= at.r + M + s.hw + R.reach) {
+        yield 0;
+        continue;
+      }
+      live.delete(i);
+      s._r = 0;
+      s._rs = null;
+      s._cum = null;
+      runMemo.delete('s' + i);
+      const ws = sWalks.get(i);
+      if (ws) {
+        for (const w of ws) {
+          delete walks[w.i];
+          runMemo.delete('w' + w.i);
+        }
+        sWalks.delete(i);
+      }
+      const wk = worksMemo.get(i);
+      if (wk) {
+        for (const k of wk.spans) delete spans[k];
+        for (const t of wk.thin) delete thin[t.i];
+        worksMemo.delete(i);
+      }
+      yield 1;
+    }
+    for (const [v, pad] of padMemo) {
+      const e = byV.get(v)[0];
+      const p = e.s.pts;
+      const m = p.length >> 1;
+      const px = e.atStart ? p[0] : p[2 * m - 2];
+      const pz = e.atStart ? p[1] : p[2 * m - 1];
+      // Kept near, and while a street at it keeps its ribbon or sidewalks (cut at it).
+      let keep = dist({ x0: px, z0: pz, x1: px, z1: pz }) <= at.r + M + R.vreach;
+      for (const end of byV.get(v)) if (end.s._r || sWalks.has(end.s.i)) keep = true;
+      if (keep) {
+        yield 0;
+        continue;
+      }
+      padMemo.delete(v);
+      for (const end of byV.get(v)) {
+        if (end.atStart) {
+          end.s._f = 0;
+          end.s._ps = null;
+        } else {
+          end.s._t = 0;
+          end.s._pe = null;
+        }
+      }
+      if (pad) {
+        delete pads[pad.i];
+        const pw = pWalks.get(pad.i);
+        if (pw) {
+          for (const w of pw) {
+            delete walks[w.i];
+            runMemo.delete('w' + w.i);
+          }
+          pWalks.delete(pad.i);
+        }
+      }
+      yield 1;
+    }
+  }
+  const evict = (x, z, r, budgetMs) => {
+    const t0 = owNowMs();
+    const budget = typeof budgetMs === 'number' ? budgetMs : Infinity;
+    at.x = x;
+    at.z = z;
+    at.r = r;
+    // A call with no budget finishes the pass under way, then makes one whole pass.
+    let full = budget === Infinity ? 2 : 0;
+    if (!pass) {
+      pass = evictPass();
+      if (full) full = 1;
+    }
+    let n = 0;
+    let k = 0;
+    for (;;) {
+      const st = pass.next();
+      if (st.done) {
+        pass = null;
+        if (full > 1) {
+          full = 1;
+          pass = evictPass();
+          continue;
+        }
+        break;
+      }
+      n += st.value;
+      if (++k % 32 === 0 && owNowMs() - t0 > budget) break;
+    }
+    lz.evicted += n;
+    return n;
+  };
+
+  let openKind = 0;
+  for (const b of buildings) if (b._open === 'kind') openKind += 1;
+  return {
+    version: OPEN_VERSION,
+    regional: true,
+    streets,
+    buildings,
+    zones,
+    pads,
+    walks,
+    grid,
+    pgrid,
+    wgrid,
+    bwall,
+    wwall,
+    twall,
+    sgrid,
+    works: { spans, thin },
+    tiles: { get: tileRec, has: (id) => tileMemo.has(id), get size() { return tileMemo.size; } },
+    box,
+    data,
+    town,
+    tileRange,
+    lazy: { prep, evict, stats: lz, pads: padStats },
+    stats: {
+      regional: true,
+      streets: streets.length,
+      segments,
+      streetKm: Math.round(length) / 1000,
+      buildings: buildings.length,
+      zones: zones.length,
+      water: waters.length,
+      tiles: (tileRange.ix1 - tileRange.ix0 + 1) * (tileRange.iz1 - tileRange.iz0 + 1),
+      junctions: vKeys.length,
+      open: { kind: openKind, street: null },
+      lazy: lz,
+    },
+  };
+}
+
+/**
+ * The steps that compute tile (ix, iz)'s part of a regional index ahead of
+ * the car (functions, each small; run them in order); none for an index
+ * built whole or a tile already computed.
+ */
+function owPrepTile(index, ix, iz) {
+  return index && index.lazy ? index.lazy.prep(ix, iz) : [];
+}
+
+/**
+ * Quay pieces of shore segment i of ring `ring` of water zone w: at most
+ * quayStep long, fn(tileId, x0, z0, x1, z1, nx, nz, length) each by its
+ * midpoint's tile, (nx, nz) the face's normal toward the water. Returns the
+ * segment's box, or null for a segment of no length.
+ */
+function owQuaySeg(w, ring, i, fn) {
+  const T = OW_LIMITS.tile;
+  const m = ring.length >> 1;
+  const j = (i + 1) % m;
+  const ax = ring[2 * i];
+  const az = ring[2 * i + 1];
+  const bx = ring[2 * j];
+  const bz = ring[2 * j + 1];
+  const l = Math.hypot(bx - ax, bz - az);
+  if (!(l > 1e-6)) return null;
+  // The quay's face looks at the water.
+  let nx = -(bz - az) / l;
+  let nz = (bx - ax) / l;
+  if (!owInZone(w, (ax + bx) / 2 + nx * 0.05, (az + bz) / 2 + nz * 0.05)) {
+    nx = -nx;
+    nz = -nz;
+  }
+  const k = Math.max(1, Math.ceil(l / OW_LIMITS.quayStep));
+  for (let q = 0; q < k; q++) {
+    const x0 = ax + ((bx - ax) * q) / k;
+    const z0 = az + ((bz - az) * q) / k;
+    const x1 = ax + ((bx - ax) * (q + 1)) / k;
+    const z1 = az + ((bz - az) * (q + 1)) / k;
+    fn(owTileId(Math.floor((x0 + x1) / 2 / T), Math.floor((z0 + z1) / 2 / T)), x0, z0, x1, z1, nx, nz, l / k);
+  }
+  return { x0: Math.min(ax, bx), z0: Math.min(az, bz), x1: Math.max(ax, bx), z1: Math.max(az, bz) };
 }
 
 /** Distance from (x, z) to segment j of flat polyline p: { d, u, qx, qz }. */
@@ -11074,26 +12117,52 @@ function odCreate(index, network, hand) {
   for (let i = 0; i < N; i++) pred[i] = [];
   for (let i = 0; i < N; i++) if (succ[i]) for (const j of succ[i]) pred[j].push(i);
   const toCore = new Float64Array(N).fill(Infinity);
-  const queue = [];
+  // Dijkstra with a binary heap of [distance, arc] (stale entries skipped;
+  // WP26: a linear frontier took half a second on a 10 x 10 km pack).
+  const heap = [];
+  const push = (d, i) => {
+    heap.push([d, i]);
+    let k = heap.length - 1;
+    while (k > 0) {
+      const p = (k - 1) >> 1;
+      if (heap[p][0] <= d) break;
+      heap[k] = heap[p];
+      k = p;
+    }
+    heap[k] = [d, i];
+  };
+  const pop = () => {
+    const top = heap[0];
+    const last = heap.pop();
+    if (heap.length) {
+      let k = 0;
+      for (;;) {
+        const a = 2 * k + 1;
+        if (a >= heap.length) break;
+        const b = a + 1 < heap.length && heap[a + 1][0] < heap[a][0] ? a + 1 : a;
+        if (heap[b][0] >= last[0]) break;
+        heap[k] = heap[b];
+        k = b;
+      }
+      heap[k] = last;
+    }
+    return top;
+  };
   for (let i = 0; i < N; i++) {
     if (core[i]) {
       toCore[i] = 0;
-      queue.push(i);
+      push(0, i);
     }
   }
-  // Dijkstra on small integer-free lengths: a sorted frontier is plenty here.
-  while (queue.length) {
-    let m = 0;
-    for (let k = 1; k < queue.length; k++) if (toCore[queue[k]] < toCore[queue[m]]) m = k;
-    const j = queue[m];
-    queue[m] = queue[queue.length - 1];
-    queue.pop();
+  while (heap.length) {
+    const [dj, j] = pop();
+    if (dj > toCore[j]) continue;
     for (const i of pred[j]) {
       if (core[i]) continue;
       const d = toCore[j] + (core[j] ? 0 : graph.arcs[j].len);
       if (d < toCore[i]) {
-        if (toCore[i] === Infinity) queue.push(i);
         toCore[i] = d;
+        push(d, i);
       }
     }
   }
@@ -13631,7 +14700,9 @@ const WORLD_MAPS = {
 /**
  * World packs an open world may drive (WP20), pinned like a map world's pack:
  * `world` names worlds/<id>/<version>/, `worldSha256` is the pack id (the
- * SHA-256 of its canonical manifest), `hand` its traffic hand.
+ * SHA-256 of its canonical manifest), `hand` its traffic hand. `regional`
+ * (WP26): the pack is indexed on demand round the car (owIndex's regional
+ * mode), as a 10 x 10 km pack must be to load in time.
  * test/world/open.test.js checks the pins against the committed files.
  */
 const WORLD_OPEN_PACKS = {
@@ -13640,6 +14711,13 @@ const WORLD_OPEN_PACKS = {
     hand: 'right',
     world: 'ingolstadt-01@2026.12',
     worldSha256: 'c01be2d55429cd3b525376edc12075ba5ba7293f75ed782f2094617c42ae07f2',
+  },
+  'ingolstadt-10k@2026.12': {
+    label: 'Ingolstadt region: every street of 10 x 10 km round the city (OpenStreetMap, right-hand traffic)',
+    hand: 'right',
+    world: 'ingolstadt-10k@2026.12',
+    worldSha256: '59040e90fc172e23f250bd8a0912ba9d0a9698521edf2ad7a24e0ed4c7d115e8',
+    regional: true,
   },
 };
 
@@ -14555,13 +15633,45 @@ function ldUrls(name, pin, base) {
  * Decode the pack's data against the manifest the chain check accepted
  * (texts holds every pack file). { ok: true, world } or a failure.
  */
-function ldDecodePack(pin, texts) {
+function ldDecodePack(pin, texts, hashes) {
   const files = { 'manifest.json': texts['manifest.json'] };
   for (const f of LD_PACK_FILES.concat(LD_DATA_FILES)) files[f] = texts[f];
-  const res = decodeWorldPack(files, { expect: pin.worldSha256 });
+  const res = decodeWorldPack(files, { expect: pin.worldSha256, hashes: hashes || null });
   if (res.ok) return { ok: true, world: res.world };
   const file = res.file || 'manifest.json';
   return ldFail(LD_PACK_CODES[res.code] || res.code, file, res.message);
+}
+
+/**
+ * SHA-256 of the pack files' text as decodeWorldPack hashes it first (a JSON
+ * file less its final newline, another with LF line ends), by the browser's
+ * own digest (WP26: about half a second less on a 10 x 10 km pack). Resolves
+ * to { name: hex }, empty where the page has no crypto.subtle; never rejects.
+ */
+function ldPreHashes(texts) {
+  const subtle = typeof crypto !== 'undefined' && crypto && crypto.subtle && typeof TextEncoder !== 'undefined' ? crypto.subtle : null;
+  if (!subtle) return Promise.resolve({});
+  const names = LD_PACK_FILES.concat(LD_DATA_FILES);
+  const enc = new TextEncoder();
+  const hex = (buf) => Array.from(new Uint8Array(buf), (b) => (b < 16 ? '0' : '') + b.toString(16)).join('');
+  return Promise.all(
+    names.map((f) => {
+      const t = String(texts[f]);
+      const body = LD_DATA_FILES.indexOf(f) >= 0 ? (t.endsWith('\n') ? t.slice(0, -1) : t) : t.replace(/\r\n/g, '\n');
+      return Promise.resolve()
+        .then(() => subtle.digest('SHA-256', enc.encode(body)))
+        .then(hex)
+        .catch(() => null);
+    }),
+  )
+    .then((list) => {
+      const out = {};
+      names.forEach((f, i) => {
+        if (typeof list[i] === 'string') out[f] = list[i];
+      });
+      return out;
+    })
+    .catch(() => ({}));
 }
 
 function ldParse(text, file) {
@@ -14839,35 +15949,40 @@ function loadOpenWorld(name, pin, opts) {
       if (!got[i].ok) return Object.assign(got[i], { ms: elapsed() });
       texts[names[i]] = got[i].text;
     }
-    let res;
-    try {
-      const mp = ldParse(texts['manifest.json'], 'manifest.json');
-      if (!mp.ok) return Object.assign(mp, { ms: elapsed() });
-      const man = mp.value;
-      const packSha = ldJsonSha(man);
-      if (packSha !== pin.worldSha256) return Object.assign(ldFail('hash_mismatch', 'manifest.json', 'the world pack is ' + packSha + '; this build pins ' + pin.worldSha256), { ms: elapsed() });
-      if (!man || man.id !== w.id || man.version !== w.version) return Object.assign(ldFail('bad_chain', 'manifest.json', 'manifest.json is world ' + (man ? man.id + '@' + man.version : '?') + ', not ' + pin.world), { ms: elapsed() });
-      res = ldDecodePack(pin, texts);
-      if (res.ok) {
-        const lic = man.licence && typeof man.licence === 'object' ? man.licence : {};
-        res = {
-          ok: true,
-          open: {
-            name: name,
-            world: res.world,
-            sha256: packSha,
-            licence: { id: typeof lic.id === 'string' ? lic.id : null, attribution: typeof lic.attribution === 'string' ? lic.attribution : null },
-            osmBase: man.source && typeof man.source.osmBase === 'string' ? man.source.osmBase : null,
-          },
-        };
-      }
-    } catch (e) {
-      res = ldFail('bad_content', 'manifest.json', 'unreadable pack: ' + (e && e.message ? e.message : e));
-    }
-    if (res.ok) res.open.ms = elapsed();
-    else res.ms = elapsed();
-    return res;
+    return ldPreHashes(texts).then((hashes) => ldOpenChecked(name, pin, w, texts, hashes, elapsed));
   });
+}
+
+/** loadOpenWorld's checks once the files are in: the pinned manifest, then the pack. */
+function ldOpenChecked(name, pin, w, texts, hashes, elapsed) {
+  let res;
+  try {
+    const mp = ldParse(texts['manifest.json'], 'manifest.json');
+    if (!mp.ok) return Object.assign(mp, { ms: elapsed() });
+    const man = mp.value;
+    const packSha = ldJsonSha(man);
+    if (packSha !== pin.worldSha256) return Object.assign(ldFail('hash_mismatch', 'manifest.json', 'the world pack is ' + packSha + '; this build pins ' + pin.worldSha256), { ms: elapsed() });
+    if (!man || man.id !== w.id || man.version !== w.version) return Object.assign(ldFail('bad_chain', 'manifest.json', 'manifest.json is world ' + (man ? man.id + '@' + man.version : '?') + ', not ' + pin.world), { ms: elapsed() });
+    res = ldDecodePack(pin, texts, hashes);
+    if (res.ok) {
+      const lic = man.licence && typeof man.licence === 'object' ? man.licence : {};
+      res = {
+        ok: true,
+        open: {
+          name: name,
+          world: res.world,
+          sha256: packSha,
+          licence: { id: typeof lic.id === 'string' ? lic.id : null, attribution: typeof lic.attribution === 'string' ? lic.attribution : null },
+          osmBase: man.source && typeof man.source.osmBase === 'string' ? man.source.osmBase : null,
+        },
+      };
+    }
+  } catch (e) {
+    res = ldFail('bad_content', 'manifest.json', 'unreadable pack: ' + (e && e.message ? e.message : e));
+  }
+  if (res.ok) res.open.ms = elapsed();
+  else res.ms = elapsed();
+  return res;
 }
 
 // --- Page furniture: the fail-closed overlay and the map-data credit --------
@@ -16531,8 +17646,21 @@ function createUrbanSource(opts) {
 /** Tiles kept up to this Chebyshev distance from the car's tile (built ones; new ones to SC_OPEN_RING, plus ring + 1 ahead). */
 const SC_OPEN_KEEP = 3;
 const SC_OPEN_RING = 2;
+/** Margin round a tile its ground's zones are clipped to before painting (m). */
+const SC_OPEN_PAINT_MARGIN = 4;
+/** Ring vertices painted in one ground step (WP26). */
+const SC_OPEN_PAINT_BATCH = 3000;
 /** Frames between checks that the engine's own visuals stay hidden. */
 const SC_OPEN_HIDE_FRAMES = 60;
+/**
+ * A regional index forgets what lies farther than this from the car (m;
+ * its tiles from 400 m nearer, well past the window and its prefetch ring,
+ * so a tile is not forgotten and computed again as the car turns),
+ * every SC_OPEN_EVICT_FRAMES frames, for at most SC_OPEN_EVICT_MS (WP26).
+ */
+const SC_OPEN_EVICT = 1800;
+const SC_OPEN_EVICT_FRAMES = 10;
+const SC_OPEN_EVICT_MS = 0.5;
 /** Side of the horizon plane (m) and the grid its centre snaps to. */
 const SC_OPEN_HORIZON = 24000;
 const SC_OPEN_HORIZON_SNAP = 50;
@@ -16551,6 +17679,7 @@ function createOpenSource(index, opts) {
   let horizon = null;
   let texClass = null;
   let hideCount = 0;
+  let evictCount = SC_OPEN_EVICT_FRAMES;
   const T = OW_LIMITS.tile;
   const tileOfCar = () => ({ ix: Math.floor(car.x / T), iz: Math.floor(car.z / T) });
 
@@ -16699,6 +17828,8 @@ function createOpenSource(index, opts) {
   return {
     tiles: true,
     kind: 'open',
+    // The open world's ground is level (the flat profile): one height per tile.
+    flatGround: true,
     index,
     chunkNodes: 1,
     version: index.version,
@@ -16722,6 +17853,10 @@ function createOpenSource(index, opts) {
         hideEngine(world);
       }
       if (!car.set || !sc.three) return;
+      if (index.lazy && evictCount-- <= 0) {
+        evictCount = SC_OPEN_EVICT_FRAMES;
+        index.lazy.evict(car.x, car.z, SC_OPEN_EVICT, SC_OPEN_EVICT_MS);
+      }
       const hz = ensureHorizon(sc, yRef);
       const s = SC_OPEN_HORIZON_SNAP;
       hz.mesh.position.set(Math.round(car.x / s) * s, yRef - 0.05, Math.round(car.z / s) * s);
@@ -16733,6 +17868,36 @@ function createOpenSource(index, opts) {
       const list = owWanted(index, car.x, car.z, car.h, car.v, SC_OPEN_RING).map((t) => t.id);
       st.wanted = list.length;
       return list;
+    },
+
+    /**
+     * The steps that compute tile `id` of a regional index before items(id)
+     * (WP26; none for an index built whole or a tile computed already).
+     */
+    prepare(id) {
+      const t = owTileOf(id);
+      return owPrepTile(index, t.ix, t.iz);
+    },
+
+    /** Tiles to compute ahead of the car when nothing wanted is missing: the next ring out, best first. */
+    prefetch() {
+      if (!car.set || !index.lazy) return [];
+      return owWanted(index, car.x, car.z, car.h, car.v, SC_OPEN_RING + 1).map((t) => t.id);
+    },
+
+    /**
+     * Tiles that end the layer's warm-up (WP26): the car's own and its eight
+     * neighbours in the town (the rest of the window builds at the normal budget).
+     */
+    warmSet() {
+      if (!car.set) return [];
+      const c = tileOfCar();
+      const tr = index.tileRange;
+      const out = [];
+      for (let ix = c.ix - 1; ix <= c.ix + 1; ix++) {
+        for (let iz = c.iz - 1; iz <= c.iz + 1; iz++) if (ix >= tr.ix0 && ix <= tr.ix1 && iz >= tr.iz0 && iz <= tr.iz1) out.push(owTileId(ix, iz));
+      }
+      return out;
     },
 
     /** A built tile the layer keeps although it is not wanted (up to SC_OPEN_KEEP tiles away). */
@@ -16756,65 +17921,135 @@ function createOpenSource(index, opts) {
      * its ground (water cut out), the water and its works.
      */
     ground(sc, layer, tile, heightAt, ox, oz) {
-      if (typeof document === 'undefined') return null;
-      const t0 = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+      const steps = this.groundSteps(sc, layer, tile, heightAt, ox, oz);
+      const list = [];
+      for (const f of steps) {
+        const r = f();
+        if (Array.isArray(r)) list.push(...r);
+        else if (r) list.push(r);
+      }
+      if (!list.length) return null;
+      return list.length === 1 ? list[0] : list;
+    },
+
+    /**
+     * The ground of `tile` in steps (WP26: painting a large zone took up to
+     * 13 ms): functions, each with a kind and cost for the layer's estimate,
+     * run in order; each returns null or what the layer keeps ({ mesh,
+     * geometry, dispose() }, or a list of them). The canvas is painted zone
+     * by zone in batches of about SC_OPEN_PAINT_BATCH ring vertices, then
+     * the ground quad, the water quad and the works are made.
+     */
+    groundSteps(sc, layer, tile, heightAt, ox, oz) {
+      if (typeof document === 'undefined') return [];
       const wet = !!(tile.water && tile.water.wet);
       const px = wet ? OW_LIMITS.groundPxWater : OW_LIMITS.groundPx;
-      const canvas = document.createElement('canvas');
-      canvas.width = px;
-      canvas.height = px;
-      const ctx = canvas.getContext && canvas.getContext('2d');
-      if (!ctx) return null;
-      scOpenPaintGround(ctx, tile, px);
-      if (!texClass) texClass = scTextureClass(sc.h && sc.h.THREE, sc.root ? scSceneOf(sc.root) : null, canvas);
-      if (!texClass) return null;
-      const tex = new texClass(canvas);
-      tex.image = canvas;
-      if (layer.atlas && typeof layer.atlas.encoding === 'number') tex.encoding = layer.atlas.encoding;
-      tex.anisotropy = 4;
-      tex.needsUpdate = true;
-      const C = sc.three.classes;
-      const y = heightAt((tile.x0 + tile.x1) / 2, (tile.z0 + tile.z1) / 2);
-      const x0 = tile.x0 - ox;
-      const x1 = tile.x1 - ox;
-      const z0 = tile.z0 - oz;
-      const z1 = tile.z1 - oz;
-      const g = new C.BufferGeometry();
-      g.setAttribute('position', new C.BufferAttribute(new Float32Array([x0, y, z0, x1, y, z0, x1, y, z1, x0, y, z1]), 3));
-      g.setAttribute('normal', new C.BufferAttribute(new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]), 3));
-      // The canvas's first row is z0; a canvas texture is flipped (v = 1 at the top).
-      g.setAttribute('uv', new C.BufferAttribute(new Float32Array([0, 1, 1, 1, 1, 0, 0, 0]), 2));
-      g.setIndex([0, 2, 1, 0, 3, 2]);
-      g.computeBoundingSphere();
-      const m = new C.Lambert({ map: tex });
-      m.name = 'world-open-ground';
-      // The water is cut out of the ground.
-      if (wet) m.alphaTest = 0.5;
-      m.polygonOffset = true;
-      m.polygonOffsetFactor = 1;
-      m.polygonOffsetUnits = 4;
-      const mesh = new C.Mesh(g, m);
-      mesh.name = 'world-open-ground-' + tile.id;
-      mesh.receiveShadow = true;
-      st.groundTextures += 1;
-      const ground = {
-        mesh,
-        geometry: g,
-        dispose() {
+      const T0 = OW_LIMITS.tile;
+      const k = px / T0;
+      let canvas = null;
+      let ctx = null;
+      let y = 0;
+      const steps = [];
+      const step = (kind, cost, fn) => {
+        const run = () => {
+          const t0 = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+          let r = null;
           try {
-            m.dispose();
-            tex.dispose();
-          } catch (_e) {
-            /* disposed anyway */
+            r = fn();
+          } finally {
+            st.groundMs += (typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) - t0;
           }
-        },
+          return r;
+        };
+        run.kind = kind;
+        run.cost = cost;
+        steps.push(run);
       };
-      const list = [ground];
-      if (wet) list.push(waterMesh(sc, tile, y, ox, oz));
-      const works = worksMesh(sc, layer, tile, heightAt, ox, oz);
-      if (works) list.push(works);
-      st.groundMs += (typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) - t0;
-      return list.length === 1 ? ground : list;
+      step('ground', 1, () => {
+        canvas = document.createElement('canvas');
+        canvas.width = px;
+        canvas.height = px;
+        ctx = canvas.getContext && canvas.getContext('2d');
+        if (!ctx) return null;
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.fillStyle = OW_GROUND.base;
+        ctx.fillRect(0, 0, px, px);
+        return null;
+      });
+      // Land first, largest first, then the water cut out of it.
+      const zones = tile.zones.slice().sort((p, q) => (p.kind === 'water') - (q.kind === 'water') || q.area - p.area);
+      let batch = [];
+      let verts = 0;
+      const flush = () => {
+        if (!batch.length) return;
+        const part = batch;
+        step('paint', verts, () => {
+          if (ctx) scOpenPaintZones(ctx, tile, k, part);
+          return null;
+        });
+        batch = [];
+        verts = 0;
+      };
+      for (const z of zones) {
+        let n = z.outer.length >> 1;
+        for (const h of z.holes) n += h.length >> 1;
+        if (verts > 0 && verts + n > SC_OPEN_PAINT_BATCH) flush();
+        batch.push(z);
+        verts += n;
+      }
+      flush();
+      step('ground', 1, () => {
+        if (!ctx) return null;
+        if (!texClass) texClass = scTextureClass(sc.h && sc.h.THREE, sc.root ? scSceneOf(sc.root) : null, canvas);
+        if (!texClass) return null;
+        const tex = new texClass(canvas);
+        tex.image = canvas;
+        if (layer.atlas && typeof layer.atlas.encoding === 'number') tex.encoding = layer.atlas.encoding;
+        tex.anisotropy = 4;
+        tex.needsUpdate = true;
+        const C = sc.three.classes;
+        y = heightAt((tile.x0 + tile.x1) / 2, (tile.z0 + tile.z1) / 2);
+        const x0 = tile.x0 - ox;
+        const x1 = tile.x1 - ox;
+        const z0 = tile.z0 - oz;
+        const z1 = tile.z1 - oz;
+        const g = new C.BufferGeometry();
+        g.setAttribute('position', new C.BufferAttribute(new Float32Array([x0, y, z0, x1, y, z0, x1, y, z1, x0, y, z1]), 3));
+        g.setAttribute('normal', new C.BufferAttribute(new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]), 3));
+        // The canvas's first row is z0; a canvas texture is flipped (v = 1 at the top).
+        g.setAttribute('uv', new C.BufferAttribute(new Float32Array([0, 1, 1, 1, 1, 0, 0, 0]), 2));
+        g.setIndex([0, 2, 1, 0, 3, 2]);
+        g.computeBoundingSphere();
+        const m = new C.Lambert({ map: tex });
+        m.name = 'world-open-ground';
+        // The water is cut out of the ground.
+        if (wet) m.alphaTest = 0.5;
+        m.polygonOffset = true;
+        m.polygonOffsetFactor = 1;
+        m.polygonOffsetUnits = 4;
+        const mesh = new C.Mesh(g, m);
+        mesh.name = 'world-open-ground-' + tile.id;
+        mesh.receiveShadow = true;
+        st.groundTextures += 1;
+        return {
+          mesh,
+          geometry: g,
+          dispose() {
+            try {
+              m.dispose();
+              tex.dispose();
+            } catch (_e) {
+              /* disposed anyway */
+            }
+          },
+        };
+      });
+      if (wet) step('ground', 1, () => (ctx && texClass ? waterMesh(sc, tile, y, ox, oz) : null));
+      const w = tile.water;
+      if (w && (w.quays.length || w.decks.length || w.piers.length || w.portals.length)) {
+        step('works', w.quays.length / 6 + w.decks.length * 20 + w.piers.length * 8 + w.portals.length * 8, () => worksMesh(sc, layer, tile, heightAt, ox, oz));
+      }
+      return steps;
     },
 
     gapAt: () => false,
@@ -16883,21 +18118,26 @@ function createOpenSource(index, opts) {
  * colour, then the zones that reach into it, largest first, water last (cut
  * out: transparent).
  */
-function scOpenPaintGround(ctx, tile, px) {
-  const T = OW_LIMITS.tile;
-  const k = px / T;
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.fillStyle = OW_GROUND.base;
-  ctx.fillRect(0, 0, px, px);
-  const zones = tile.zones.slice().sort((a, b) => (a.kind === 'water') - (b.kind === 'water') || b.area - a.area);
+function scOpenPaintZones(ctx, tile, k, zones) {
   ctx.setTransform(k, 0, 0, k, -tile.x0 * k, -tile.z0 * k);
+  // Each ring clipped to the tile and a margin (WP26): a large zone (a forest,
+  // the river) has thousands of vertices, nearly all of them off the canvas.
+  // Clipping each ring by itself to a box keeps the even-odd fill inside it;
+  // the cut runs along the margin, off the canvas.
+  const m = SC_OPEN_PAINT_MARGIN;
+  const bx0 = tile.x0 - m;
+  const bz0 = tile.z0 - m;
+  const bx1 = tile.x1 + m;
+  const bz1 = tile.z1 + m;
   for (const z of zones) {
     const colour = Object.prototype.hasOwnProperty.call(OW_GROUND, z.kind) ? OW_GROUND[z.kind] : OW_GROUND.other;
     ctx.fillStyle = colour;
     // Water: cut out of the ground (the water quad lies below it).
     ctx.globalCompositeOperation = z.kind === 'water' ? 'destination-out' : 'source-over';
     ctx.beginPath();
-    for (const ring of [z.outer].concat(z.holes)) {
+    for (const full of [z.outer].concat(z.holes)) {
+      const ring = scOpenClipRing(full, bx0, bz0, bx1, bz1);
+      if (ring.length < 6) continue;
       for (let i = 0; i + 1 < ring.length; i += 2) {
         if (i === 0) ctx.moveTo(ring[0], ring[1]);
         else ctx.lineTo(ring[i], ring[i + 1]);
@@ -16908,6 +18148,50 @@ function scOpenPaintGround(ctx, tile, px) {
   }
   ctx.globalCompositeOperation = 'source-over';
   ctx.setTransform(1, 0, 0, 1, 0, 0);
+}
+
+/**
+ * Ring [x, z, ...] clipped to the box (x0, z0)-(x1, z1) (Sutherland-Hodgman,
+ * one edge of the box at a time); a ring wholly inside comes back as it is.
+ */
+function scOpenClipRing(ring, x0, z0, x1, z1) {
+  let inside = true;
+  for (let i = 0; i + 1 < ring.length; i += 2) {
+    if (ring[i] < x0 || ring[i] > x1 || ring[i + 1] < z0 || ring[i + 1] > z1) {
+      inside = false;
+      break;
+    }
+  }
+  if (inside) return ring;
+  let pts = ring;
+  // Each edge: keep the side where f(x, z) >= 0.
+  const edges = [
+    (x) => x - x0,
+    (x) => x1 - x,
+    (x, z) => z - z0,
+    (x, z) => z1 - z,
+  ];
+  for (const f of edges) {
+    const n = pts.length >> 1;
+    if (n < 3) return [];
+    const out = [];
+    for (let i = 0; i < n; i++) {
+      const j = i + 1 === n ? 0 : i + 1;
+      const ax = pts[2 * i];
+      const az = pts[2 * i + 1];
+      const bx = pts[2 * j];
+      const bz = pts[2 * j + 1];
+      const fa = f(ax, az);
+      const fb = f(bx, bz);
+      if (fa >= 0) out.push(ax, az);
+      if ((fa >= 0) !== (fb >= 0)) {
+        const t = fa / (fa - fb);
+        out.push(ax + (bx - ax) * t, az + (bz - az) * t);
+      }
+    }
+    pts = out;
+  }
+  return pts;
 }
 
 
@@ -17176,8 +18460,15 @@ class ScWaterLayer {
 // frame while driving (SC_MAP_WARM_MS until the first range has been built,
 // while the game loads), so no frame pays for a whole chunk. An item that
 // would overrun the budget, by its ground samples and the measured time per
-// sample, waits for the next frame; so does making a chunk's meshes once
-// half a frame's budget is spent.
+// sample of its kind (a building, a ribbon piece, a sidewalk, a ground),
+// waits for the next frame. Making a chunk's meshes is cut into steps too
+// (WP26): one typed array each, then each mesh, by the measured time per
+// float. A frame that still runs over SC_MAP_SLOW_MS is counted
+// (stats.slow) and kept (stats.slowFrames) with what it spent its time on.
+//
+// A source with flat ground (an open world, sc flatGround) gives each chunk
+// one height, read once at its origin: the engine's height lookups cost
+// about 7.5 µs each, most of an item's time.
 //
 // An open world (WP20, source-open.js) streams tiles round the car instead of
 // chunks along the road: its source says so (`tiles`), orders the tiles it
@@ -17201,8 +18492,16 @@ const SC_MAP_LAYOUT = Object.freeze({ behind: 16, ahead: 80 });
 /** Build work per frame while driving, and while the first range is built (ms). */
 const SC_MAP_BUDGET_MS = 2;
 const SC_MAP_WARM_MS = 40;
-/** First estimate of an item's time per ground sample (ms); measured from then on. */
+/** A frame of the layer longer than this (ms, once warm) is slow: counted and kept (stats.slow). */
+const SC_MAP_SLOW_MS = 4;
+/** Slow frames kept in stats.slowFrames, the latest last. */
+const SC_MAP_SLOW_KEEP = 20;
+/** First estimate of an item's time per ground sample (ms); measured per kind from then on. */
 const SC_MAP_SAMPLE_MS = 0.004;
+/** First estimate of a finishing step's time per float copied (ms); measured from then on. */
+const SC_MAP_FLOAT_MS = 0.00002;
+/** First estimate of a source's preparing step (ms); measured from then on. */
+const SC_MAP_PREP_MS = 0.3;
 /** Street ribbons lie this far above the ground (m), over the engine's verge. */
 const SC_STREET_LIFT = 0.03;
 /**
@@ -17247,9 +18546,14 @@ class ScMapLayer {
     this.night = 0;
     this.warm = true;
     this.range = null;
-    // Running estimate of an item's time per ground sample (ms).
-    this.msPerSample = SC_MAP_SAMPLE_MS;
-    this.stats = { builds: 0, disposed: 0, jobs: 0, frames: 0, maxFrameMs: 0, maxFrame: null, maxItemMs: 0, maxItem: null, maxFinishMs: 0, lastFrameMs: 0, totalMs: 0, warmMs: 0 };
+    // Running estimates of an item's time per ground sample, by kind, and of
+    // a finishing step's time per float (ms).
+    this.msPerSample = { b: SC_MAP_SAMPLE_MS, p: SC_MAP_SAMPLE_MS, w: SC_MAP_SAMPLE_MS, g: SC_MAP_SAMPLE_MS };
+    this.msPerFloat = SC_MAP_FLOAT_MS;
+    this.msPerPrep = SC_MAP_PREP_MS;
+    // A source's preparing job for a tile it will want soon (prefetch).
+    this.pre = null;
+    this.stats = { warmAt: null, prepSteps: 0, prepMs: 0, maxPrepMs: 0, maxPrep: null, prefetched: 0, builds: 0, disposed: 0, jobs: 0, frames: 0, maxFrameMs: 0, maxFrame: null, maxItemMs: 0, maxItem: null, maxFinishMs: 0, lastFrameMs: 0, totalMs: 0, warmMs: 0, warmFrames: 0, slow: 0, slowFrames: [] };
   }
 
   /** Materials (once three.js is resolved): returns false when they cannot be made. */
@@ -17276,8 +18580,13 @@ class ScMapLayer {
   }
 
   /** Ground height at (x, z): the engine's terrain, else `fallback`. */
-  _heightFn(sc, fallback) {
+  _heightFn(sc, fallback, flatAt) {
     const g = scGroundSampler(sc.h && sc.h.world);
+    if (flatAt) {
+      const h0 = g(flatAt[0], flatAt[1]);
+      const y = typeof h0 === 'number' && isFinite(h0) ? h0 : fallback;
+      return () => y;
+    }
     return (x, z) => {
       const h = g(x, z);
       return typeof h === 'number' && isFinite(h) ? h : fallback;
@@ -17299,34 +18608,80 @@ class ScMapLayer {
   step(sc, k, yRef) {
     const t0 = scNowMs();
     if (this.src.frame) this.src.frame(sc, this, yRef);
+    const tSrc = scNowMs();
     const wanted = this._wanted(k);
     const want = new Set(wanted);
     this.range = wanted.length ? [Math.min.apply(null, wanted), Math.max.apply(null, wanted)] : null;
     const keep = typeof this.src.keep === 'function' ? this.src.keep : null;
+    const tWanted = scNowMs();
+    // Disposing a chunk frees GPU buffers and textures: one a frame (WP26).
+    let drops = 0;
     for (const [c, rec] of this.chunks) {
-      if (!want.has(c) && !(keep && keep(c))) this._drop(c, rec);
+      if (!want.has(c) && !(keep && keep(c))) {
+        this._drop(c, rec);
+        drops += 1;
+        break;
+      }
     }
     if (this.job && !want.has(this.job.c)) this.job = null;
+    const tDrop = scNowMs();
     const budget = this.warm ? SC_MAP_WARM_MS : SC_MAP_BUDGET_MS;
     let worked = false;
-    const frame = { items: 0, finishMs: 0, yielded: false };
+    // The frame's items, kept while it is short, for the slow-frame record.
+    const frame = { items: 0, finishMs: 0, workMs: 0, top: null, topMs: 0, yielded: false, log: [] };
     while (!frame.yielded && scNowMs() - t0 < budget) {
       if (!this.job) {
         const c = wanted.find((x) => !this.chunks.has(x));
-        if (c === undefined) break;
+        if (c === undefined) {
+          // Nothing wanted is missing: prepare what the source will want next.
+          if (this._prefetch(t0, budget, frame)) continue;
+          break;
+        }
         this.job = this._startJob(sc, c, yRef);
       }
       worked = true;
+      if (this.job.prep) {
+        // The source's own steps first (WP26: a regional index computes the tile).
+        if (this._runPrep(this.job, t0, budget, frame)) this.job = this._startJob(sc, this.job.c, yRef);
+        continue;
+      }
       if (this._runJob(sc, this.job, t0, budget, frame)) this.job = null;
     }
     const wasWarm = this.warm;
-    // An open world is warm until its first tiles are up (it wants none before the car is placed).
-    if (this.warm && !this.job && (wanted.length || !this.src.tiles) && wanted.every((c) => this.chunks.has(c))) {
+    // An open world is warm until its first tiles are up (it wants none before
+    // the car is placed): those round the car (warmSet, WP26), else all wanted.
+    const warmSet = this.warm && typeof this.src.warmSet === 'function' ? this.src.warmSet() : null;
+    if (this.warm && (warmSet ? warmSet.length > 0 && warmSet.every((c) => this.chunks.has(c)) : !this.job && (wanted.length || !this.src.tiles) && wanted.every((c) => this.chunks.has(c)))) {
       this.warm = false;
       this.stats.warmMs = Math.round(this.stats.totalMs + (scNowMs() - t0));
+      // When (the page's clock, ms) the first range was up: load time (WP26).
+      this.stats.warmAt = Math.round(scNowMs());
+    }
+    const dt = scNowMs() - t0;
+    if (wasWarm) this.stats.warmFrames += 1;
+    else if (dt > SC_MAP_SLOW_MS) {
+      // Every frame counts here, whether it built or only dropped tiles.
+      const r = (x) => Math.round(x * 100) / 100;
+      this.stats.slow += 1;
+      this.stats.slowFrames.push({
+        ms: r(dt),
+        source: r(tSrc - t0),
+        wanted: r(tWanted - tSrc),
+        drop: r(tDrop - tWanted),
+        drops: drops,
+        finish: r(frame.finishMs),
+        // Measured work (items and preparing steps), and the time no part of
+        // the frame accounts for (a pause: the collector, the browser).
+        n: frame.items,
+        work: r(frame.workMs),
+        gap: r(dt - (tDrop - t0) - frame.workMs - frame.finishMs),
+        top: frame.top ? frame.top + ' ' + r(frame.topMs) : null,
+        job: this.job ? this.job.c : null,
+        items: frame.log.slice(0, 8),
+      });
+      if (this.stats.slowFrames.length > SC_MAP_SLOW_KEEP) this.stats.slowFrames.shift();
     }
     if (worked) {
-      const dt = scNowMs() - t0;
       this.stats.frames += 1;
       this.stats.lastFrameMs = Math.round(dt * 100) / 100;
       this.stats.totalMs += dt;
@@ -17337,7 +18692,67 @@ class ScMapLayer {
     }
   }
 
+  /**
+   * Run a source's preparing steps (prepare(c): functions, each small) while
+   * the frame has budget left; true when all have run. A step that would not
+   * fit (by the measured time per step) waits for the next frame, unless it
+   * is the frame's first.
+   */
+  _runPrep(job, t0, budget, frame) {
+    while (job.pos < job.prep.length) {
+      const ti = scNowMs();
+      if (frame.items > 0 && ti - t0 + this.msPerPrep > budget) {
+        frame.yielded = true;
+        return false;
+      }
+      const f = job.prep[job.pos];
+      job.pos += 1;
+      frame.items += 1;
+      f();
+      const dt = scNowMs() - ti;
+      frame.workMs += dt;
+      if (dt > frame.topMs) {
+        frame.topMs = dt;
+        frame.top = f.label || 'prep';
+      }
+      this.msPerPrep = 0.9 * this.msPerPrep + 0.1 * dt;
+      this.stats.prepSteps += 1;
+      this.stats.prepMs += dt;
+      if (dt > this.stats.maxPrepMs) {
+        this.stats.maxPrepMs = Math.round(dt * 100) / 100;
+        this.stats.maxPrep = f.label || null;
+      }
+      if (frame.log.length < 8) frame.log.push((f.label || 'prep') + ' ' + Math.round(dt * 100) / 100);
+    }
+    return true;
+  }
+
+  /** Prepare the first tile the source will want soon (prefetch()) that needs it; true if a step ran. */
+  _prefetch(t0, budget, frame) {
+    if (typeof this.src.prefetch !== 'function' || typeof this.src.prepare !== 'function') return false;
+    if (!this.pre) {
+      for (const c of this.src.prefetch()) {
+        if (this.chunks.has(c)) continue;
+        const prep = this.src.prepare(c);
+        if (prep && prep.length) {
+          this.pre = { c: c, prep: prep, pos: 0 };
+          break;
+        }
+      }
+      if (!this.pre) return false;
+    }
+    const before = this.pre.pos;
+    if (this._runPrep(this.pre, t0, budget, frame)) {
+      this.pre = null;
+      this.stats.prefetched += 1;
+    }
+    return this.pre === null || this.pre.pos > before;
+  }
+
   _startJob(sc, c, yRef) {
+    // A source that must compute the tile first gives its steps (prepare(c)).
+    const prep = typeof this.src.prepare === 'function' ? this.src.prepare(c) : null;
+    if (prep && prep.length) return { c: c, prep: prep, pos: 0 };
     const rec = this.src.items(c) || { buildings: [], streets: [], k1: c * this.cn };
     // Items: [type, building or street, part, cost]. A street is one item per
     // ribbon piece and one per sidewalk, so no item is long; cost counts the
@@ -17379,7 +18794,7 @@ class ScMapLayer {
       road: mkRoadArrays(),
       // Window panes of the chunk's facades, and the lit ones (MK_WINDOWS).
       opts: { originX: ox, originZ: oz, windows: { panes: 0, lit: 0 } },
-      heightAt: this._heightFn(sc, yRef),
+      heightAt: this._heightFn(sc, yRef, this.src.flatGround ? [ox, oz] : null),
       // Meshes with their own material (an open world's ground): { mesh, geometry, dispose() }.
       extra: [],
       tris: { buildings: 0, streets: 0, walks: 0 },
@@ -17397,7 +18812,9 @@ class ScMapLayer {
     while (job.pos < job.items.length) {
       const [type, it, j, cost] = job.items[job.pos];
       const ti = scNowMs();
-      if (frame.items > 0 && ti - t0 + cost * this.msPerSample > budget) {
+      const kind = type === 'G' ? 'G' + it.kind : type === 'b' || type === 'g' || type === 'w' ? type : 'p';
+      if (!(kind in this.msPerSample)) this.msPerSample[kind] = SC_MAP_SAMPLE_MS;
+      if (frame.items > 0 && ti - t0 + cost * this.msPerSample[kind] > budget) {
         frame.yielded = true;
         return false;
       }
@@ -17413,6 +18830,14 @@ class ScMapLayer {
           if (h > hi) hi = h;
         }
         job.tris.buildings += mkBuildingArrays(job.out, b, { base: hi, low: lo }, job.opts);
+      } else if (type === 'g' && typeof this.src.groundSteps === 'function') {
+        // The ground in steps (WP26), each an item of its own after this one.
+        const steps = this.src.groundSteps(sc, this, it, job.heightAt, job.opts.originX, job.opts.originZ);
+        job.items.splice(job.pos, 0, ...steps.map((f, q) => ['G', f, q, f.cost || 1]));
+      } else if (type === 'G') {
+        const g = it();
+        if (Array.isArray(g)) for (const e of g) job.extra.push(e);
+        else if (g) job.extra.push(g);
       } else if (type === 'g') {
         const g = this.src.ground(sc, this, it, job.heightAt, job.opts.originX, job.opts.originZ);
         // A tile with water: its ground, the water and the works.
@@ -17428,73 +18853,123 @@ class ScMapLayer {
       }
       const now = scNowMs();
       const dt = now - ti;
-      if (cost > 0) this.msPerSample = 0.7 * this.msPerSample + 0.3 * (dt / cost);
+      if (cost > 0) this.msPerSample[kind] = 0.7 * this.msPerSample[kind] + 0.3 * (dt / cost);
+      const label = type === 'G' ? 'G:' + job.c + '.' + it.kind + j : type + ':' + it.id + (type === 'b' || type === 'g' ? '' : '.' + j);
+      if (frame.log.length < 8) frame.log.push(label + ' ' + Math.round(dt * 100) / 100);
+      frame.workMs += dt;
+      if (dt > frame.topMs) {
+        frame.topMs = dt;
+        frame.top = label;
+      }
       if (dt > this.stats.maxItemMs) {
         this.stats.maxItemMs = Math.round(dt * 100) / 100;
-        this.stats.maxItem = type + ':' + it.id + (type === 'b' || type === 'g' ? '' : '.' + j);
+        this.stats.maxItem = label;
       }
       if (now - t0 >= budget) {
         frame.yielded = true;
         return false;
       }
     }
-    // Making the meshes copies the arrays: a frame half spent leaves it to the next.
-    if (frame.items > 0 && scNowMs() - t0 > budget / 2) {
-      frame.yielded = true;
-      return false;
+    // Making the meshes: one step at a time, each by its measured cost.
+    if (!job.fin) job.fin = { steps: this._finishSteps(sc, job), pos: 0, ms: 0 };
+    const fin = job.fin;
+    while (fin.pos < fin.steps.length) {
+      const [floats, run] = fin.steps[fin.pos];
+      const ti = scNowMs();
+      if (frame.items > 0 && ti - t0 + floats * this.msPerFloat > budget) {
+        frame.yielded = true;
+        return false;
+      }
+      fin.pos += 1;
+      frame.items += 1;
+      run();
+      const dt = scNowMs() - ti;
+      fin.ms += dt;
+      frame.finishMs += dt;
+      if (frame.log.length < 8) frame.log.push('f' + fin.pos + ' ' + Math.round(dt * 100) / 100);
+      if (floats > 1000) this.msPerFloat = 0.7 * this.msPerFloat + 0.3 * (dt / floats);
+      if (dt > this.stats.maxFinishMs) this.stats.maxFinishMs = Math.round(dt * 100) / 100;
+      if (fin.pos < fin.steps.length && scNowMs() - t0 >= budget) {
+        frame.yielded = true;
+        return false;
+      }
     }
-    const tf = scNowMs();
-    this._finish(sc, job);
-    const df = scNowMs() - tf;
-    frame.finishMs += df;
-    if (df > this.stats.maxFinishMs) this.stats.maxFinishMs = Math.round(df * 100) / 100;
     return true;
   }
 
-  _finish(sc, job) {
+  /**
+   * The steps that make a finished job's meshes: [floats, run] each, floats
+   * its size for the time estimate. One typed array per step, then each
+   * mesh; the last step registers the chunk.
+   */
+  _finishSteps(sc, job) {
     const T = sc.three.classes;
+    const steps = [];
     const rec = { c: job.c, meshes: [], geometries: [], extra: [], triangles: 0, vertices: 0, tris: job.tris, buildings: job.buildings, streets: job.streets, windows: job.opts.windows };
+    const typed = {};
+    const toFloats = (key, src) => steps.push([src.length, () => (typed[key] = new Float32Array(src))]);
+    const toIndex = (key, src, verts) => steps.push([src.length, () => (typed[key] = verts > 65535 ? new Uint32Array(src) : new Uint16Array(src))]);
+    const out = job.out;
+    if (out.indices.length > 0) {
+      toFloats('p', out.positions);
+      toFloats('n', out.normals);
+      toFloats('c', out.colours);
+      toFloats('u', out.uvs);
+      toIndex('i', out.indices, out.positions.length / 3);
+      steps.push([out.positions.length, () => {
+        const g = new T.BufferGeometry();
+        g.setAttribute('position', new T.BufferAttribute(typed.p, 3));
+        g.setAttribute('normal', new T.BufferAttribute(typed.n, 3));
+        g.setAttribute('color', new T.BufferAttribute(typed.c, 3));
+        g.setAttribute('uv', new T.BufferAttribute(typed.u, 2));
+        g.setIndex(new T.BufferAttribute(typed.i, 1));
+        g.computeBoundingSphere();
+        const mesh = new T.Mesh(g, this.material);
+        mesh.name = 'world-scenery-map-' + job.c;
+        sc._place(mesh, job.opts.originX, job.opts.originZ);
+        rec.meshes.push(mesh);
+        rec.geometries.push(g);
+        rec.triangles += out.indices.length / 3;
+        rec.vertices += out.positions.length / 3;
+      }]);
+    }
+    const road = job.road;
+    if (road.indices.length > 0) {
+      toFloats('rp', road.positions);
+      toFloats('rn', road.normals);
+      toFloats('ru', road.uvs);
+      toFloats('rl', road.lanes);
+      toIndex('ri', road.indices, road.positions.length / 3);
+      steps.push([road.positions.length, () => {
+        const g = new T.BufferGeometry();
+        g.setAttribute('position', new T.BufferAttribute(typed.rp, 3));
+        g.setAttribute('normal', new T.BufferAttribute(typed.rn, 3));
+        g.setAttribute('uv', new T.BufferAttribute(typed.ru, 2));
+        g.setAttribute('laneParam', new T.BufferAttribute(typed.rl, 3));
+        g.setIndex(new T.BufferAttribute(typed.ri, 1));
+        g.computeBoundingSphere();
+        const mesh = new T.Mesh(g, sc._pavingMaterial());
+        mesh.name = 'world-scenery-streets-' + job.c;
+        mesh.receiveShadow = true;
+        sc._place(mesh, job.opts.originX, job.opts.originZ);
+        rec.meshes.push(mesh);
+        rec.geometries.push(g);
+        rec.triangles += road.indices.length / 3;
+        rec.vertices += road.positions.length / 3;
+      }]);
+    }
+    steps.push([0, () => this._register(sc, job, rec)]);
+    return steps;
+  }
+
+  /** The chunk's own-material meshes (an open world's ground) and the chunk itself. */
+  _register(sc, job, rec) {
     for (const g of job.extra) {
       sc._place(g.mesh, job.opts.originX, job.opts.originZ);
       rec.meshes.push(g.mesh);
       rec.geometries.push(g.geometry);
       rec.extra.push(g);
       rec.triangles += g.geometry.index ? g.geometry.index.count / 3 : 0;
-    }
-    const out = job.out;
-    if (out.indices.length > 0) {
-      const g = new T.BufferGeometry();
-      g.setAttribute('position', new T.BufferAttribute(new Float32Array(out.positions), 3));
-      g.setAttribute('normal', new T.BufferAttribute(new Float32Array(out.normals), 3));
-      g.setAttribute('color', new T.BufferAttribute(new Float32Array(out.colours), 3));
-      g.setAttribute('uv', new T.BufferAttribute(new Float32Array(out.uvs), 2));
-      g.setIndex(out.indices);
-      g.computeBoundingSphere();
-      const mesh = new T.Mesh(g, this.material);
-      mesh.name = 'world-scenery-map-' + job.c;
-      sc._place(mesh, job.opts.originX, job.opts.originZ);
-      rec.meshes.push(mesh);
-      rec.geometries.push(g);
-      rec.triangles += out.indices.length / 3;
-      rec.vertices += out.positions.length / 3;
-    }
-    const road = job.road;
-    if (road.indices.length > 0) {
-      const g = new T.BufferGeometry();
-      g.setAttribute('position', new T.BufferAttribute(new Float32Array(road.positions), 3));
-      g.setAttribute('normal', new T.BufferAttribute(new Float32Array(road.normals), 3));
-      g.setAttribute('uv', new T.BufferAttribute(new Float32Array(road.uvs), 2));
-      g.setAttribute('laneParam', new T.BufferAttribute(new Float32Array(road.lanes), 3));
-      g.setIndex(road.indices);
-      g.computeBoundingSphere();
-      const mesh = new T.Mesh(g, sc._pavingMaterial());
-      mesh.name = 'world-scenery-streets-' + job.c;
-      mesh.receiveShadow = true;
-      sc._place(mesh, job.opts.originX, job.opts.originZ);
-      rec.meshes.push(mesh);
-      rec.geometries.push(g);
-      rec.triangles += road.indices.length / 3;
-      rec.vertices += road.positions.length / 3;
     }
     this.chunks.set(job.c, rec);
     this.stats.builds += 1;
@@ -17519,6 +18994,7 @@ class ScMapLayer {
   clear() {
     for (const [c, rec] of Array.from(this.chunks)) this._drop(c, rec);
     this.job = null;
+    this.pre = null;
     this.range = null;
   }
 
@@ -17600,12 +19076,12 @@ class ScMapLayer {
       inRange: { buildings: buildings, streets: streets },
       // Window panes on the facades built, and the share lit at night (MK_WINDOWS).
       windows: { panes: panes, lit: lit, share: panes ? Math.round((lit / panes) * 1000) / 1000 : null },
-      building: this.job ? { c: this.job.c, done: this.job.pos, of: this.job.items.length } : null,
+      building: this.job ? { c: this.job.c, done: this.job.pos, of: (this.job.items || this.job.prep).length, preparing: !!this.job.prep } : null,
       warm: this.warm,
       atlas: !!this.atlas,
       night: Math.round(this.night * 100) / 100,
       sun: this.sun ? Math.round(this.sun.intensity * 1000) / 1000 : null,
-      stats: Object.assign({}, this.stats, { totalMs: Math.round(this.stats.totalMs) }),
+      stats: Object.assign({}, this.stats, { totalMs: Math.round(this.stats.totalMs), slowFrames: this.stats.slowFrames.slice() }),
     });
   }
 
@@ -19421,7 +20897,8 @@ function adoptOpen(res) {
   const t0 = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
   let index = null;
   try {
-    index = owIndex(res.world);
+    // A large pack is indexed on demand round the car (WP26).
+    index = owIndex(res.world, { regional: !!(worldOpen.pin && worldOpen.pin.regional) });
   } catch (e) {
     failOpen({ code: 'bad_content', file: 'network.json', message: 'the pack could not be indexed: ' + (e && e.message ? e.message : e), ms: res.ms });
     return;

@@ -101,13 +101,45 @@ function ldUrls(name, pin, base) {
  * Decode the pack's data against the manifest the chain check accepted
  * (texts holds every pack file). { ok: true, world } or a failure.
  */
-function ldDecodePack(pin, texts) {
+function ldDecodePack(pin, texts, hashes) {
   const files = { 'manifest.json': texts['manifest.json'] };
   for (const f of LD_PACK_FILES.concat(LD_DATA_FILES)) files[f] = texts[f];
-  const res = decodeWorldPack(files, { expect: pin.worldSha256 });
+  const res = decodeWorldPack(files, { expect: pin.worldSha256, hashes: hashes || null });
   if (res.ok) return { ok: true, world: res.world };
   const file = res.file || 'manifest.json';
   return ldFail(LD_PACK_CODES[res.code] || res.code, file, res.message);
+}
+
+/**
+ * SHA-256 of the pack files' text as decodeWorldPack hashes it first (a JSON
+ * file less its final newline, another with LF line ends), by the browser's
+ * own digest (WP26: about half a second less on a 10 x 10 km pack). Resolves
+ * to { name: hex }, empty where the page has no crypto.subtle; never rejects.
+ */
+function ldPreHashes(texts) {
+  const subtle = typeof crypto !== 'undefined' && crypto && crypto.subtle && typeof TextEncoder !== 'undefined' ? crypto.subtle : null;
+  if (!subtle) return Promise.resolve({});
+  const names = LD_PACK_FILES.concat(LD_DATA_FILES);
+  const enc = new TextEncoder();
+  const hex = (buf) => Array.from(new Uint8Array(buf), (b) => (b < 16 ? '0' : '') + b.toString(16)).join('');
+  return Promise.all(
+    names.map((f) => {
+      const t = String(texts[f]);
+      const body = LD_DATA_FILES.indexOf(f) >= 0 ? (t.endsWith('\n') ? t.slice(0, -1) : t) : t.replace(/\r\n/g, '\n');
+      return Promise.resolve()
+        .then(() => subtle.digest('SHA-256', enc.encode(body)))
+        .then(hex)
+        .catch(() => null);
+    }),
+  )
+    .then((list) => {
+      const out = {};
+      names.forEach((f, i) => {
+        if (typeof list[i] === 'string') out[f] = list[i];
+      });
+      return out;
+    })
+    .catch(() => ({}));
 }
 
 function ldParse(text, file) {
@@ -385,35 +417,40 @@ function loadOpenWorld(name, pin, opts) {
       if (!got[i].ok) return Object.assign(got[i], { ms: elapsed() });
       texts[names[i]] = got[i].text;
     }
-    let res;
-    try {
-      const mp = ldParse(texts['manifest.json'], 'manifest.json');
-      if (!mp.ok) return Object.assign(mp, { ms: elapsed() });
-      const man = mp.value;
-      const packSha = ldJsonSha(man);
-      if (packSha !== pin.worldSha256) return Object.assign(ldFail('hash_mismatch', 'manifest.json', 'the world pack is ' + packSha + '; this build pins ' + pin.worldSha256), { ms: elapsed() });
-      if (!man || man.id !== w.id || man.version !== w.version) return Object.assign(ldFail('bad_chain', 'manifest.json', 'manifest.json is world ' + (man ? man.id + '@' + man.version : '?') + ', not ' + pin.world), { ms: elapsed() });
-      res = ldDecodePack(pin, texts);
-      if (res.ok) {
-        const lic = man.licence && typeof man.licence === 'object' ? man.licence : {};
-        res = {
-          ok: true,
-          open: {
-            name: name,
-            world: res.world,
-            sha256: packSha,
-            licence: { id: typeof lic.id === 'string' ? lic.id : null, attribution: typeof lic.attribution === 'string' ? lic.attribution : null },
-            osmBase: man.source && typeof man.source.osmBase === 'string' ? man.source.osmBase : null,
-          },
-        };
-      }
-    } catch (e) {
-      res = ldFail('bad_content', 'manifest.json', 'unreadable pack: ' + (e && e.message ? e.message : e));
-    }
-    if (res.ok) res.open.ms = elapsed();
-    else res.ms = elapsed();
-    return res;
+    return ldPreHashes(texts).then((hashes) => ldOpenChecked(name, pin, w, texts, hashes, elapsed));
   });
+}
+
+/** loadOpenWorld's checks once the files are in: the pinned manifest, then the pack. */
+function ldOpenChecked(name, pin, w, texts, hashes, elapsed) {
+  let res;
+  try {
+    const mp = ldParse(texts['manifest.json'], 'manifest.json');
+    if (!mp.ok) return Object.assign(mp, { ms: elapsed() });
+    const man = mp.value;
+    const packSha = ldJsonSha(man);
+    if (packSha !== pin.worldSha256) return Object.assign(ldFail('hash_mismatch', 'manifest.json', 'the world pack is ' + packSha + '; this build pins ' + pin.worldSha256), { ms: elapsed() });
+    if (!man || man.id !== w.id || man.version !== w.version) return Object.assign(ldFail('bad_chain', 'manifest.json', 'manifest.json is world ' + (man ? man.id + '@' + man.version : '?') + ', not ' + pin.world), { ms: elapsed() });
+    res = ldDecodePack(pin, texts, hashes);
+    if (res.ok) {
+      const lic = man.licence && typeof man.licence === 'object' ? man.licence : {};
+      res = {
+        ok: true,
+        open: {
+          name: name,
+          world: res.world,
+          sha256: packSha,
+          licence: { id: typeof lic.id === 'string' ? lic.id : null, attribution: typeof lic.attribution === 'string' ? lic.attribution : null },
+          osmBase: man.source && typeof man.source.osmBase === 'string' ? man.source.osmBase : null,
+        },
+      };
+    }
+  } catch (e) {
+    res = ldFail('bad_content', 'manifest.json', 'unreadable pack: ' + (e && e.message ? e.message : e));
+  }
+  if (res.ok) res.open.ms = elapsed();
+  else res.ms = elapsed();
+  return res;
 }
 
 // --- Page furniture: the fail-closed overlay and the map-data credit --------

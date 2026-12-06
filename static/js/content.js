@@ -2640,6 +2640,21 @@ const CONTENT_MAPS = [
     // The pack is the geometry: nothing to fingerprint.
     fingerprint: { tolerance_m: 0, points: [] },
   },
+  {
+    map_id: 'ingolstadt-10k-open',
+    map_version: '2026.12',
+    label: 'Ingolstadt region, every street: 10 x 10 km round the city (open world, OpenStreetMap, right-hand traffic)',
+    kind: 'open',
+    // The 10 x 10 km open world (WP26) and its pack pin (= WORLD_OPEN_PACKS).
+    world: 'open:ingolstadt-10k@2026.12',
+    pins: {
+      world_sha256: '59040e90fc172e23f250bd8a0912ba9d0a9698521edf2ad7a24e0ed4c7d115e8',
+    },
+    hand: 'right',
+    scene: {},
+    start_node: null,
+    fingerprint: { tolerance_m: 0, points: [] },
+  },
 ];
 
 function mapsPath(entry, file) {

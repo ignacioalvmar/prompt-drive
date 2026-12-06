@@ -18,8 +18,11 @@ export const OSM_ROAD_CLASSES = Object.freeze([
   'residential', 'living_street', 'service',
 ]);
 
-/** Largest box side a query may ask for, in degrees (about 11 km of latitude). */
-export const OSM_BBOX_MAX_DEG = 0.1;
+/**
+ * Largest box side a query may ask for, in degrees: about 17 km of latitude,
+ * enough for a 10 km side of longitude up to 60° north or south (WP26).
+ */
+export const OSM_BBOX_MAX_DEG = 0.15;
 
 /**
  * Check a box `{ south, west, north, east }` in degrees. Returns null when

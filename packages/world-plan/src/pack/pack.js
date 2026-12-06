@@ -25,8 +25,8 @@ import { pkSha256Hex, pkCanonicalJson, pkByteLength } from './hash.js';
 
 export const WORLD_PACK_FORMAT = 'prompt-drive/world';
 export const WORLD_PACK_FORMAT_VERSION = 1;
-/** Largest file in a pack, in bytes (§4.5). */
-export const WORLD_PACK_FILE_BUDGET = 5 * 1024 * 1024;
+/** Largest file in a pack, in bytes (§4.5; 5 MiB until WP26 brought 10 × 10 km packs). */
+export const WORLD_PACK_FILE_BUDGET = 16 * 1024 * 1024;
 /** Files every pack carries besides manifest.json. */
 export const WORLD_PACK_FILES = Object.freeze(['network.json', 'areas.json', 'LICENSE', 'NOTICE.md']);
 
@@ -158,10 +158,11 @@ export function encodeWorldPack(world) {
   return { ok: true, files: out, sha256: pkSha256Hex(pkCanonicalJson(manifest)) };
 }
 
-// Hash of one pack file's text (canonical JSON for .json data, LF text otherwise).
-function pkHashText(name, text) {
+// Hash of one pack file's text (canonical JSON for .json data, LF text
+// otherwise); pre, if a string, is the LF text's SHA-256 computed already.
+function pkHashText(name, text, pre) {
   if (PK_JSON[name]) return pkSha256Hex(pkCanonicalJson(JSON.parse(text)));
-  return pkSha256Hex(String(text).replace(/\r\n/g, '\n'));
+  return typeof pre === 'string' ? pre : pkSha256Hex(String(text).replace(/\r\n/g, '\n'));
 }
 
 /**
@@ -169,13 +170,14 @@ function pkHashText(name, text) {
  * newline, so the stored text (less that newline) usually hashes to the
  * expected value as it is; equal hashes mean it is that canonical JSON, and
  * building it again is skipped (most of the time of a browser load). Any
- * other text is hashed as canonical JSON of its value, as before.
+ * other text is hashed as canonical JSON of its value, as before. pre, if a
+ * string, is the SHA-256 of that text (less the newline) computed already.
  */
-function pkHashJson(text, value, expect) {
+function pkHashJson(text, value, expect, pre) {
   const t = String(text);
   const body = t.endsWith('\n') ? t.slice(0, -1) : t;
   if (expect && body.length && body.indexOf('\r') < 0) {
-    const fast = pkSha256Hex(body);
+    const fast = typeof pre === 'string' ? pre : pkSha256Hex(body);
     if (fast === expect) return fast;
   }
   return pkSha256Hex(pkCanonicalJson(value));
@@ -279,7 +281,9 @@ function pkCheckAreas(a) {
 
 /**
  * Read pack files `{ name: text }`. Options: `expect`, the pack identity a map
- * pins (manifest SHA-256). Returns `{ ok: true, world, sha256, extra }`
+ * pins (manifest SHA-256); `hashes`, `{ name: hex }` SHA-256 of files' text
+ * computed already (a JSON file's less its final newline, another's with LF
+ * line ends; WP26: the browser's own digest). Returns `{ ok: true, world, sha256, extra }`
  * (`extra`: files the manifest does not list, ignored) or
  * `{ ok: false, code, file?, message }` with code `missing_file`, `bad_json`,
  * `bad_format`, `unsupported_version`, `hash_mismatch`, `pinned_mismatch` or
@@ -313,6 +317,7 @@ export function decodeWorldPack(files, opts) {
     return pkFail('pinned_mismatch', 'pack is ' + sha256 + ', expected ' + opts.expect, 'manifest.json');
   }
   const parsed = {};
+  const pre = (opts && opts.hashes) || {};
   for (const name of Object.keys(listed).sort()) {
     const text = f[name];
     if (typeof text !== 'string') return pkFail('missing_file', name + ' is missing', name);
@@ -320,9 +325,9 @@ export function decodeWorldPack(files, opts) {
     try {
       if (PK_JSON[name]) {
         parsed[name] = JSON.parse(text);
-        hash = pkHashJson(text, parsed[name], listed[name].sha256);
+        hash = pkHashJson(text, parsed[name], listed[name].sha256, pre[name]);
       } else {
-        hash = pkHashText(name, text);
+        hash = pkHashText(name, text, pre[name]);
       }
     } catch (e) {
       return pkFail('bad_json', name + ': ' + e.message, name);

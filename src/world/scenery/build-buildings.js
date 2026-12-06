@@ -28,8 +28,15 @@
 // frame while driving (SC_MAP_WARM_MS until the first range has been built,
 // while the game loads), so no frame pays for a whole chunk. An item that
 // would overrun the budget, by its ground samples and the measured time per
-// sample, waits for the next frame; so does making a chunk's meshes once
-// half a frame's budget is spent.
+// sample of its kind (a building, a ribbon piece, a sidewalk, a ground),
+// waits for the next frame. Making a chunk's meshes is cut into steps too
+// (WP26): one typed array each, then each mesh, by the measured time per
+// float. A frame that still runs over SC_MAP_SLOW_MS is counted
+// (stats.slow) and kept (stats.slowFrames) with what it spent its time on.
+//
+// A source with flat ground (an open world, sc flatGround) gives each chunk
+// one height, read once at its origin: the engine's height lookups cost
+// about 7.5 µs each, most of an item's time.
 //
 // An open world (WP20, source-open.js) streams tiles round the car instead of
 // chunks along the road: its source says so (`tiles`), orders the tiles it
@@ -53,8 +60,16 @@ const SC_MAP_LAYOUT = Object.freeze({ behind: 16, ahead: 80 });
 /** Build work per frame while driving, and while the first range is built (ms). */
 const SC_MAP_BUDGET_MS = 2;
 const SC_MAP_WARM_MS = 40;
-/** First estimate of an item's time per ground sample (ms); measured from then on. */
+/** A frame of the layer longer than this (ms, once warm) is slow: counted and kept (stats.slow). */
+const SC_MAP_SLOW_MS = 4;
+/** Slow frames kept in stats.slowFrames, the latest last. */
+const SC_MAP_SLOW_KEEP = 20;
+/** First estimate of an item's time per ground sample (ms); measured per kind from then on. */
 const SC_MAP_SAMPLE_MS = 0.004;
+/** First estimate of a finishing step's time per float copied (ms); measured from then on. */
+const SC_MAP_FLOAT_MS = 0.00002;
+/** First estimate of a source's preparing step (ms); measured from then on. */
+const SC_MAP_PREP_MS = 0.3;
 /** Street ribbons lie this far above the ground (m), over the engine's verge. */
 const SC_STREET_LIFT = 0.03;
 /**
@@ -99,9 +114,14 @@ class ScMapLayer {
     this.night = 0;
     this.warm = true;
     this.range = null;
-    // Running estimate of an item's time per ground sample (ms).
-    this.msPerSample = SC_MAP_SAMPLE_MS;
-    this.stats = { builds: 0, disposed: 0, jobs: 0, frames: 0, maxFrameMs: 0, maxFrame: null, maxItemMs: 0, maxItem: null, maxFinishMs: 0, lastFrameMs: 0, totalMs: 0, warmMs: 0 };
+    // Running estimates of an item's time per ground sample, by kind, and of
+    // a finishing step's time per float (ms).
+    this.msPerSample = { b: SC_MAP_SAMPLE_MS, p: SC_MAP_SAMPLE_MS, w: SC_MAP_SAMPLE_MS, g: SC_MAP_SAMPLE_MS };
+    this.msPerFloat = SC_MAP_FLOAT_MS;
+    this.msPerPrep = SC_MAP_PREP_MS;
+    // A source's preparing job for a tile it will want soon (prefetch).
+    this.pre = null;
+    this.stats = { warmAt: null, prepSteps: 0, prepMs: 0, maxPrepMs: 0, maxPrep: null, prefetched: 0, builds: 0, disposed: 0, jobs: 0, frames: 0, maxFrameMs: 0, maxFrame: null, maxItemMs: 0, maxItem: null, maxFinishMs: 0, lastFrameMs: 0, totalMs: 0, warmMs: 0, warmFrames: 0, slow: 0, slowFrames: [] };
   }
 
   /** Materials (once three.js is resolved): returns false when they cannot be made. */
@@ -128,8 +148,13 @@ class ScMapLayer {
   }
 
   /** Ground height at (x, z): the engine's terrain, else `fallback`. */
-  _heightFn(sc, fallback) {
+  _heightFn(sc, fallback, flatAt) {
     const g = scGroundSampler(sc.h && sc.h.world);
+    if (flatAt) {
+      const h0 = g(flatAt[0], flatAt[1]);
+      const y = typeof h0 === 'number' && isFinite(h0) ? h0 : fallback;
+      return () => y;
+    }
     return (x, z) => {
       const h = g(x, z);
       return typeof h === 'number' && isFinite(h) ? h : fallback;
@@ -151,34 +176,80 @@ class ScMapLayer {
   step(sc, k, yRef) {
     const t0 = scNowMs();
     if (this.src.frame) this.src.frame(sc, this, yRef);
+    const tSrc = scNowMs();
     const wanted = this._wanted(k);
     const want = new Set(wanted);
     this.range = wanted.length ? [Math.min.apply(null, wanted), Math.max.apply(null, wanted)] : null;
     const keep = typeof this.src.keep === 'function' ? this.src.keep : null;
+    const tWanted = scNowMs();
+    // Disposing a chunk frees GPU buffers and textures: one a frame (WP26).
+    let drops = 0;
     for (const [c, rec] of this.chunks) {
-      if (!want.has(c) && !(keep && keep(c))) this._drop(c, rec);
+      if (!want.has(c) && !(keep && keep(c))) {
+        this._drop(c, rec);
+        drops += 1;
+        break;
+      }
     }
     if (this.job && !want.has(this.job.c)) this.job = null;
+    const tDrop = scNowMs();
     const budget = this.warm ? SC_MAP_WARM_MS : SC_MAP_BUDGET_MS;
     let worked = false;
-    const frame = { items: 0, finishMs: 0, yielded: false };
+    // The frame's items, kept while it is short, for the slow-frame record.
+    const frame = { items: 0, finishMs: 0, workMs: 0, top: null, topMs: 0, yielded: false, log: [] };
     while (!frame.yielded && scNowMs() - t0 < budget) {
       if (!this.job) {
         const c = wanted.find((x) => !this.chunks.has(x));
-        if (c === undefined) break;
+        if (c === undefined) {
+          // Nothing wanted is missing: prepare what the source will want next.
+          if (this._prefetch(t0, budget, frame)) continue;
+          break;
+        }
         this.job = this._startJob(sc, c, yRef);
       }
       worked = true;
+      if (this.job.prep) {
+        // The source's own steps first (WP26: a regional index computes the tile).
+        if (this._runPrep(this.job, t0, budget, frame)) this.job = this._startJob(sc, this.job.c, yRef);
+        continue;
+      }
       if (this._runJob(sc, this.job, t0, budget, frame)) this.job = null;
     }
     const wasWarm = this.warm;
-    // An open world is warm until its first tiles are up (it wants none before the car is placed).
-    if (this.warm && !this.job && (wanted.length || !this.src.tiles) && wanted.every((c) => this.chunks.has(c))) {
+    // An open world is warm until its first tiles are up (it wants none before
+    // the car is placed): those round the car (warmSet, WP26), else all wanted.
+    const warmSet = this.warm && typeof this.src.warmSet === 'function' ? this.src.warmSet() : null;
+    if (this.warm && (warmSet ? warmSet.length > 0 && warmSet.every((c) => this.chunks.has(c)) : !this.job && (wanted.length || !this.src.tiles) && wanted.every((c) => this.chunks.has(c)))) {
       this.warm = false;
       this.stats.warmMs = Math.round(this.stats.totalMs + (scNowMs() - t0));
+      // When (the page's clock, ms) the first range was up: load time (WP26).
+      this.stats.warmAt = Math.round(scNowMs());
+    }
+    const dt = scNowMs() - t0;
+    if (wasWarm) this.stats.warmFrames += 1;
+    else if (dt > SC_MAP_SLOW_MS) {
+      // Every frame counts here, whether it built or only dropped tiles.
+      const r = (x) => Math.round(x * 100) / 100;
+      this.stats.slow += 1;
+      this.stats.slowFrames.push({
+        ms: r(dt),
+        source: r(tSrc - t0),
+        wanted: r(tWanted - tSrc),
+        drop: r(tDrop - tWanted),
+        drops: drops,
+        finish: r(frame.finishMs),
+        // Measured work (items and preparing steps), and the time no part of
+        // the frame accounts for (a pause: the collector, the browser).
+        n: frame.items,
+        work: r(frame.workMs),
+        gap: r(dt - (tDrop - t0) - frame.workMs - frame.finishMs),
+        top: frame.top ? frame.top + ' ' + r(frame.topMs) : null,
+        job: this.job ? this.job.c : null,
+        items: frame.log.slice(0, 8),
+      });
+      if (this.stats.slowFrames.length > SC_MAP_SLOW_KEEP) this.stats.slowFrames.shift();
     }
     if (worked) {
-      const dt = scNowMs() - t0;
       this.stats.frames += 1;
       this.stats.lastFrameMs = Math.round(dt * 100) / 100;
       this.stats.totalMs += dt;
@@ -189,7 +260,67 @@ class ScMapLayer {
     }
   }
 
+  /**
+   * Run a source's preparing steps (prepare(c): functions, each small) while
+   * the frame has budget left; true when all have run. A step that would not
+   * fit (by the measured time per step) waits for the next frame, unless it
+   * is the frame's first.
+   */
+  _runPrep(job, t0, budget, frame) {
+    while (job.pos < job.prep.length) {
+      const ti = scNowMs();
+      if (frame.items > 0 && ti - t0 + this.msPerPrep > budget) {
+        frame.yielded = true;
+        return false;
+      }
+      const f = job.prep[job.pos];
+      job.pos += 1;
+      frame.items += 1;
+      f();
+      const dt = scNowMs() - ti;
+      frame.workMs += dt;
+      if (dt > frame.topMs) {
+        frame.topMs = dt;
+        frame.top = f.label || 'prep';
+      }
+      this.msPerPrep = 0.9 * this.msPerPrep + 0.1 * dt;
+      this.stats.prepSteps += 1;
+      this.stats.prepMs += dt;
+      if (dt > this.stats.maxPrepMs) {
+        this.stats.maxPrepMs = Math.round(dt * 100) / 100;
+        this.stats.maxPrep = f.label || null;
+      }
+      if (frame.log.length < 8) frame.log.push((f.label || 'prep') + ' ' + Math.round(dt * 100) / 100);
+    }
+    return true;
+  }
+
+  /** Prepare the first tile the source will want soon (prefetch()) that needs it; true if a step ran. */
+  _prefetch(t0, budget, frame) {
+    if (typeof this.src.prefetch !== 'function' || typeof this.src.prepare !== 'function') return false;
+    if (!this.pre) {
+      for (const c of this.src.prefetch()) {
+        if (this.chunks.has(c)) continue;
+        const prep = this.src.prepare(c);
+        if (prep && prep.length) {
+          this.pre = { c: c, prep: prep, pos: 0 };
+          break;
+        }
+      }
+      if (!this.pre) return false;
+    }
+    const before = this.pre.pos;
+    if (this._runPrep(this.pre, t0, budget, frame)) {
+      this.pre = null;
+      this.stats.prefetched += 1;
+    }
+    return this.pre === null || this.pre.pos > before;
+  }
+
   _startJob(sc, c, yRef) {
+    // A source that must compute the tile first gives its steps (prepare(c)).
+    const prep = typeof this.src.prepare === 'function' ? this.src.prepare(c) : null;
+    if (prep && prep.length) return { c: c, prep: prep, pos: 0 };
     const rec = this.src.items(c) || { buildings: [], streets: [], k1: c * this.cn };
     // Items: [type, building or street, part, cost]. A street is one item per
     // ribbon piece and one per sidewalk, so no item is long; cost counts the
@@ -231,7 +362,7 @@ class ScMapLayer {
       road: mkRoadArrays(),
       // Window panes of the chunk's facades, and the lit ones (MK_WINDOWS).
       opts: { originX: ox, originZ: oz, windows: { panes: 0, lit: 0 } },
-      heightAt: this._heightFn(sc, yRef),
+      heightAt: this._heightFn(sc, yRef, this.src.flatGround ? [ox, oz] : null),
       // Meshes with their own material (an open world's ground): { mesh, geometry, dispose() }.
       extra: [],
       tris: { buildings: 0, streets: 0, walks: 0 },
@@ -249,7 +380,9 @@ class ScMapLayer {
     while (job.pos < job.items.length) {
       const [type, it, j, cost] = job.items[job.pos];
       const ti = scNowMs();
-      if (frame.items > 0 && ti - t0 + cost * this.msPerSample > budget) {
+      const kind = type === 'G' ? 'G' + it.kind : type === 'b' || type === 'g' || type === 'w' ? type : 'p';
+      if (!(kind in this.msPerSample)) this.msPerSample[kind] = SC_MAP_SAMPLE_MS;
+      if (frame.items > 0 && ti - t0 + cost * this.msPerSample[kind] > budget) {
         frame.yielded = true;
         return false;
       }
@@ -265,6 +398,14 @@ class ScMapLayer {
           if (h > hi) hi = h;
         }
         job.tris.buildings += mkBuildingArrays(job.out, b, { base: hi, low: lo }, job.opts);
+      } else if (type === 'g' && typeof this.src.groundSteps === 'function') {
+        // The ground in steps (WP26), each an item of its own after this one.
+        const steps = this.src.groundSteps(sc, this, it, job.heightAt, job.opts.originX, job.opts.originZ);
+        job.items.splice(job.pos, 0, ...steps.map((f, q) => ['G', f, q, f.cost || 1]));
+      } else if (type === 'G') {
+        const g = it();
+        if (Array.isArray(g)) for (const e of g) job.extra.push(e);
+        else if (g) job.extra.push(g);
       } else if (type === 'g') {
         const g = this.src.ground(sc, this, it, job.heightAt, job.opts.originX, job.opts.originZ);
         // A tile with water: its ground, the water and the works.
@@ -280,73 +421,123 @@ class ScMapLayer {
       }
       const now = scNowMs();
       const dt = now - ti;
-      if (cost > 0) this.msPerSample = 0.7 * this.msPerSample + 0.3 * (dt / cost);
+      if (cost > 0) this.msPerSample[kind] = 0.7 * this.msPerSample[kind] + 0.3 * (dt / cost);
+      const label = type === 'G' ? 'G:' + job.c + '.' + it.kind + j : type + ':' + it.id + (type === 'b' || type === 'g' ? '' : '.' + j);
+      if (frame.log.length < 8) frame.log.push(label + ' ' + Math.round(dt * 100) / 100);
+      frame.workMs += dt;
+      if (dt > frame.topMs) {
+        frame.topMs = dt;
+        frame.top = label;
+      }
       if (dt > this.stats.maxItemMs) {
         this.stats.maxItemMs = Math.round(dt * 100) / 100;
-        this.stats.maxItem = type + ':' + it.id + (type === 'b' || type === 'g' ? '' : '.' + j);
+        this.stats.maxItem = label;
       }
       if (now - t0 >= budget) {
         frame.yielded = true;
         return false;
       }
     }
-    // Making the meshes copies the arrays: a frame half spent leaves it to the next.
-    if (frame.items > 0 && scNowMs() - t0 > budget / 2) {
-      frame.yielded = true;
-      return false;
+    // Making the meshes: one step at a time, each by its measured cost.
+    if (!job.fin) job.fin = { steps: this._finishSteps(sc, job), pos: 0, ms: 0 };
+    const fin = job.fin;
+    while (fin.pos < fin.steps.length) {
+      const [floats, run] = fin.steps[fin.pos];
+      const ti = scNowMs();
+      if (frame.items > 0 && ti - t0 + floats * this.msPerFloat > budget) {
+        frame.yielded = true;
+        return false;
+      }
+      fin.pos += 1;
+      frame.items += 1;
+      run();
+      const dt = scNowMs() - ti;
+      fin.ms += dt;
+      frame.finishMs += dt;
+      if (frame.log.length < 8) frame.log.push('f' + fin.pos + ' ' + Math.round(dt * 100) / 100);
+      if (floats > 1000) this.msPerFloat = 0.7 * this.msPerFloat + 0.3 * (dt / floats);
+      if (dt > this.stats.maxFinishMs) this.stats.maxFinishMs = Math.round(dt * 100) / 100;
+      if (fin.pos < fin.steps.length && scNowMs() - t0 >= budget) {
+        frame.yielded = true;
+        return false;
+      }
     }
-    const tf = scNowMs();
-    this._finish(sc, job);
-    const df = scNowMs() - tf;
-    frame.finishMs += df;
-    if (df > this.stats.maxFinishMs) this.stats.maxFinishMs = Math.round(df * 100) / 100;
     return true;
   }
 
-  _finish(sc, job) {
+  /**
+   * The steps that make a finished job's meshes: [floats, run] each, floats
+   * its size for the time estimate. One typed array per step, then each
+   * mesh; the last step registers the chunk.
+   */
+  _finishSteps(sc, job) {
     const T = sc.three.classes;
+    const steps = [];
     const rec = { c: job.c, meshes: [], geometries: [], extra: [], triangles: 0, vertices: 0, tris: job.tris, buildings: job.buildings, streets: job.streets, windows: job.opts.windows };
+    const typed = {};
+    const toFloats = (key, src) => steps.push([src.length, () => (typed[key] = new Float32Array(src))]);
+    const toIndex = (key, src, verts) => steps.push([src.length, () => (typed[key] = verts > 65535 ? new Uint32Array(src) : new Uint16Array(src))]);
+    const out = job.out;
+    if (out.indices.length > 0) {
+      toFloats('p', out.positions);
+      toFloats('n', out.normals);
+      toFloats('c', out.colours);
+      toFloats('u', out.uvs);
+      toIndex('i', out.indices, out.positions.length / 3);
+      steps.push([out.positions.length, () => {
+        const g = new T.BufferGeometry();
+        g.setAttribute('position', new T.BufferAttribute(typed.p, 3));
+        g.setAttribute('normal', new T.BufferAttribute(typed.n, 3));
+        g.setAttribute('color', new T.BufferAttribute(typed.c, 3));
+        g.setAttribute('uv', new T.BufferAttribute(typed.u, 2));
+        g.setIndex(new T.BufferAttribute(typed.i, 1));
+        g.computeBoundingSphere();
+        const mesh = new T.Mesh(g, this.material);
+        mesh.name = 'world-scenery-map-' + job.c;
+        sc._place(mesh, job.opts.originX, job.opts.originZ);
+        rec.meshes.push(mesh);
+        rec.geometries.push(g);
+        rec.triangles += out.indices.length / 3;
+        rec.vertices += out.positions.length / 3;
+      }]);
+    }
+    const road = job.road;
+    if (road.indices.length > 0) {
+      toFloats('rp', road.positions);
+      toFloats('rn', road.normals);
+      toFloats('ru', road.uvs);
+      toFloats('rl', road.lanes);
+      toIndex('ri', road.indices, road.positions.length / 3);
+      steps.push([road.positions.length, () => {
+        const g = new T.BufferGeometry();
+        g.setAttribute('position', new T.BufferAttribute(typed.rp, 3));
+        g.setAttribute('normal', new T.BufferAttribute(typed.rn, 3));
+        g.setAttribute('uv', new T.BufferAttribute(typed.ru, 2));
+        g.setAttribute('laneParam', new T.BufferAttribute(typed.rl, 3));
+        g.setIndex(new T.BufferAttribute(typed.ri, 1));
+        g.computeBoundingSphere();
+        const mesh = new T.Mesh(g, sc._pavingMaterial());
+        mesh.name = 'world-scenery-streets-' + job.c;
+        mesh.receiveShadow = true;
+        sc._place(mesh, job.opts.originX, job.opts.originZ);
+        rec.meshes.push(mesh);
+        rec.geometries.push(g);
+        rec.triangles += road.indices.length / 3;
+        rec.vertices += road.positions.length / 3;
+      }]);
+    }
+    steps.push([0, () => this._register(sc, job, rec)]);
+    return steps;
+  }
+
+  /** The chunk's own-material meshes (an open world's ground) and the chunk itself. */
+  _register(sc, job, rec) {
     for (const g of job.extra) {
       sc._place(g.mesh, job.opts.originX, job.opts.originZ);
       rec.meshes.push(g.mesh);
       rec.geometries.push(g.geometry);
       rec.extra.push(g);
       rec.triangles += g.geometry.index ? g.geometry.index.count / 3 : 0;
-    }
-    const out = job.out;
-    if (out.indices.length > 0) {
-      const g = new T.BufferGeometry();
-      g.setAttribute('position', new T.BufferAttribute(new Float32Array(out.positions), 3));
-      g.setAttribute('normal', new T.BufferAttribute(new Float32Array(out.normals), 3));
-      g.setAttribute('color', new T.BufferAttribute(new Float32Array(out.colours), 3));
-      g.setAttribute('uv', new T.BufferAttribute(new Float32Array(out.uvs), 2));
-      g.setIndex(out.indices);
-      g.computeBoundingSphere();
-      const mesh = new T.Mesh(g, this.material);
-      mesh.name = 'world-scenery-map-' + job.c;
-      sc._place(mesh, job.opts.originX, job.opts.originZ);
-      rec.meshes.push(mesh);
-      rec.geometries.push(g);
-      rec.triangles += out.indices.length / 3;
-      rec.vertices += out.positions.length / 3;
-    }
-    const road = job.road;
-    if (road.indices.length > 0) {
-      const g = new T.BufferGeometry();
-      g.setAttribute('position', new T.BufferAttribute(new Float32Array(road.positions), 3));
-      g.setAttribute('normal', new T.BufferAttribute(new Float32Array(road.normals), 3));
-      g.setAttribute('uv', new T.BufferAttribute(new Float32Array(road.uvs), 2));
-      g.setAttribute('laneParam', new T.BufferAttribute(new Float32Array(road.lanes), 3));
-      g.setIndex(road.indices);
-      g.computeBoundingSphere();
-      const mesh = new T.Mesh(g, sc._pavingMaterial());
-      mesh.name = 'world-scenery-streets-' + job.c;
-      mesh.receiveShadow = true;
-      sc._place(mesh, job.opts.originX, job.opts.originZ);
-      rec.meshes.push(mesh);
-      rec.geometries.push(g);
-      rec.triangles += road.indices.length / 3;
-      rec.vertices += road.positions.length / 3;
     }
     this.chunks.set(job.c, rec);
     this.stats.builds += 1;
@@ -371,6 +562,7 @@ class ScMapLayer {
   clear() {
     for (const [c, rec] of Array.from(this.chunks)) this._drop(c, rec);
     this.job = null;
+    this.pre = null;
     this.range = null;
   }
 
@@ -452,12 +644,12 @@ class ScMapLayer {
       inRange: { buildings: buildings, streets: streets },
       // Window panes on the facades built, and the share lit at night (MK_WINDOWS).
       windows: { panes: panes, lit: lit, share: panes ? Math.round((lit / panes) * 1000) / 1000 : null },
-      building: this.job ? { c: this.job.c, done: this.job.pos, of: this.job.items.length } : null,
+      building: this.job ? { c: this.job.c, done: this.job.pos, of: (this.job.items || this.job.prep).length, preparing: !!this.job.prep } : null,
       warm: this.warm,
       atlas: !!this.atlas,
       night: Math.round(this.night * 100) / 100,
       sun: this.sun ? Math.round(this.sun.intensity * 1000) / 1000 : null,
-      stats: Object.assign({}, this.stats, { totalMs: Math.round(this.stats.totalMs) }),
+      stats: Object.assign({}, this.stats, { totalMs: Math.round(this.stats.totalMs), slowFrames: this.stats.slowFrames.slice() }),
     });
   }
 

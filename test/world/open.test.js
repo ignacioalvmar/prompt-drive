@@ -118,7 +118,39 @@ test('the registry pins the committed Ingolstadt pack for the open world', () =>
   const m = load({ search: '?map=' + PACK, fetch: () => new Promise(() => {}) });
   assert.equal(host(m.WR.map()).world.sha256, o.world.sha256);
   const list = host(WR.list());
-  assert.deepEqual(list.open.map((e) => [e.spec, e.pack, e.hand, e.world]), [[SPEC, PACK, 'right', PACK]]);
+  assert.deepEqual(list.open.map((e) => [e.spec, e.pack, e.hand, e.world]), [
+    [SPEC, PACK, 'right', PACK],
+    ['open:' + BIG, BIG, 'right', BIG],
+  ]);
+});
+
+// WP26 (worlds-plan Appendix AE): the 10 x 10 km pack, indexed by region.
+const BIG = 'ingolstadt-10k@2026.12';
+const BIG_DIR = 'worlds/ingolstadt-10k/2026.12/';
+
+test('the registry pins the committed 10 x 10 km pack, which loads with a regional index', async () => {
+  const manifest = JSON.parse(read(BIG_DIR + 'manifest.json'));
+  for (const f of ['LICENSE', 'NOTICE.md']) assert.equal(sha(read(BIG_DIR + f)), manifest.files[f].sha256, f);
+  assert.equal(fs.existsSync(path.join(repo, BIG_DIR, 'source.osm.json.gz')), true, 'the source is kept, for world:check');
+  const page = load({ search: '?world=open:' + BIG, fetch: repoFetch({}) });
+  const { WR } = page;
+  const pinned = host(WR.open());
+  assert.equal(pinned.world.sha256, sha(canonical(manifest)), 'the pack id');
+  assert.equal(pinned.hand, 'right');
+  assert.equal(WR._suffix(), '_world-open-ingolstadt-10k-2026-12');
+  const o = await settle(WR);
+  assert.equal(o.state, 'ready', JSON.stringify(o.error));
+  assert.equal(o.index.regional, true);
+  assert.equal(o.index.streets > 10000, true);
+  assert.equal(o.index.buildings > 30000, true);
+  assert.equal(o.index.lazy.padFar, 0);
+  // The start pose stands on a carriageway, computed on demand.
+  assert.equal(WR._openGround(o.start.x, o.start.z), 0);
+  // The first placement is the start pose; a Reset 4.5 km out snaps to a street there.
+  WR._openPose(0, 0, 0);
+  const far = host(WR._openPose(4500, -4500, 0));
+  assert.equal(WR._openGround(far.x, far.z), 0);
+  assert.equal(Math.hypot(far.x - 4500, far.z + 4500) < 300, true);
 });
 
 test('an open world holds the engine until its pack checks out, then indexes it', async () => {

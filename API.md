@@ -965,9 +965,10 @@ road the car drives on. The road geometry is recorded
 once per page load: after a live regeneration (a seed or road-complexity
 change in the scene menu) the fingerprint still compares the road from
 before it and answers `map_mismatch`, so reload before checking a map again.
-**Open worlds** (map `ingolstadt-01-open@2026.12`, worlds-plan WP25). The map
-is the whole street network of the open world `open:ingolstadt-01@2026.12`
-and is pinned by its pack id (`pins.world_sha256`): `content.map.check`
+**Open worlds** (maps `ingolstadt-01-open@2026.12`, worlds-plan WP25, and
+`ingolstadt-10k-open@2026.12`, WP26). A map
+is the whole street network of its open world (`open:ingolstadt-01@2026.12`,
+`open:ingolstadt-10k@2026.12`) and is pinned by its pack id (`pins.world_sha256`): `content.map.check`
 answers `map_pending` while the pack loads, `map_load_failed` if it failed and
 `map_mismatch` on another pack or any other world. A POI's
 `location.road_node_id` is a place, `<edge id>@<metres from the edge's first
@@ -1466,7 +1467,8 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   both `?world=` and `?map=`, `?map=` is ignored). `?map=draft` drives the
   draft route stored by the world viewer (`no_draft` without one).
   `?world=open:<worldId>@<version>` drives every street of a pinned pack
-  (`?world=open:ingolstadt-01@2026.12`; another pack answers `unknown_pack`;
+  (`?world=open:ingolstadt-01@2026.12` or `open:ingolstadt-10k@2026.12`;
+  another pack answers `unknown_pack`;
   see *Open worlds*), with `&openStart=x,z,heading` for one load's start.
   A valid `?world=` is persisted (`localStorage['pd-world-config']`) like
   `?seed=`; an invalid one is logged and the stored world is kept.
@@ -1553,7 +1555,9 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   stored `map:draft` world whose draft is gone loads the native road.
 - **Open worlds (worlds-plan WP20-WP22, Appendices X-Z):** `open:<worldId>@<version>`
   drives every street of a world pack the build pins in `WORLD_OPEN_PACKS`
-  (`src/world/registry.js`, by its pack id; `ingolstadt-01@2026.12` only),
+  (`src/world/registry.js`, by its pack id: `ingolstadt-01@2026.12`, and the
+  10 × 10 km `ingolstadt-10k@2026.12`, WP26, whose index is computed by
+  region as the car comes near),
   instead of one route. Config `{ kind: 'open', pack: 'ingolstadt-01@2026.12' }`.
   It takes no map, table, lanes, decoration, pose or hand (`bad_config`). Its
   hand is the pack's (right for Ingolstadt), its terrain `flat`, its id
@@ -1587,6 +1591,11 @@ Agents use [`PromptDrive.world.*`](#worlds--world) and the
   name, spec, hand, world: { id, version, sha256 }, licence, osmBase, ms,
   indexMs, index: { streets, segments, streetKm, buildings, zones, water,
   tiles, cells, pads, joins, corners, walks, walkKinds, walkKm }, tile,
+  (a regional pack's `index` is `{ regional: true, streets, segments,
+  streetKm, buildings, zones, water, tiles, junctions, open, lazy: { blocks,
+  tiles, pads, ribbons, walkStreets, openTests, miss, missMs, padFar,
+  evicted } }`: what was computed so far, and `miss`, what was computed
+  outside the map layer's steps),
   town: { x0, z0, x1, z1 }, start: { x, z, h, street, source: 'pack' |
   'query' | 'saved', moved }, saved: { x, z, h, metres } | null, placed, car,
   walls: { solid, open: { kind, street }, reports, contacts, edge, water,

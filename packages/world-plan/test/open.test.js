@@ -1,4 +1,4 @@
-// Open worlds (worlds-plan.md WP20-WP23, Appendices X-AA): the pack index,
+// Open worlds (worlds-plan.md WP20-WP23 and WP26, Appendices X-AA and AE): the pack index (whole or regional),
 // its tiles, junction pads, sidewalks, walls, water and bridges, the ground and street
 // queries and the tile wish list (open/tiles.js), on the committed packs and
 // on small synthetic networks.
@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   OPEN_VERSION, OW_LIMITS, OW_EDGE_WALL, OW_WATER_WALL, OW_THIN_WALL, owWall, owIndex, owTile, owTileId, owTileOf, owGround, owNearest, owLocate, owLanes, owStartPose, owSnapPose, owInside,
-  owWanted, owHalfWidth, owDividerRatio,
+  owWanted, owHalfWidth, owDividerRatio, owPrepTile, OW_REGION,
 } from '../src/open/tiles.js';
 import { decodeWorldPack } from '../src/pack/pack.js';
 import { mkArrays, mkWaterWorksArrays } from '../src/mapkit/mesh.js';
@@ -820,4 +820,113 @@ test("Ingolstadt's bridges: the Danube's three bridges span it with railings, no
     if (owTile(IX, t.ix, t.iz).water.wet) wet += 1;
   }
   assert.equal(wet, 51);
+});
+
+// WP26 (Appendix AE): the regional index answers as the whole one.
+
+test("a regional index gives the whole index's tiles, ground, walls and nearest streets (Ingolstadt)", () => {
+  const RX = owIndex(INGOLSTADT, { regional: true });
+  assert.equal(RX.regional, true);
+  assert.equal(RX.streets.length, IX.streets.length);
+  assert.equal(RX.buildings.length, IX.buildings.length);
+  assert.deepEqual(RX.town, IX.town);
+  assert.deepEqual(RX.tileRange, IX.tileRange);
+  // A seeded order of tiles, every other one prepared step by step first.
+  let seed = 12345;
+  const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+  const ids = [];
+  for (let ix = IX.tileRange.ix0; ix <= IX.tileRange.ix1; ix++) for (let iz = IX.tileRange.iz0; iz <= IX.tileRange.iz1; iz++) ids.push([ix, iz]);
+  for (let i = ids.length - 1; i > 0; i--) {
+    const j = Math.floor(rnd() * (i + 1));
+    [ids[i], ids[j]] = [ids[j], ids[i]];
+  }
+  // A portal's id is the index's own (never its order); the rest is equal.
+  const tileText = (t) => JSON.stringify(Object.assign({}, t, { water: Object.assign({}, t.water, { portals: t.water.portals.map((p) => Object.assign({}, p, { i: 0 })) }) }));
+  ids.forEach(([ix, iz], k) => {
+    if (k % 2 === 0) for (const f of owPrepTile(RX, ix, iz)) f();
+    assert.equal(tileText(owTile(RX, ix, iz, { profile: 'urban' })), tileText(owTile(IX, ix, iz, { profile: 'urban' })), 'tile ' + ix + ',' + iz);
+  });
+  assert.deepEqual(owPrepTile(IX, 0, 0), [], 'a whole index needs no steps');
+  assert.deepEqual(owPrepTile(RX, ids[0][0], ids[0][1]), [], 'nor a tile computed already');
+  for (let i = 0; i < IX.buildings.length; i++) assert.equal(RX.buildings[i].solid, IX.buildings[i].solid, 'building ' + i);
+  // A railing's id is the index's own too.
+  const wallText = (w) => (w ? JSON.stringify(Object.assign({}, w, { id: w.id <= OW_THIN_WALL ? 'thin' : w.id })) : 'null');
+  const nearText = (n) => (n ? JSON.stringify(n, (key, v) => (key === 's' && v && typeof v === 'object' ? v.i : v)) : 'null');
+  const t = IX.town;
+  for (let i = 0; i < 20000; i++) {
+    const x = t.x0 - 50 + rnd() * (t.x1 - t.x0 + 100);
+    const z = t.z0 - 50 + rnd() * (t.z1 - t.z0 + 100);
+    assert.equal(owGround(RX, x, z), owGround(IX, x, z), 'ground at ' + x + ',' + z);
+    assert.equal(wallText(owWall(RX, x, z)), wallText(owWall(IX, x, z)), 'wall at ' + x + ',' + z);
+    assert.equal(nearText(owNearest(RX, x, z)), nearText(owNearest(IX, x, z)), 'nearest at ' + x + ',' + z);
+  }
+  // Pads stay in their junction's reach; cell lists built outside the steps are counted.
+  assert.equal(RX.stats.lazy.padFar, 0);
+  assert.ok(RX.stats.lazy.miss > 0);
+  assert.equal(OW_REGION.block, 8 * OW_LIMITS.cell);
+  assert.equal(OW_REGION.block, 8 * OW_LIMITS.wallCell);
+});
+
+test("a regional index loads only the global part, and a tile's steps compute the rest", () => {
+  const RX = owIndex(INGOLSTADT, { regional: true });
+  const lz = RX.stats.lazy;
+  assert.equal(lz.tiles + lz.pads + lz.ribbons + lz.openTests, 0, 'nothing computed at load');
+  const steps = owPrepTile(RX, 0, 0);
+  assert.ok(steps.length > 10);
+  for (const f of steps) {
+    assert.equal(typeof f.label, 'string');
+    f();
+  }
+  assert.equal(lz.miss, 0, 'every cell list of the tile built inside its steps');
+  assert.equal(lz.tiles, 1);
+  // The queries in the tile now build nothing more.
+  const before = JSON.stringify(lz.blocks);
+  for (let x = 10; x < 240; x += 7) for (let z = 10; z < 240; z += 7) {
+    owGround(RX, x, z);
+    owWall(RX, x, z);
+  }
+  assert.equal(JSON.stringify(lz.blocks), before);
+  assert.equal(lz.miss, 0);
+});
+
+test('a regional index answers the same after it forgets what lies far away (evict)', () => {
+  const RX = owIndex(INGOLSTADT, { regional: true });
+  let seed = 777;
+  const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+  const t = IX.town;
+  const at = () => [t.x0 + rnd() * (t.x1 - t.x0), t.z0 + rnd() * (t.z1 - t.z0)];
+  const tr = IX.tileRange;
+  const tileText = (x) => JSON.stringify(Object.assign({}, x, { water: Object.assign({}, x.water, { portals: x.water.portals.map((p) => Object.assign({}, p, { i: 0 })) }) }));
+  const wallText = (w) => (w ? JSON.stringify(Object.assign({}, w, { id: w.id <= OW_THIN_WALL ? 'thin' : w.id })) : 'null');
+  const nearText = (n) => (n ? JSON.stringify(n, (key, v) => (key === 's' && v && typeof v === 'object' ? v.i : v)) : 'null');
+  let dropped = 0;
+  for (let round = 0; round < 12; round++) {
+    // Work round one point, then forget all but a small circle round another.
+    const [cx, cz] = at();
+    for (let k = 0; k < 4; k++) {
+      const ix = Math.min(tr.ix1, Math.max(tr.ix0, Math.floor(cx / OW_LIMITS.tile) + Math.floor(rnd() * 3) - 1));
+      const iz = Math.min(tr.iz1, Math.max(tr.iz0, Math.floor(cz / OW_LIMITS.tile) + Math.floor(rnd() * 3) - 1));
+      for (const f of owPrepTile(RX, ix, iz)) f();
+      assert.equal(tileText(owTile(RX, ix, iz, { profile: 'urban' })), tileText(owTile(IX, ix, iz, { profile: 'urban' })), 'tile ' + ix + ',' + iz);
+    }
+    for (let k = 0; k < 400; k++) {
+      const x = cx - 300 + rnd() * 600;
+      const z = cz - 300 + rnd() * 600;
+      assert.equal(owGround(RX, x, z), owGround(IX, x, z), 'ground at ' + x + ',' + z);
+      assert.equal(wallText(owWall(RX, x, z)), wallText(owWall(IX, x, z)), 'wall at ' + x + ',' + z);
+      assert.equal(nearText(owNearest(RX, x, z)), nearText(owNearest(IX, x, z)), 'nearest at ' + x + ',' + z);
+    }
+    const [ex, ez] = at();
+    dropped += RX.lazy.evict(ex, ez, 500 + rnd() * 500);
+  }
+  assert.ok(dropped > 100, 'it forgot ' + dropped);
+  assert.equal(RX.stats.lazy.evicted, dropped);
+  // Everything forgotten: the next answers are computed afresh, still equal.
+  RX.lazy.evict(1e7, 1e7, 1);
+  for (let k = 0; k < 2000; k++) {
+    const [x, z] = at();
+    assert.equal(owGround(RX, x, z), owGround(IX, x, z));
+    assert.equal(wallText(owWall(RX, x, z)), wallText(owWall(IX, x, z)));
+  }
+  assert.equal(RX.stats.lazy.padFar, 0);
 });

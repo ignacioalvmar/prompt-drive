@@ -23,17 +23,19 @@ const MAP = { map_id: 'ingolstadt-01-open', map_version: '2026.12' };
 const wp = (rel) => import(pathToFileURL(path.join(repo, 'packages/world-plan/src', rel)).href);
 
 // The pack, its index and drive context: built once.
-let ENV = null;
-async function env() {
-  if (ENV) return ENV;
+// pack: the world pack's directory under worlds/ (the 10 x 10 km one is indexed by region, WP26).
+const ENVS = {};
+async function env(pack) {
+  const dir = pack || 'ingolstadt-01/2026.12';
+  if (ENVS[dir]) return ENVS[dir];
   const [{ decodeWorldPack }, { owIndex }, { odCreate }, P] = await Promise.all([wp('pack/pack.js'), wp('open/tiles.js'), wp('open/drive.js'), wp('open/places.js')]);
   const files = {};
-  for (const f of ['manifest.json', 'network.json', 'areas.json', 'LICENSE', 'NOTICE.md']) files[f] = read('worlds/ingolstadt-01/2026.12/' + f);
+  for (const f of ['manifest.json', 'network.json', 'areas.json', 'LICENSE', 'NOTICE.md']) files[f] = read('worlds/' + dir + '/' + f);
   const res = decodeWorldPack(files);
   assert.equal(res.ok, true, res.message);
-  const ctx = odCreate(owIndex(res.world), res.world.network, -1);
-  ENV = { ctx, P };
-  return ENV;
+  const ctx = odCreate(owIndex(res.world, { regional: dir !== 'ingolstadt-01/2026.12' }), res.world.network, -1);
+  ENVS[dir] = { ctx, P };
+  return ENVS[dir];
 }
 
 /**
@@ -42,9 +44,10 @@ async function env() {
  * `car` is the car's pose ({ x, z, h }); `calls` records what the session
  * asked of the drive.
  */
-function openWorld(E, over) {
+function openWorld(E, over, ident) {
   const { ctx, P } = E;
-  const st = Object.assign({ state: 'ready', world: { id: 'ingolstadt-01', version: '2026.12', sha256: OGRAPH.world.sha256 }, error: null, drive: { active: false, route: null } }, over || {});
+  const id = ident || { world: WORLD_ID, pack: { id: 'ingolstadt-01', version: '2026.12', sha256: OGRAPH.world.sha256 } };
+  const st = Object.assign({ state: 'ready', world: id.pack, error: null, drive: { active: false, route: null } }, over || {});
   const car = { x: 0, z: 0, h: 0 };
   const calls = [];
   const ready = () => (st.state === 'ready' ? null : { ok: false, code: 'not_ready', message: 'loading' });
@@ -53,7 +56,7 @@ function openWorld(E, over) {
     car,
     calls,
     state: st,
-    active: () => ({ id: WORLD_ID }),
+    active: () => ({ id: id.world }),
     map: () => null,
     open: () => st,
     _open: () => true,
@@ -135,11 +138,11 @@ function putCar(E, wr, id, reverse) {
 }
 
 /** The starter pack on the open map: each POI on its own slot (every 7th, spread over the town); hash recomputed. */
-function openPack(VC) {
+function openPack(VC, map, allSlots) {
   const pack = JSON.parse(JSON.stringify(PACK));
   pack.pack_id = 'es-CO-starter-ingolstadt-open-test';
-  pack.map = Object.assign({}, MAP);
-  const slots = OSLOTS.slots;
+  pack.map = Object.assign({}, map || MAP);
+  const slots = (allSlots || OSLOTS).slots;
   assert.ok(slots.length >= pack.pois.length * 7, `${slots.length} slots for ${pack.pois.length} POIs`);
   pack.pois.forEach((p, k) => {
     const s = slots[k * 7];
@@ -149,8 +152,8 @@ function openPack(VC) {
   return pack;
 }
 
-function openSession(pack, extra) {
-  return session(Object.assign({ pack_id: pack.pack_id, pack_version: pack.pack_version, content_hash: pack.content_hash }, MAP, extra || {}));
+function openSession(pack, extra, map) {
+  return session(Object.assign({ pack_id: pack.pack_id, pack_version: pack.pack_version, content_hash: pack.content_hash }, map || MAP, extra || {}));
 }
 
 const TASK = (id) => {
@@ -177,6 +180,41 @@ test('the registry pins the open world by its pack, and the committed files agre
   assert.equal(OGRAPH.topology, 'network');
   assert.deepEqual(OSLOTS.world, OGRAPH.world);
   assert.equal(list.find((m) => m.map_id === 'synth-town-01').kind, 'road');
+});
+
+test('the 10 x 10 km open world (WP26) has its own content map, pinned to its pack', async () => {
+  const E = await env();
+  const sim = createSim({ worldRoads: openWorld(E) });
+  const e = host(sim.VC.map.list()).find((m) => m.map_id === 'ingolstadt-10k-open');
+  assert.ok(e, 'ingolstadt-10k-open is a content map');
+  assert.equal(e.kind, 'open');
+  assert.equal(e.world, 'open:ingolstadt-10k@2026.12');
+  const graph = JSON.parse(read('maps/ingolstadt-10k-open/2026.12/road-graph.json'));
+  const slots = JSON.parse(read('maps/ingolstadt-10k-open/2026.12/slots.json'));
+  assert.equal(graph.topology, 'network');
+  assert.deepEqual(e.pins, { world_sha256: graph.world.sha256 });
+  assert.deepEqual(slots.world, graph.world);
+  assert.ok(read('src/world/registry.js').includes(graph.world.sha256), 'WORLD_OPEN_PACKS pins the same pack');
+  assert.ok(graph.edges.length > 8000);
+  assert.ok(slots.slots.length > 8000);
+  // On the town's open world, the region's map is the wrong world.
+  assert.equal(host(sim.VC.map.check('ingolstadt-10k-open', '2026.12')).ok, false);
+
+  // On its own world (a regional index), a session reaches ready with network distances.
+  const E10 = await env('ingolstadt-10k/2026.12');
+  const map = { map_id: 'ingolstadt-10k-open', map_version: '2026.12' };
+  const wr = openWorld(E10, null, { world: 'open:ingolstadt-10k@2026.12', pack: graph.world });
+  const sim10 = createSim({ worldRoads: wr });
+  const pack = openPack(sim10.VC, map, slots);
+  const val = host(sim10.VC.validatePack(pack, { roadGraph: graph }));
+  assert.equal(val.ok, true, JSON.stringify(val.errors));
+  putCar(E10, wr, slots.slots[3].road_node_id);
+  const res = await sim10.VC.load({ session: openSession(pack, null, map), pack });
+  assert.equal(res.ok, true, JSON.stringify(res.error));
+  assert.equal(sim10.VC.status().phase, 'ready');
+  assert.deepEqual(host(sim10.VC.map.check(map.map_id, map.map_version)), { ok: true });
+  const d = host(wr.openDistances(pack.pois.slice(0, 4).map((p) => p.location.road_node_id))).value.d;
+  for (const v of Object.values(d)) assert.equal(typeof v === 'number' && v >= 0, true, JSON.stringify(d));
 });
 
 // ------------------------------------------------------------------ ready

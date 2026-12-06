@@ -280,7 +280,8 @@ on the map and snapped to a street with `owSnapPose` (`&openStart=x,z,h`).
 
 **Open worlds** (WP20 spike, worlds-plan Appendix X; WP21 open core,
 Appendix Y; WP22 walls, Appendix Z; WP23 water and bridges,
-Appendix AA; WP24 network autopilot, Appendix AB; WP25-WP26 planned):
+Appendix AA; WP24 network autopilot, Appendix AB; WP25 content and
+traffic, Appendices AC-AD; WP26 scale, Appendix AE):
 `open:<pack>` (`?world=open:ingolstadt-01@2026.12`) drives every street of a
 world pack instead of one route. Only packs pinned in `WORLD_OPEN_PACKS`
 (`src/world/registry.js`, by the pack id) load; `test/world/open.test.js`
@@ -435,6 +436,38 @@ rural road. A failed pack has no traffic (`spawnStopped` answers
 `engine_rejected`). Bump `OPEN_TRAFFIC_VERSION` when the traffic changes for
 the same pack, seed and drive. Tests: `packages/world-plan/test/traffic.test.js`
 and the facade test in `test/world/open.test.js`.
+**Scale** (WP26, worlds-plan Appendix AE): a pack pinned with `regional:
+true` (`ingolstadt-10k@2026.12`, 10 × 10 km, committed with its gzipped
+source, so `world:check` re-imports it, with its content map
+`ingolstadt-10k-open`) gets a regional index,
+`owIndex(world, { regional: true })`. At load it builds only the global
+part (streets, buildings, zones, ends by vertex, and coarse 64 m block
+lists of segments, junctions, solid buildings and shores); the rest is
+computed when first asked: a street's pads, ribbon, sidewalks and bridge
+works and a building's open test are getters (`OwStreet`, `OwBuilding`),
+each cell list (`grid`, `pgrid`, `wgrid`, `bwall`, `wwall`, `twall`,
+`sgrid`) is an `OwCells` built per block, and `tiles.get(id)` memoises a
+tile's record. Every answer equals the whole index's (the regional tests
+in `packages/world-plan/test/open.test.js`); a pad's, sidewalk's,
+railing's, span's and portal's id differs, never their order, so never
+compare those ids across the two. `owPrepTile(index, ix, iz)` gives the
+small steps that compute a tile ahead of the car; the map layer runs them
+within its budget (`src.prepare(c)` before `items(c)`, and `src.prefetch()`,
+the next ring out, once nothing wanted is missing). A cell list or tile
+built outside them counts in `stats.lazy.miss`. `index.lazy.evict(x, z,
+r, ms)` forgets what lies farther than `r` (tiles from `r −
+OW_REGION.evictTile`) in one resumable pass, `ms` a call; `source-open.js`
+calls it every 10 frames with 1.8 km and 0.5 ms. Anything forgotten is
+computed again, equal. Ingolstadt
+keeps the whole index, unchanged. The layer's warm-up ends once
+`src.warmSet()` (the car's 3 × 3 tiles) is built (`stats.warmAt`, the
+page's clock: the load time), the open ground is built in steps
+(`src.groundSteps`), and `stats.slow` / `slowFrames` record layer frames
+over 4 ms once warm, with their measured work and the time nothing in the
+frame accounts for (`gap`: a pause). The open loader hashes the pack's
+files with `crypto.subtle` and hands the digests to
+`decodeWorldPack(files, { expect, hashes })`; map worlds hash in JS as
+before. `odCreate`'s search is a binary-heap Dijkstra (same result).
 
 **Map scenery** (WP16, worlds-plan Appendix S): a map world's buildings, side
 streets and junction mouths. The plan is pure, in

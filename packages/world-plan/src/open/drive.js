@@ -161,26 +161,52 @@ export function odCreate(index, network, hand) {
   for (let i = 0; i < N; i++) pred[i] = [];
   for (let i = 0; i < N; i++) if (succ[i]) for (const j of succ[i]) pred[j].push(i);
   const toCore = new Float64Array(N).fill(Infinity);
-  const queue = [];
+  // Dijkstra with a binary heap of [distance, arc] (stale entries skipped;
+  // WP26: a linear frontier took half a second on a 10 x 10 km pack).
+  const heap = [];
+  const push = (d, i) => {
+    heap.push([d, i]);
+    let k = heap.length - 1;
+    while (k > 0) {
+      const p = (k - 1) >> 1;
+      if (heap[p][0] <= d) break;
+      heap[k] = heap[p];
+      k = p;
+    }
+    heap[k] = [d, i];
+  };
+  const pop = () => {
+    const top = heap[0];
+    const last = heap.pop();
+    if (heap.length) {
+      let k = 0;
+      for (;;) {
+        const a = 2 * k + 1;
+        if (a >= heap.length) break;
+        const b = a + 1 < heap.length && heap[a + 1][0] < heap[a][0] ? a + 1 : a;
+        if (heap[b][0] >= last[0]) break;
+        heap[k] = heap[b];
+        k = b;
+      }
+      heap[k] = last;
+    }
+    return top;
+  };
   for (let i = 0; i < N; i++) {
     if (core[i]) {
       toCore[i] = 0;
-      queue.push(i);
+      push(0, i);
     }
   }
-  // Dijkstra on small integer-free lengths: a sorted frontier is plenty here.
-  while (queue.length) {
-    let m = 0;
-    for (let k = 1; k < queue.length; k++) if (toCore[queue[k]] < toCore[queue[m]]) m = k;
-    const j = queue[m];
-    queue[m] = queue[queue.length - 1];
-    queue.pop();
+  while (heap.length) {
+    const [dj, j] = pop();
+    if (dj > toCore[j]) continue;
     for (const i of pred[j]) {
       if (core[i]) continue;
       const d = toCore[j] + (core[j] ? 0 : graph.arcs[j].len);
       if (d < toCore[i]) {
-        if (toCore[i] === Infinity) queue.push(i);
         toCore[i] = d;
+        push(d, i);
       }
     }
   }

@@ -26,14 +26,27 @@
 //
 // Top-level names carry the SC_OPEN_ / scOpen prefix: world.js shares one scope.
 
-import { OW_LIMITS, OW_GROUND, owWanted, owTile, owTileOf, owTileId } from '../../../packages/world-plan/src/open/tiles.js';
+import { OW_LIMITS, OW_GROUND, owWanted, owTile, owTileOf, owTileId, owPrepTile } from '../../../packages/world-plan/src/open/tiles.js';
 import { mkArrays, mkWaterWorksArrays } from '../../../packages/world-plan/src/mapkit/mesh.js';
 
 /** Tiles kept up to this Chebyshev distance from the car's tile (built ones; new ones to SC_OPEN_RING, plus ring + 1 ahead). */
 const SC_OPEN_KEEP = 3;
 const SC_OPEN_RING = 2;
+/** Margin round a tile its ground's zones are clipped to before painting (m). */
+const SC_OPEN_PAINT_MARGIN = 4;
+/** Ring vertices painted in one ground step (WP26). */
+const SC_OPEN_PAINT_BATCH = 3000;
 /** Frames between checks that the engine's own visuals stay hidden. */
 const SC_OPEN_HIDE_FRAMES = 60;
+/**
+ * A regional index forgets what lies farther than this from the car (m;
+ * its tiles from 400 m nearer, well past the window and its prefetch ring,
+ * so a tile is not forgotten and computed again as the car turns),
+ * every SC_OPEN_EVICT_FRAMES frames, for at most SC_OPEN_EVICT_MS (WP26).
+ */
+const SC_OPEN_EVICT = 1800;
+const SC_OPEN_EVICT_FRAMES = 10;
+const SC_OPEN_EVICT_MS = 0.5;
 /** Side of the horizon plane (m) and the grid its centre snaps to. */
 const SC_OPEN_HORIZON = 24000;
 const SC_OPEN_HORIZON_SNAP = 50;
@@ -52,6 +65,7 @@ function createOpenSource(index, opts) {
   let horizon = null;
   let texClass = null;
   let hideCount = 0;
+  let evictCount = SC_OPEN_EVICT_FRAMES;
   const T = OW_LIMITS.tile;
   const tileOfCar = () => ({ ix: Math.floor(car.x / T), iz: Math.floor(car.z / T) });
 
@@ -200,6 +214,8 @@ function createOpenSource(index, opts) {
   return {
     tiles: true,
     kind: 'open',
+    // The open world's ground is level (the flat profile): one height per tile.
+    flatGround: true,
     index,
     chunkNodes: 1,
     version: index.version,
@@ -223,6 +239,10 @@ function createOpenSource(index, opts) {
         hideEngine(world);
       }
       if (!car.set || !sc.three) return;
+      if (index.lazy && evictCount-- <= 0) {
+        evictCount = SC_OPEN_EVICT_FRAMES;
+        index.lazy.evict(car.x, car.z, SC_OPEN_EVICT, SC_OPEN_EVICT_MS);
+      }
       const hz = ensureHorizon(sc, yRef);
       const s = SC_OPEN_HORIZON_SNAP;
       hz.mesh.position.set(Math.round(car.x / s) * s, yRef - 0.05, Math.round(car.z / s) * s);
@@ -234,6 +254,36 @@ function createOpenSource(index, opts) {
       const list = owWanted(index, car.x, car.z, car.h, car.v, SC_OPEN_RING).map((t) => t.id);
       st.wanted = list.length;
       return list;
+    },
+
+    /**
+     * The steps that compute tile `id` of a regional index before items(id)
+     * (WP26; none for an index built whole or a tile computed already).
+     */
+    prepare(id) {
+      const t = owTileOf(id);
+      return owPrepTile(index, t.ix, t.iz);
+    },
+
+    /** Tiles to compute ahead of the car when nothing wanted is missing: the next ring out, best first. */
+    prefetch() {
+      if (!car.set || !index.lazy) return [];
+      return owWanted(index, car.x, car.z, car.h, car.v, SC_OPEN_RING + 1).map((t) => t.id);
+    },
+
+    /**
+     * Tiles that end the layer's warm-up (WP26): the car's own and its eight
+     * neighbours in the town (the rest of the window builds at the normal budget).
+     */
+    warmSet() {
+      if (!car.set) return [];
+      const c = tileOfCar();
+      const tr = index.tileRange;
+      const out = [];
+      for (let ix = c.ix - 1; ix <= c.ix + 1; ix++) {
+        for (let iz = c.iz - 1; iz <= c.iz + 1; iz++) if (ix >= tr.ix0 && ix <= tr.ix1 && iz >= tr.iz0 && iz <= tr.iz1) out.push(owTileId(ix, iz));
+      }
+      return out;
     },
 
     /** A built tile the layer keeps although it is not wanted (up to SC_OPEN_KEEP tiles away). */
@@ -257,65 +307,135 @@ function createOpenSource(index, opts) {
      * its ground (water cut out), the water and its works.
      */
     ground(sc, layer, tile, heightAt, ox, oz) {
-      if (typeof document === 'undefined') return null;
-      const t0 = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+      const steps = this.groundSteps(sc, layer, tile, heightAt, ox, oz);
+      const list = [];
+      for (const f of steps) {
+        const r = f();
+        if (Array.isArray(r)) list.push(...r);
+        else if (r) list.push(r);
+      }
+      if (!list.length) return null;
+      return list.length === 1 ? list[0] : list;
+    },
+
+    /**
+     * The ground of `tile` in steps (WP26: painting a large zone took up to
+     * 13 ms): functions, each with a kind and cost for the layer's estimate,
+     * run in order; each returns null or what the layer keeps ({ mesh,
+     * geometry, dispose() }, or a list of them). The canvas is painted zone
+     * by zone in batches of about SC_OPEN_PAINT_BATCH ring vertices, then
+     * the ground quad, the water quad and the works are made.
+     */
+    groundSteps(sc, layer, tile, heightAt, ox, oz) {
+      if (typeof document === 'undefined') return [];
       const wet = !!(tile.water && tile.water.wet);
       const px = wet ? OW_LIMITS.groundPxWater : OW_LIMITS.groundPx;
-      const canvas = document.createElement('canvas');
-      canvas.width = px;
-      canvas.height = px;
-      const ctx = canvas.getContext && canvas.getContext('2d');
-      if (!ctx) return null;
-      scOpenPaintGround(ctx, tile, px);
-      if (!texClass) texClass = scTextureClass(sc.h && sc.h.THREE, sc.root ? scSceneOf(sc.root) : null, canvas);
-      if (!texClass) return null;
-      const tex = new texClass(canvas);
-      tex.image = canvas;
-      if (layer.atlas && typeof layer.atlas.encoding === 'number') tex.encoding = layer.atlas.encoding;
-      tex.anisotropy = 4;
-      tex.needsUpdate = true;
-      const C = sc.three.classes;
-      const y = heightAt((tile.x0 + tile.x1) / 2, (tile.z0 + tile.z1) / 2);
-      const x0 = tile.x0 - ox;
-      const x1 = tile.x1 - ox;
-      const z0 = tile.z0 - oz;
-      const z1 = tile.z1 - oz;
-      const g = new C.BufferGeometry();
-      g.setAttribute('position', new C.BufferAttribute(new Float32Array([x0, y, z0, x1, y, z0, x1, y, z1, x0, y, z1]), 3));
-      g.setAttribute('normal', new C.BufferAttribute(new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]), 3));
-      // The canvas's first row is z0; a canvas texture is flipped (v = 1 at the top).
-      g.setAttribute('uv', new C.BufferAttribute(new Float32Array([0, 1, 1, 1, 1, 0, 0, 0]), 2));
-      g.setIndex([0, 2, 1, 0, 3, 2]);
-      g.computeBoundingSphere();
-      const m = new C.Lambert({ map: tex });
-      m.name = 'world-open-ground';
-      // The water is cut out of the ground.
-      if (wet) m.alphaTest = 0.5;
-      m.polygonOffset = true;
-      m.polygonOffsetFactor = 1;
-      m.polygonOffsetUnits = 4;
-      const mesh = new C.Mesh(g, m);
-      mesh.name = 'world-open-ground-' + tile.id;
-      mesh.receiveShadow = true;
-      st.groundTextures += 1;
-      const ground = {
-        mesh,
-        geometry: g,
-        dispose() {
+      const T0 = OW_LIMITS.tile;
+      const k = px / T0;
+      let canvas = null;
+      let ctx = null;
+      let y = 0;
+      const steps = [];
+      const step = (kind, cost, fn) => {
+        const run = () => {
+          const t0 = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+          let r = null;
           try {
-            m.dispose();
-            tex.dispose();
-          } catch (_e) {
-            /* disposed anyway */
+            r = fn();
+          } finally {
+            st.groundMs += (typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) - t0;
           }
-        },
+          return r;
+        };
+        run.kind = kind;
+        run.cost = cost;
+        steps.push(run);
       };
-      const list = [ground];
-      if (wet) list.push(waterMesh(sc, tile, y, ox, oz));
-      const works = worksMesh(sc, layer, tile, heightAt, ox, oz);
-      if (works) list.push(works);
-      st.groundMs += (typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) - t0;
-      return list.length === 1 ? ground : list;
+      step('ground', 1, () => {
+        canvas = document.createElement('canvas');
+        canvas.width = px;
+        canvas.height = px;
+        ctx = canvas.getContext && canvas.getContext('2d');
+        if (!ctx) return null;
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.fillStyle = OW_GROUND.base;
+        ctx.fillRect(0, 0, px, px);
+        return null;
+      });
+      // Land first, largest first, then the water cut out of it.
+      const zones = tile.zones.slice().sort((p, q) => (p.kind === 'water') - (q.kind === 'water') || q.area - p.area);
+      let batch = [];
+      let verts = 0;
+      const flush = () => {
+        if (!batch.length) return;
+        const part = batch;
+        step('paint', verts, () => {
+          if (ctx) scOpenPaintZones(ctx, tile, k, part);
+          return null;
+        });
+        batch = [];
+        verts = 0;
+      };
+      for (const z of zones) {
+        let n = z.outer.length >> 1;
+        for (const h of z.holes) n += h.length >> 1;
+        if (verts > 0 && verts + n > SC_OPEN_PAINT_BATCH) flush();
+        batch.push(z);
+        verts += n;
+      }
+      flush();
+      step('ground', 1, () => {
+        if (!ctx) return null;
+        if (!texClass) texClass = scTextureClass(sc.h && sc.h.THREE, sc.root ? scSceneOf(sc.root) : null, canvas);
+        if (!texClass) return null;
+        const tex = new texClass(canvas);
+        tex.image = canvas;
+        if (layer.atlas && typeof layer.atlas.encoding === 'number') tex.encoding = layer.atlas.encoding;
+        tex.anisotropy = 4;
+        tex.needsUpdate = true;
+        const C = sc.three.classes;
+        y = heightAt((tile.x0 + tile.x1) / 2, (tile.z0 + tile.z1) / 2);
+        const x0 = tile.x0 - ox;
+        const x1 = tile.x1 - ox;
+        const z0 = tile.z0 - oz;
+        const z1 = tile.z1 - oz;
+        const g = new C.BufferGeometry();
+        g.setAttribute('position', new C.BufferAttribute(new Float32Array([x0, y, z0, x1, y, z0, x1, y, z1, x0, y, z1]), 3));
+        g.setAttribute('normal', new C.BufferAttribute(new Float32Array([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]), 3));
+        // The canvas's first row is z0; a canvas texture is flipped (v = 1 at the top).
+        g.setAttribute('uv', new C.BufferAttribute(new Float32Array([0, 1, 1, 1, 1, 0, 0, 0]), 2));
+        g.setIndex([0, 2, 1, 0, 3, 2]);
+        g.computeBoundingSphere();
+        const m = new C.Lambert({ map: tex });
+        m.name = 'world-open-ground';
+        // The water is cut out of the ground.
+        if (wet) m.alphaTest = 0.5;
+        m.polygonOffset = true;
+        m.polygonOffsetFactor = 1;
+        m.polygonOffsetUnits = 4;
+        const mesh = new C.Mesh(g, m);
+        mesh.name = 'world-open-ground-' + tile.id;
+        mesh.receiveShadow = true;
+        st.groundTextures += 1;
+        return {
+          mesh,
+          geometry: g,
+          dispose() {
+            try {
+              m.dispose();
+              tex.dispose();
+            } catch (_e) {
+              /* disposed anyway */
+            }
+          },
+        };
+      });
+      if (wet) step('ground', 1, () => (ctx && texClass ? waterMesh(sc, tile, y, ox, oz) : null));
+      const w = tile.water;
+      if (w && (w.quays.length || w.decks.length || w.piers.length || w.portals.length)) {
+        step('works', w.quays.length / 6 + w.decks.length * 20 + w.piers.length * 8 + w.portals.length * 8, () => worksMesh(sc, layer, tile, heightAt, ox, oz));
+      }
+      return steps;
     },
 
     gapAt: () => false,
@@ -384,21 +504,26 @@ function createOpenSource(index, opts) {
  * colour, then the zones that reach into it, largest first, water last (cut
  * out: transparent).
  */
-function scOpenPaintGround(ctx, tile, px) {
-  const T = OW_LIMITS.tile;
-  const k = px / T;
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.fillStyle = OW_GROUND.base;
-  ctx.fillRect(0, 0, px, px);
-  const zones = tile.zones.slice().sort((a, b) => (a.kind === 'water') - (b.kind === 'water') || b.area - a.area);
+function scOpenPaintZones(ctx, tile, k, zones) {
   ctx.setTransform(k, 0, 0, k, -tile.x0 * k, -tile.z0 * k);
+  // Each ring clipped to the tile and a margin (WP26): a large zone (a forest,
+  // the river) has thousands of vertices, nearly all of them off the canvas.
+  // Clipping each ring by itself to a box keeps the even-odd fill inside it;
+  // the cut runs along the margin, off the canvas.
+  const m = SC_OPEN_PAINT_MARGIN;
+  const bx0 = tile.x0 - m;
+  const bz0 = tile.z0 - m;
+  const bx1 = tile.x1 + m;
+  const bz1 = tile.z1 + m;
   for (const z of zones) {
     const colour = Object.prototype.hasOwnProperty.call(OW_GROUND, z.kind) ? OW_GROUND[z.kind] : OW_GROUND.other;
     ctx.fillStyle = colour;
     // Water: cut out of the ground (the water quad lies below it).
     ctx.globalCompositeOperation = z.kind === 'water' ? 'destination-out' : 'source-over';
     ctx.beginPath();
-    for (const ring of [z.outer].concat(z.holes)) {
+    for (const full of [z.outer].concat(z.holes)) {
+      const ring = scOpenClipRing(full, bx0, bz0, bx1, bz1);
+      if (ring.length < 6) continue;
       for (let i = 0; i + 1 < ring.length; i += 2) {
         if (i === 0) ctx.moveTo(ring[0], ring[1]);
         else ctx.lineTo(ring[i], ring[i + 1]);
@@ -409,4 +534,48 @@ function scOpenPaintGround(ctx, tile, px) {
   }
   ctx.globalCompositeOperation = 'source-over';
   ctx.setTransform(1, 0, 0, 1, 0, 0);
+}
+
+/**
+ * Ring [x, z, ...] clipped to the box (x0, z0)-(x1, z1) (Sutherland-Hodgman,
+ * one edge of the box at a time); a ring wholly inside comes back as it is.
+ */
+function scOpenClipRing(ring, x0, z0, x1, z1) {
+  let inside = true;
+  for (let i = 0; i + 1 < ring.length; i += 2) {
+    if (ring[i] < x0 || ring[i] > x1 || ring[i + 1] < z0 || ring[i + 1] > z1) {
+      inside = false;
+      break;
+    }
+  }
+  if (inside) return ring;
+  let pts = ring;
+  // Each edge: keep the side where f(x, z) >= 0.
+  const edges = [
+    (x) => x - x0,
+    (x) => x1 - x,
+    (x, z) => z - z0,
+    (x, z) => z1 - z,
+  ];
+  for (const f of edges) {
+    const n = pts.length >> 1;
+    if (n < 3) return [];
+    const out = [];
+    for (let i = 0; i < n; i++) {
+      const j = i + 1 === n ? 0 : i + 1;
+      const ax = pts[2 * i];
+      const az = pts[2 * i + 1];
+      const bx = pts[2 * j];
+      const bz = pts[2 * j + 1];
+      const fa = f(ax, az);
+      const fb = f(bx, bz);
+      if (fa >= 0) out.push(ax, az);
+      if ((fa >= 0) !== (fb >= 0)) {
+        const t = fa / (fa - fb);
+        out.push(ax + (bx - ax) * t, az + (bz - az) * t);
+      }
+    }
+    pts = out;
+  }
+  return pts;
 }
