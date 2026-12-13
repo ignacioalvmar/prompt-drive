@@ -92,7 +92,7 @@ test('thresholds: ambiguous band, not_found with suggestions', () => {
   assert.ok(s.suggestions.every((x) => x.score >= 0.4 && x.score < 0.6));
 });
 
-test('tie-break orders but never turns ambiguous into ok (POIs by distance)', () => {
+test('a small distance lead orders but does not turn ambiguous into ok (POIs)', () => {
   const dist = { n_10: 900, n_50: 200, n_90: 50 };
   const ctx = { distanceTo: (p) => dist[p.location.road_node_id], now: { day: 'Sa', minutes: 600 } };
   const res = r.searchPoi({ category: 'fuel' }, ctx);
@@ -142,4 +142,37 @@ test('determinism: same query, same pack -> identical results', () => {
   const a = queries.map((q) => JSON.stringify(createResolver(pack).searchContacts({ query: q })));
   const b = queries.map((q) => JSON.stringify(createResolver(JSON.parse(JSON.stringify(pack))).searchContacts({ query: q })));
   assert.deepEqual(a, b);
+});
+
+test('search_poi near_vehicle has no default radius (resolver 2.0)', () => {
+  const dist = { n_10: 900, n_50: 200, n_90: 50 };
+  const far = { distanceTo: (p) => dist[p.location.road_node_id] * 100, now: { day: 'Sa', minutes: 600 } };
+  // 20 km and 90 km away: still found; 90 km is clearly farther, so the nearer wins.
+  const all = r.searchPoi({ category: 'fuel' }, far);
+  assert.deepEqual([all.status, all.total_matches], ['ok', 2]);
+  assert.deepEqual(all.candidates.map((c) => [c.id, c.distance_m]), [['p_0106', 20000]]);
+  const named = r.searchPoi({ query: r.poiEntry('p_0105').display_name }, far);
+  assert.equal(named.status, 'ok');
+  assert.equal(named.candidates[0].id, 'p_0105');
+  // An explicit radius still narrows.
+  assert.equal(r.searchPoi({ category: 'fuel', radius_m: 3000 }, far).status, 'not_found');
+  // near_destination keeps its 3000 m default.
+  const dest = { routeActive: true, destinationDistance: () => 3500 };
+  assert.equal(r.searchPoi({ category: 'fuel', scope: 'near_destination' }, dest).status, 'not_found');
+  assert.equal(r.searchPoi({ category: 'fuel', scope: 'near_destination', radius_m: 4000 }, dest).status, 'ambiguous');
+});
+
+test('search_poi: a clearly nearer POI wins an ambiguous match (resolver 2.0)', () => {
+  const at = (d) => ({ distanceTo: (p) => d[p.location.road_node_id], now: { day: 'Sa', minutes: 600 } });
+  // 300 m vs 2500 m: 2x as far and >= 1000 m farther -> ok, nearest only.
+  const clear = r.searchPoi({ category: 'fuel' }, at({ n_50: 300, n_10: 2500 }));
+  assert.deepEqual([clear.status, clear.candidates.map((c) => c.id), clear.total_matches], ['ok', ['p_0106'], 2]);
+  // 1500 m vs 2700 m: not twice as far -> still ambiguous, nearest first.
+  const close = r.searchPoi({ category: 'fuel' }, at({ n_50: 1500, n_10: 2700 }));
+  assert.deepEqual([close.status, close.candidates.map((c) => c.id)], ['ambiguous', ['p_0106', 'p_0105']]);
+  // 200 m vs 900 m: 4.5x but only 700 m farther -> ambiguous.
+  assert.equal(r.searchPoi({ category: 'fuel' }, at({ n_50: 200, n_10: 900 })).status, 'ambiguous');
+  // Unknown distance (no vehicle context): never settles.
+  assert.equal(r.searchPoi({ category: 'fuel' }, {}).status, 'ambiguous');
+  assert.equal(r.searchPoi({ category: 'fuel' }, at({ n_50: 300 })).status, 'ambiguous');
 });

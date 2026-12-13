@@ -5,14 +5,15 @@
  * pharmacy cross, …). Brand names appear only as text, never as logos.
  * Locked and procedural POIs render the same way.
  *
- * Signs exist for every POI within the default search radius (3 km of network
- * distance, ahead or behind), so whatever search_poi returns near the vehicle
- * is also standing in the world; farther ones are built/disposed lazily.
+ * Signs exist for every POI within 3 km of network distance (ahead or behind),
+ * so whatever search_poi returns within that range is also standing in the
+ * world; farther ones (search_poi now searches the whole map) are
+ * built/disposed lazily as the vehicle approaches.
  */
 
 import { RoadGraph } from './RoadGraph.js';
 
-const SIGN_RANGE_M = 3000; // = default search_poi radius (THRESHOLDS.defaultRadiusM)
+const SIGN_RANGE_M = 3000;
 const SIGN_UPDATE_MS = 400;
 const SIGN_W = 4.2;
 const SIGN_H = 2.1;

@@ -25,7 +25,10 @@ const PACKAGE_VERSION = '1.0.0';
 const SCHEMA_VERSION = '1.0';
 const TOOLS_VERSION = 'vehicle-tools/1.0';
 const SUPPORTED_TOOLS_VERSIONS = ['vehicle-tools/1.0'];
-const RESOLVER_VERSION = '1.0.0';
+// 2.0.0: near_vehicle search_poi has no default radius (the whole map unless
+// radius_m is given; 1.0.0 filtered to 3000 m), and a clearly nearer POI wins
+// an otherwise ambiguous match (nearerWins*; 1.0.0 never broke ties into ok).
+const RESOLVER_VERSION = '2.0.0';
 
 const THRESHOLDS = Object.freeze({
   accept: 0.6, // entries below are not candidates
@@ -33,7 +36,9 @@ const THRESHOLDS = Object.freeze({
   suggestion: 0.4, // near misses returned with not_found
   maxSuggestions: 3,
   alongRouteM: 300, // along_route corridor, network metres
-  defaultRadiusM: 3000,
+  nearDestinationM: 3000, // near_destination default radius; near_vehicle has none
+  nearerWinsRatio: 2, // POI ambiguity: the nearest wins if every rival is >= 2x as far
+  nearerWinsMinGapM: 1000, // ...and >= 1000 m farther (network metres)
   defaultLimit: 5,
   maxLimit: 10,
   maxBrowseLimit: 50, // HMI-only empty-query paging
@@ -773,7 +778,11 @@ function bestScore(q, fields) {
 
 // ---------------------------------------------------------------- status
 
-function finishLookup(scored, limit, compare) {
+/**
+ * `collapse(band)` may settle an ambiguous band on its first entry (POIs: a
+ * clearly nearer place). Without it, ordering never turns ambiguous into ok.
+ */
+function finishLookup(scored, limit, compare, collapse) {
   scored.sort(compare);
   const accepted = scored.filter((c) => c.score >= THRESHOLDS.accept);
   if (!accepted.length) {
@@ -789,6 +798,7 @@ function finishLookup(scored, limit, compare) {
   let band;
   if (accepted.length === 1 || round4(top.score - accepted[1].score) >= THRESHOLDS.ambiguityGap) band = [top];
   else band = accepted.filter((c) => round4(top.score - c.score) < THRESHOLDS.ambiguityGap);
+  if (band.length > 1 && collapse && collapse(band)) band = [band[0]];
   return {
     status: band.length > 1 ? 'ambiguous' : 'ok',
     candidates: band.slice(0, limit).map((c) => Object.assign({}, c.summary, { score: c.score, matched_on: c.matched_on })),
@@ -1052,8 +1062,12 @@ function createResolver(pack, options) {
     const scope = a.scope || 'near_vehicle';
     if (['near_vehicle', 'along_route', 'near_destination'].indexOf(scope) === -1) return invalid('Unknown scope: ' + scope);
     if ((scope === 'along_route' || scope === 'near_destination') && !c.routeActive) return invalid('No route active');
-    const radius = a.radius_m == null ? THRESHOLDS.defaultRadiusM : Number(a.radius_m);
-    if (!isFinite(radius) || radius <= 0) return invalid('radius_m must be a positive number');
+    // near_vehicle has no default radius: a pack is one map, and a place the
+    // driver names must be found wherever it is on it (nearest first).
+    // radius_m narrows on request; near_destination keeps a default.
+    const radius = a.radius_m != null ? Number(a.radius_m)
+      : scope === 'near_destination' ? THRESHOLDS.nearDestinationM : null;
+    if (radius != null && (!isFinite(radius) || radius <= 0)) return invalid('radius_m must be a positive number');
 
     const summaries = new Map();
     const sum = (rec) => {
@@ -1065,13 +1079,13 @@ function createResolver(pack, options) {
       if (category && p.category !== category && (p.subcategories || []).indexOf(category) === -1) return false;
       if (scope === 'near_vehicle') {
         const d = sum(rec).distance_m;
-        if (d != null && d > radius) return false;
+        if (radius != null && d != null && d > radius) return false;
       } else if (scope === 'along_route') {
         const d = c.routeCorridorDistance ? c.routeCorridorDistance(p) : null;
         if (d == null || d > THRESHOLDS.alongRouteM) return false;
       } else if (scope === 'near_destination') {
         const d = c.destinationDistance ? c.destinationDistance(p) : null;
-        if (d == null || d > radius) return false;
+        if (d == null || (radius != null && d > radius)) return false;
       }
       if (a.open_now && sum(rec).open_now !== true) return false;
       return true;
@@ -1099,7 +1113,24 @@ function createResolver(pack, options) {
       if (!q && category) s = { score: SCORES.category, matched_on: 'category' };
       if (s) scored.push({ score: s.score, matched_on: s.matched_on, summary: sum(rec), id: p.id });
     }
-    return finishLookup(scored, limit, order);
+    return finishLookup(scored, limit, order, nearerWins);
+  }
+
+  /**
+   * An ambiguous POI match settles on the nearest candidate when it is the
+   * best-scored one and every rival is both nearerWinsRatio times as far and
+   * nearerWinsMinGapM farther. Unknown distances (no vehicle context, e.g. the
+   * labeler and pack validation) never settle anything.
+   */
+  function nearerWins(band) {
+    const first = band[0];
+    const d1 = first.summary.distance_m;
+    if (d1 == null) return false;
+    return band.slice(1).every((c) => {
+      const d = c.summary.distance_m;
+      return c.score <= first.score && d != null
+        && d >= d1 * THRESHOLDS.nearerWinsRatio && d - d1 >= THRESHOLDS.nearerWinsMinGapM;
+    });
   }
 
   function getPoi(id, ctx) {
@@ -1288,7 +1319,7 @@ const TOOL_SCHEMAS = [
           enum: ['near_vehicle', 'along_route', 'near_destination'],
           description: 'Where to search (default near_vehicle). along_route and near_destination need an active route.',
         },
-        radius_m: { type: 'number', exclusiveMinimum: 0, description: 'Search radius in meters along the road network (default 3000).' },
+        radius_m: { type: 'number', exclusiveMinimum: 0, description: 'Only places within this many meters along the road network. Omit it to search the whole map, nearest first (near_destination defaults to 3000).' },
         open_now: { type: 'boolean', description: 'Only places that are open now.' },
         limit: { type: 'integer', minimum: 1, maximum: THRESHOLDS.maxLimit, description: 'Maximum candidates to return (default 5, max 10).' },
       },
@@ -3944,14 +3975,15 @@ __def("src/content/PoiSigns.js", function (__exports, __req) {
  * pharmacy cross, …). Brand names appear only as text, never as logos.
  * Locked and procedural POIs render the same way.
  *
- * Signs exist for every POI within the default search radius (3 km of network
- * distance, ahead or behind), so whatever search_poi returns near the vehicle
- * is also standing in the world; farther ones are built/disposed lazily.
+ * Signs exist for every POI within 3 km of network distance (ahead or behind),
+ * so whatever search_poi returns within that range is also standing in the
+ * world; farther ones (search_poi now searches the whole map) are
+ * built/disposed lazily as the vehicle approaches.
  */
 
 const { RoadGraph } = __req("src/content/RoadGraph.js");
 
-const SIGN_RANGE_M = 3000; // = default search_poi radius (THRESHOLDS.defaultRadiusM)
+const SIGN_RANGE_M = 3000;
 const SIGN_UPDATE_MS = 400;
 const SIGN_W = 4.2;
 const SIGN_H = 2.1;
