@@ -142,7 +142,7 @@ export const TOOL_SCHEMAS = [
           enum: ['near_vehicle', 'along_route', 'near_destination'],
           description: 'Where to search (default near_vehicle). along_route and near_destination need an active route.',
         },
-        radius_m: { type: 'number', exclusiveMinimum: 0, description: 'Search radius in meters along the road network (default 3000).' },
+        radius_m: { type: 'number', exclusiveMinimum: 0, description: 'Only places within this many meters along the road network. Omit it to search the whole map, nearest first (near_destination defaults to 3000).' },
         open_now: { type: 'boolean', description: 'Only places that are open now.' },
         limit: { type: 'integer', minimum: 1, maximum: THRESHOLDS.maxLimit, description: 'Maximum candidates to return (default 5, max 10).' },
       },

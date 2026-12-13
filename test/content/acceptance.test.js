@@ -229,7 +229,7 @@ test('5. world consistency: every POI search_poi returns has a sign at its posit
     sim.setVehicle(i, 0);
     sim.tick();
     for (const cat of ['fuel', 'pharmacy', 'cafe', 'restaurant', 'parking', 'atm']) {
-      const r = VC.call('search_poi', { category: cat }, { source: 'agent' }); // default 3 km radius
+      const r = VC.call('search_poi', { category: cat, radius_m: 3000 }, { source: 'agent' }); // sign range
       for (const c of r.candidates) {
         const signs = VC.signs.state();
         const sign = signs.find((s) => s.poi_id === c.id);

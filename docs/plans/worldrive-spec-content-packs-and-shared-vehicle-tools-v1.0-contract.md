@@ -263,7 +263,7 @@ Category synonyms ("gasolinera", "bomba", "Tankstelle", "gas station" for `fuel`
 
 ### Tie-breaking and order
 
-Candidates are ordered by score, then by a domain rule, then by `id`. Domain rules: contacts prefer `favorite`; POIs prefer shorter distance and `open_now`; media prefers the requested `types` order. The tie-break never turns an ambiguous result into `ok`; it only orders the list.
+Candidates are ordered by score, then by a domain rule, then by `id`. Domain rules: contacts prefer `favorite`; POIs prefer shorter distance and `open_now`; media prefers the requested `types` order. The tie-break never turns an ambiguous result into `ok`; it only orders the list. *Resolver 2.0.0 exception (POIs only):* an ambiguous POI match settles on `ok` with the nearest candidate alone when that candidate has the top score and every other candidate in the band is at least twice as far **and** at least 1000 m farther (network distance). Without a known distance for every candidate (no vehicle context, as in the labeler and pack validation) nothing settles. Resolver 2.0.0 also drops the 3000 m default radius of `near_vehicle`.
 
 ### Language
 
