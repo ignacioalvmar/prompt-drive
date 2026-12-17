@@ -135,7 +135,7 @@
       <div>
         <h1>Prompt Drive — API Test Console</h1>
         <p class="sub">Configuration &amp; telemetry only — drives a running sim over a <b>BroadcastChannel</b>.
-          Run the simulation at <a href="/" target="_blank">localhost:3000</a>.</p>
+          Run the simulation at <a href="/" target="_blank" class="sim-host">localhost:3000</a>.</p>
       </div>
       <div class="headright">
         <span class="badge waiting" id="badge">waiting for sim…</span>
@@ -356,7 +356,7 @@
     <!-- ============ DYNAMIC ============ -->
     <div class="tab-panel" id="tab-dynamic">
       <div class="gate full">⚠ Dynamic controls require a <b>live running simulation</b>. Open the sim
-        (<a href="/" target="_blank" style="color:inherit">localhost:3000</a> or “Open simulation”) and start it — the
+        (<a href="/" target="_blank" style="color:inherit" class="sim-host">localhost:3000</a> or “Open simulation”) and start it — the
         badge turns green when the live feed is flowing.</div>
 
       <div class="group">
@@ -798,6 +798,8 @@
 </div>
 
 <script>
+// The simulation links point at this page's own server ("/"): name that host.
+document.querySelectorAll('a.sim-host').forEach((a) => { if (location.host) a.textContent = location.host; });
 (function () {
   const NS = 'promptdrive';
   const badge = document.getElementById('badge');
