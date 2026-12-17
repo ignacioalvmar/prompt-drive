@@ -26,13 +26,32 @@ const FieldType = {
 
 // Topography + scene enums taken verbatim from the engine (deobfuscated.js:13041,
 // :13057). Skins/weathers are per-scene and discovered at runtime from the
-// engine's sceneMeta, so they are not hard-coded here.
-const SCENES = ['Hills', 'Planet'];
+// engine's sceneMeta, so they are not hard-coded here. The engine also has an
+// Off-world scene ('Planet'), but its assets are not shipped in static/media/
+// and loading it hangs, so it is not offered (scripts/build-main.js).
+const SCENES = ['Hills'];
 const TOPOGRAPHIES = ['straight', 'casual', 'easy', 'normal', 'hard'];
 const DRIVE_MODES = ['AWD', 'FWD', 'RWD'];
 const INPUT_MODES = ['keyboard', 'mouse', 'gamepad'];
 const VEHICLES = ['Roadster', 'Truck', 'Shuttle'];
 const DAY_NIGHT_SECONDS = [0, 180, 480, 900]; // qs (deobfuscated.js, day-night cycle)
+// World kinds (src/world/registry.js WORLD_KINDS). Which of them this build can
+// load is WorldRoads' answer, not the schema's: see PromptDrive.world.list().
+const WORLD_KIND_VALUES = ['rural', 'highway', 'suburban', 'urban', 'journey', 'test'];
+// Traffic hands (registry.js WORLD_HANDS): 'right' needs a guided world.
+const WORLD_HAND_VALUES = ['left', 'right'];
+
+/**
+ * The engine refuses a seed that is empty or holds "?" or a space
+ * (deobfuscated.js Ue) and then keeps the old one; whitespace of any kind is
+ * refused here too, since a seed travels in ?seed=.
+ */
+function seedProblem(seed) {
+  if (seed.length === 0) return 'a seed must not be empty';
+  if (seed.indexOf('?') >= 0) return 'a seed must not contain "?"';
+  if (/\s/.test(seed)) return 'a seed must not contain spaces';
+  return null;
+}
 
 // --- Season / Time of day / Weather (prompt-drive-weather-season) -------------
 // The engine models scene atmosphere as skin (season) × weatherIndex (a flat
@@ -72,7 +91,7 @@ function decodeWeatherIndex(weatherIndex) {
  */
 const FIELDS = [
   // --- world & scene (3.1) ---
-  { path: 'scene.seed', type: FieldType.String, cls: 'static', desc: 'Procedural generation seed; change reloads.' },
+  { path: 'scene.seed', type: FieldType.String, cls: 'static', desc: 'Procedural generation seed; change reloads. Must not be empty or contain "?" or whitespace.' },
   { path: 'scene.startNode', type: FieldType.Integer, cls: 'static', min: 0, desc: 'Where along the route the drive begins.' },
   { path: 'scene.sceneName', type: FieldType.Enum, cls: 'static', values: SCENES, desc: 'Whole-world swap, baked at generation.' },
   { path: 'scene.topography', type: FieldType.Enum, cls: 'static', values: TOPOGRAPHIES, desc: 'Height/road-width profile, baked into terrain.' },
@@ -86,6 +105,15 @@ const FIELDS = [
   { path: 'scene.weatherIndex', type: FieldType.Integer, cls: 'both', min: 0, desc: 'Raw index into the active skin\'s weather list (advanced); prefer scene.timeOfDay + scene.weather. On Hills this is timeIdx*4 + weatherIdx.' },
   { path: 'scene.dayNightCycle', type: FieldType.Enum, cls: 'both', values: [0, 1, 2, 3], labels: DAY_NIGHT_SECONDS.map((s) => (s ? s + 's' : 'off')), desc: 'Day-night cycle length index (auto-advances time of day when on).' },
   { path: 'scene.antialias', type: FieldType.Boolean, cls: 'static', desc: 'Renderer init flag.' },
+
+  // --- world (worlds-plan.md §4.4) — delegated to window.WorldRoads ---
+  // The world.* keys given in one config.set call describe one world and
+  // replace any world staged before; they are checked together at stage time.
+  { path: 'world.kind', type: FieldType.Enum, cls: 'static', values: WORLD_KIND_VALUES, desc: 'Kind of world: rural (native road), highway, suburban, urban, journey (give world.journey) or test (give world.test). See world.list() for what this build can load.' },
+  { path: 'world.journey', type: FieldType.String, cls: 'static', desc: 'Journey legs (implies world.kind "journey"): one road through several scenes, "<kind>[:<level>]@<length>>...><kind>" with kinds rural, country, highway, suburban and urban and an optional road complexity per leg (straight, casual, easy, normal or hard; else the scene one), e.g. "rural@3km>suburban:hard@2km>urban@1km>highway". Lengths in km or m (shortest per kind in world.list().journey.minLength); the last leg has none (endless). Change the legs ahead while driving with world.journeyEdit(). A bad spec answers bad_spec.' },
+  { path: 'world.test', type: FieldType.String, cls: 'static', desc: 'Built-in test table (implies world.kind "test"); see world.list().tests.' },
+  { path: 'world.hand', type: FieldType.Enum, cls: 'static', values: WORLD_HAND_VALUES, desc: 'Traffic hand: left (default; the rural road is always left-hand traffic) or right (right-hand traffic: a highway, suburban, urban, journey or test world). Ego, traffic, markings and metrics mirror.' },
+  { path: 'world.spec', type: FieldType.String, cls: 'static', desc: 'Whole world as a spec string: rural, highway, suburban, urban, journey:<legs>, test:<name> or test:seg:<count>x<steer>,...[;lanes:...][;deco:...]; any but rural may end in ;hand:right. Give it alone.' },
 
   // --- lanes (3.1) — delegated to window.LaneRoads, live changes clamped ±1 ---
   { path: 'lanes', type: FieldType.Object, cls: 'both', desc: 'Lane layout { forward 1-5, backward 0-5, width 2.4-3.75|null }. Live changes clamp to ±1/direction.' },
@@ -181,8 +209,15 @@ function validateField(path, value) {
     case FieldType.Boolean:
       return { ok: true, value: !!value };
 
-    case FieldType.String:
-      return { ok: true, value: String(value) };
+    case FieldType.String: {
+      if (value == null || typeof value === 'object') return { ok: false, error: 'bad_value', path };
+      const s = String(value);
+      if (path === 'scene.seed') {
+        const problem = seedProblem(s);
+        if (problem) return { ok: false, error: 'bad_value', path, message: problem };
+      }
+      return { ok: true, value: s };
+    }
 
     case FieldType.Integer:
     case FieldType.Float: {

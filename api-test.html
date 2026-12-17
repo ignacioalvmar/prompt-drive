@@ -97,6 +97,35 @@
   pre.out { background: #0a0c10; border: 1px solid var(--line); border-radius: 8px; padding: 8px; font: 11px var(--mono);
     max-height: 200px; overflow: auto; margin: 8px 0 0; white-space: pre-wrap; }
   .checkcol label { display: flex; gap: 8px; align-items: center; color: var(--txt); font-size: 13px; margin: 5px 0; }
+  /* journey leg editor and live panel */
+  .jy-leg { display: grid; grid-template-columns: 18px 1fr 1fr; gap: 4px 6px; align-items: center; margin: 8px 0; padding-bottom: 6px; border-bottom: 1px dashed var(--line); }
+  .jy-leg .len { grid-column: 2; }
+  .jy-leg .tools { grid-column: 3; justify-content: flex-end; }
+  #jy-group { grid-column: span 2; }
+  #jy-group .jy-legs2 { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 0 14px; }
+  .jy-leg .n { color: var(--dim); font: 11px var(--mono); text-align: right; }
+  .jy-leg .len { display: flex; align-items: center; gap: 4px; }
+  .jy-leg .len span { color: var(--dim); font-size: 11px; }
+  .jy-leg .len .endless { color: var(--dim); font-size: 12px; padding: 5px 0; }
+  .jy-leg .tools { display: flex; gap: 3px; }
+  .jy-leg .tools button { padding: 3px 7px; font-size: 11px; background: #2b313d; color: var(--txt); }
+  .jy-leg .min { grid-column: 2 / -1; color: var(--dim); font-size: 10.5px; margin-top: -3px; }
+  .jy-leg.bad input, .jy-leg.bad select { border-color: var(--err); }
+  .jy-leg.bad .min { color: var(--err); }
+  .jy-err { color: var(--err); font-size: 11px; margin: 4px 0 0; }
+  .jy-head { display: grid; grid-template-columns: 18px 1fr 1fr; gap: 6px; color: var(--dim); font-size: 10.5px; text-transform: uppercase; letter-spacing: .4px; }
+  .jy-cur { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  .jy-cur b { font-size: 15px; }
+  .jy-cur .m { font: 12px var(--mono); color: var(--dim); }
+  .jy-bar { height: 6px; background: #11141a; border: 1px solid var(--line); border-radius: 4px; margin: 6px 0 8px; overflow: hidden; }
+  .jy-bar i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .5s; }
+  .jy-strip { display: flex; gap: 4px; flex-wrap: wrap; margin: 4px 0; }
+  .jy-strip span { font: 11px var(--mono); padding: 3px 7px; border-radius: 5px; border: 1px solid var(--line); background: #11141a; color: var(--dim); }
+  .jy-strip span.past { opacity: .45; }
+  .jy-strip span.cur { border-color: var(--accent); color: var(--accent); }
+  .jy-strip span.fixed::before { content: '🔒 '; }
+  .jy-strip span.open { color: var(--txt); }
+  #jy-group h4 { margin: 12px 0 2px; font-size: 11px; text-transform: uppercase; letter-spacing: .4px; color: var(--dim); }
 </style>
 </head>
 <body>
@@ -129,17 +158,80 @@
     <!-- ============ STATIC ============ -->
     <div class="tab-panel active" id="tab-static">
       <div class="group">
-        <h3>World &amp; launch</h3>
+        <h3>Map &amp; scene</h3>
+        <div class="body">
+          <div class="row"><label>Seed</label>
+            <div class="setrow"><input type="text" id="s-seed" placeholder="blank = keep" spellcheck="false" />
+              <button id="s-seed-rand" class="sec" type="button" title="Fill in a new random seed">random</button></div></div>
+          <div class="row"><label>Start node</label><input type="number" id="s-node" min="0" placeholder="0" /></div>
+          <div class="row"><label>Road complexity</label>
+            <select id="s-topo"><option value="">(keep)</option><option>straight</option><option>casual</option><option>easy</option><option>normal</option><option>hard</option></select></div>
+          <div class="row"><label>Scene</label>
+            <select id="s-world">
+              <option value="">(keep)</option>
+              <option value="rural">Rural (endless, from the seed)</option>
+              <option value="highway">Highway (endless, from the seed)</option>
+              <option value="suburban">Suburban (endless, from the seed)</option>
+              <option value="urban">Urban (endless, from the seed)</option>
+              <option value="journey">Journey (legs…)</option>
+            </select></div>
+          <div id="s-journey-row" style="display:none">
+            <div class="jy-head"><span></span><span>Scene</span><span>Road complexity</span></div>
+            <div id="s-journey-legs"></div>
+            <div class="btnrow"><button type="button" class="sec" id="s-journey-add">+ Add leg</button></div>
+            <p class="jy-err" id="s-journey-err"></p>
+          </div>
+          <div class="row" id="s-world-spec-row" style="display:none"><label id="s-world-spec-label">Spec</label>
+            <input type="text" id="s-world-spec" spellcheck="false" /></div>
+          <div class="row" id="s-world-hand-row" style="display:none"><label>Traffic</label>
+            <select id="s-world-hand"><option value="left">Left-hand (default)</option><option value="right">Right-hand</option></select></div>
+          <div class="btnrow">
+            <button data-call="loadMap" class="go">Load map now</button>
+            <button data-call="recover" class="danger" title="Rural scene, normal road, a new random seed, start node 0">Recover</button>
+            <button data-call="worldInfo" class="sec">Scene info</button>
+            <button data-call="worldPos" class="sec">Position</button>
+          </div>
+          <p class="hint" id="s-world-now">Current scene: unknown until a sim answers.</p>
+          <p class="hint"><b>Load map now</b> applies only the fields above (seed, start node, road complexity, scene)
+            and reloads the sim. <b>Recover</b> restarts a sim stuck on “Critical Error” or a bad seed. Both work while the
+            engine is not running, as long as the sim page answers. For highway, suburban and urban scenes road complexity changes only the hills (flat to steep); the seed shapes their terrain and lays out the road.</p>
+          <pre class="out" id="world-out" style="display:none"></pre>
+        </div>
+      </div>
+
+      <div class="group" id="jy-group">
+        <h3>Journey (live)</h3>
+        <div class="body">
+          <p class="hint" id="jy-off">Not driving a journey. Set Scene to <b>Journey</b> in Map &amp; scene, add legs and <b>Load map now</b>.</p>
+          <div id="jy-on" style="display:none">
+            <div class="jy-cur"><span><span class="m" id="jy-cur-n"></span> <b id="jy-cur-name"></b></span><span class="m" id="jy-cur-len"></span></div>
+            <div class="jy-bar"><i id="jy-bar"></i></div>
+            <div class="m" id="jy-cur-left" style="font:12px var(--mono);color:var(--dim)"></div>
+            <div class="jy-strip" id="jy-strip"></div>
+            <h4>Change the road ahead</h4>
+            <p class="hint" id="jy-editable"></p>
+            <div class="row" id="jy-len-row"><label id="jy-len-label">Length</label>
+              <div class="setrow"><input type="number" id="jy-len" step="0.1" min="0" /><span style="align-self:center;color:var(--dim);font-size:12px">km</span></div></div>
+            <p class="hint" id="jy-len-hint" style="margin-top:0"></p>
+            <div class="jy-head"><span></span><span>Scene</span><span>Road complexity</span></div>
+            <div id="jy-edit-legs" class="jy-legs2"></div>
+            <div class="btnrow">
+              <button type="button" class="sec" id="jy-add">+ Add leg</button>
+              <button type="button" class="go" id="jy-apply">Apply to the road ahead</button>
+              <button type="button" class="sec" id="jy-reset">Reset to the plan</button>
+            </div>
+            <p class="jy-err" id="jy-err"></p>
+            <p class="hint" id="jy-msg"></p>
+          </div>
+        </div>
+      </div>
+
+      <div class="group">
+        <h3>Launch</h3>
         <div class="body">
           <div class="row"><label>Auto-start</label>
             <label style="display:flex;gap:8px;align-items:center;color:var(--txt)">
               <input type="checkbox" id="autostart" /> Bypass the “begin” splash on load</label></div>
-          <div class="row"><label>Seed</label><input type="text" id="s-seed" placeholder="blank = keep / random" /></div>
-          <div class="row"><label>Start node</label><input type="number" id="s-node" min="0" placeholder="0" /></div>
-          <div class="row"><label>Scene</label>
-            <select id="s-scene"><option value="">(keep)</option><option>Hills</option><option>Planet</option></select></div>
-          <div class="row"><label>Topography</label>
-            <select id="s-topo"><option value="">(keep)</option><option>straight</option><option>casual</option><option>easy</option><option>normal</option><option>hard</option></select></div>
           <div class="row"><label>Vehicle</label>
             <select id="s-veh"><option value="">(keep)</option><option>Roadster</option><option>Truck</option><option>Shuttle</option></select></div>
           <div class="row"><label>Antialias</label>
@@ -179,8 +271,8 @@
           <div class="row"><label>Season</label><select id="s-season"><option value="">(keep)</option></select></div>
           <div class="row"><label>Time of day</label><select id="s-time"><option value="">(keep)</option></select></div>
           <div class="row"><label>Weather</label><select id="s-weather"><option value="">(keep)</option></select></div>
-          <p class="hint">Three independent axes. Time of day and weather apply to the <b>Hills</b> scene only;
-            Planet takes a season (raw skin) alone.</p>
+          <p class="hint">Three independent axes, applied to the <b>Hills</b> scene (the only scene offered: the
+            Off-world scene's assets are not shipped).</p>
         </div>
       </div>
 
@@ -714,6 +806,12 @@
   let msgId = 1;
   const pending = new Map();
   let connected = false;
+  // The sim page answers ops although its engine may not run (still loading,
+  // or stuck on "Critical Error"): static config and map loading still work.
+  let reachable = false;
+  // The sim's engine stopped on its "Critical Error" screen (simError event or
+  // health()); the page still answers, so Recover / Load map now work.
+  let simError = null;
   let lastTickAt = 0;
   let live = false;
 
@@ -735,21 +833,28 @@
   };
 
   function handleEvent(event, payload) {
-    if (event === 'tick') { lastTickAt = Date.now(); renderTelem(payload); setLive(true); return; }
+    if (event === 'tick') { if (simError) return; lastTickAt = Date.now(); renderTelem(payload); setLive(true); return; }
     if (event === 'ready' && !connected) waitForReady();
     if (event === 'pushToTalk') renderPtt(payload);
     if (event === 'agentState') renderAgent(payload);
     if (event === 'contentLogBatch' && document.getElementById('ct-ack').checked) op('content.log.ack', payload.batch_id);
     if (event === 'wheelCalibrated' || event === 'wheelBinding' || event === 'wheelConnected' || event === 'wheelDisconnected') renderWheel();
-    const cls = event === 'applied' || event === 'ended' ? 'applied' : (payload && payload.ok === false ? 'err' : '');
+    if (event === 'worldReady') { renderWorldNow(payload); jyPoll(true); }
+    if (event === 'worldLeg' || event === 'worldJourneyEdit') jyEvent(event, payload);
+    if (event === 'simError') { simError = payload || {}; setLive(false); setBadge(); }
+    const cls = event === 'applied' || event === 'ended' || event === 'worldReady' ? 'applied'
+      : (event === 'worldError' || event === 'simError' || (payload && payload.ok === false) ? 'err' : '');
     log(event, payload, cls);
   }
 
   // --- connection / live-feed state ------------------------------------------
   function setBadge() {
     document.body.classList.toggle('is-connected', connected);
+    if (simError) { badge.textContent = 'sim error: use Recover'; badge.className = 'badge waiting'; badge.style.color = 'var(--err)'; badge.style.borderColor = 'var(--err)'; return; }
+    badge.style.color = ''; badge.style.borderColor = '';
     if (live) { badge.textContent = 'live feed ✓'; badge.className = 'badge live'; }
     else if (connected) { badge.textContent = 'connected (paused)'; badge.className = 'badge ready'; }
+    else if (reachable) { badge.textContent = 'sim answers, engine not running'; badge.className = 'badge waiting'; }
     else { badge.textContent = 'waiting for sim…'; badge.className = 'badge waiting'; }
   }
   function setLive(v) {
@@ -760,18 +865,41 @@
     if (live) log('live feed', { source: 'tick stream' }, 'applied');
   }
   setInterval(() => { if (live && Date.now() - lastTickAt > 1800) setLive(false); }, 600);
+  // Without a live feed, check now and then that the engine still answers: a
+  // sim reloaded elsewhere may come back stuck (engine never attaches).
+  let probing = false;
+  setInterval(async () => {
+    if (!connected || live || polling || probing || simError) return;
+    probing = true;
+    const h = await op('health');
+    probing = false;
+    if (!connected || live || simError) return;
+    if (h && h.ok && h.value && h.value.engine === 'error') {
+      simError = h.value.error || {}; setBadge(); log('simError', simError, 'err');
+    } else if (!(h && h.ok && h.value && h.value.attached)) {
+      log('engine lost', h, 'err');
+      waitForReady();
+    }
+  }, 3000);
 
   // Poll for a running sim; reconnects automatically when one appears/reloads.
   let polling = false;
   async function waitForReady() {
     if (polling) return;
     polling = true;
-    connected = false; setLive(false); setBadge();
+    connected = false; reachable = false; simError = null; setLive(false); setBadge();
     while (!connected) {
       const r = await op('get');
       if (r && r.ok !== false && r.scene) {
-        connected = true; setBadge(); log('connected', { transport: 'BroadcastChannel' }, 'applied'); populateLive();
+        connected = true; reachable = true; setBadge(); log('connected', { transport: 'BroadcastChannel' }, 'applied'); populateLive(); populateWorld();
+        // A sim already on its error screen keeps answering get().
+        const h = await op('health');
+        if (h && h.ok && h.value && h.value.engine === 'error') { simError = h.value.error || {}; setLive(false); setBadge(); log('simError', simError, 'err'); }
       } else {
+        // An exception ("engine not ready") is an answer: the page is up.
+        const answers = !!(r && r.error && r.error !== 'timeout');
+        if (answers && !reachable) { reachable = true; setBadge(); log('sim reachable', { engine: 'not running', note: 'Load map now / Recover work' }); populateWorld(); }
+        else if (!answers && reachable) { reachable = false; setBadge(); }
         await new Promise((res) => setTimeout(res, 800));
       }
     }
@@ -798,6 +926,8 @@
       ['autodrive', s.autodrive], ['headlights', s.headlights], ['driveMode', s.driveMode], ['units', s.units],
       ['vehicle', s.vehicle], ['season', s.season], ['timeOfDay', s.timeOfDay], ['weather', s.weather],
       ['agent', s.agent == null ? '—' : s.agent],
+      ['road node', s.road ? s.road.node : '—'],
+      ['limit (km/h)', s.road && s.road.maxspeedKmh != null ? s.road.maxspeedKmh : '—'],
     ];
     telemEl.innerHTML = rows.map(([k, v]) => `<div><span class="k">${k}</span><span class="v">${v}</span></div>`).join('');
     syncSwitch('d-autodrive', s.autodrive);
@@ -1030,7 +1160,6 @@
     const p = {};
     if (val('s-seed')) p['scene.seed'] = val('s-seed');
     if (val('s-node') !== '') p['scene.startNode'] = num('s-node');
-    if (val('s-scene')) p['scene.sceneName'] = val('s-scene');
     if (val('s-topo')) p['scene.topography'] = val('s-topo');
     if (val('s-veh')) p['vehicle.type'] = val('s-veh');
     if (val('s-aa')) p['scene.antialias'] = val('s-aa') === 'true';
@@ -1061,8 +1190,360 @@
       width: val('s-width') === '' ? null : num('s-width') };
     p['traffic'] = { enabled: val('s-traffic') === 'true', density: num('s-tdensity'),
       speed: num('s-tspeed'), oncoming: val('s-toncoming') === 'true' };
-    return p;
+    return Object.assign(p, collectWorld());
   }
+
+  // --- map & world -------------------------------------------------------------
+  // The world.* keys of the "Map & scene" group ({} for "(keep)").
+  function collectWorld() {
+    const w = val('s-world');
+    // Right-hand traffic needs a highway, suburban, urban or journey scene.
+    const hand = val('s-world-hand') === 'right' ? { 'world.hand': 'right' } : {};
+    if (w === 'rural') return { 'world.kind': w };
+    if (w === 'highway' || w === 'suburban' || w === 'urban') return Object.assign({ 'world.kind': w }, hand);
+    if (w === 'journey') return Object.assign({ 'world.journey': jyStartSpec() }, hand);
+    return {};
+  }
+  // Only the map fields: seed, start node, road complexity and scene.
+  function collectMap() {
+    const p = {};
+    if (val('s-seed')) p['scene.seed'] = val('s-seed').trim();
+    if (val('s-node') !== '') p['scene.startNode'] = num('s-node');
+    if (val('s-topo')) p['scene.topography'] = val('s-topo');
+    return Object.assign(p, collectWorld());
+  }
+  // A seed like the engine's own (8 hex digits).
+  function randomSeed() {
+    const a = new Uint8Array(4);
+    crypto.getRandomValues(a);
+    return Array.from(a, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  function renderWorldForm() {
+    const w = val('s-world');
+    document.getElementById('s-world-spec-row').style.display = w === 'journey' ? '' : 'none';
+    document.getElementById('s-journey-row').style.display = w === 'journey' ? '' : 'none';
+    if (w === 'journey') jyStartSync();
+    document.getElementById('s-world-hand-row').style.display = w === 'highway' || w === 'suburban' || w === 'urban' || w === 'journey' ? '' : 'none';
+    document.getElementById('s-world-spec-label').textContent = 'As text';
+    document.getElementById('s-world-spec').placeholder = 'rural@3km>suburban:hard@2km>urban@1km>highway (the rows above write it; edit to paste a journey)';
+  }
+  function renderWorldNow(a) {
+    if (!a) return;
+    const extras = [a.terrain ? a.terrain + ' terrain' : null, a.lanes ? 'own lanes' : null, a.deco ? 'own roadside' : null,
+      a.hand === 'right' ? 'right-hand traffic' : null].filter(Boolean);
+    document.getElementById('s-world-now').textContent = 'Current scene: ' + (a.guided ? a.spec + ' — ' + a.label : 'rural') +
+      (extras.length ? ' · ' + extras.join(', ') : '');
+  }
+  // Fill the scene choices from what the sim's build can load.
+  async function populateWorld() {
+    const l = await op('world.list');
+    if (l && l.ok && l.value && l.value.journey) jySetLimits(l.value.journey);
+    if (l && l.ok && l.value) {
+      const sel = document.getElementById('s-world');
+      for (const k of l.value.kinds) {
+        const o = sel.querySelector('option[value="' + k.kind + '"]');
+        if (o) {
+          o.disabled = !k.available;
+          if (k.available) o.textContent = o.textContent.replace(/ \(later\)$/, '');
+        }
+      }
+    }
+    const g = await op('world.get');
+    if (g && g.ok && g.value) {
+      renderWorldNow(g.value.active);
+      if (g.value.error) log('world rejected at load', g.value.error, 'err');
+    }
+  }
+  // Clear anything staged, stage `partial`, and reload the sim if every field
+  // was accepted. Works while the engine is not running.
+  async function stageAndReload(label, partial) {
+    if (!reachable) {
+      log(label, { error: 'no sim answers — click Open simulation' }, 'err');
+      window.open('/', 'promptdrive-sim');
+      return undefined;
+    }
+    if (!Object.keys(partial).length) return { ok: false, error: 'nothing_to_load', message: 'fill in a seed, start node, road complexity or world' };
+    await op('config.clear');
+    const r = await op('config.set', partial);
+    showOut('world-out', r);
+    const bad = Object.keys(r || {}).filter((k) => r[k] && r[k].ok === false);
+    if (!r || r.ok === false || bad.length) {
+      await op('config.clear');
+      return { ok: false, error: 'not_loaded', fields: bad, result: r };
+    }
+    op('config.apply', { mode: 'reload' }); // reloads the sim tab; response may not return
+    log(label, { staged: partial, note: 'reloading sim…' }, 'applied');
+    connected = false; reachable = false; simError = null; setLive(false); setBadge();
+    setTimeout(waitForReady, 1500);
+    return undefined;
+  }
+  // --- journeys: leg editor (Map & world) and the live panel ----------------
+  // Limits until the sim answers world.list().journey (packages/world-plan/src/journey/plan.js).
+  const JY = {
+    kinds: ['rural', 'country', 'highway', 'suburban', 'urban'],
+    minLength: { highway: 2000, suburban: 1000, urban: 600, rural: 1500, country: 1500 },
+    maxLength: 200000, maxLegs: 12, maxLegsLive: 64,
+    levels: ['straight', 'casual', 'easy', 'normal', 'hard'],
+    levelLabels: ['FLAT', 'GENTLE', 'ROLLING', 'HILLY', 'STEEP'],
+  };
+  const JY_NAMES = { rural: 'Rural', country: 'Country', highway: 'Highway', suburban: 'Suburban', urban: 'Urban' };
+  const jyKm = (m) => (m == null ? 'endless' : (m >= 1000 ? (Math.round(m / 100) / 10) + ' km' : Math.round(m) + ' m'));
+  const jyLevelName = (lv) => { const i = JY.levels.indexOf(lv); return i >= 0 ? JY.levelLabels[i].charAt(0) + JY.levelLabels[i].slice(1).toLowerCase() + ' (' + lv + ')' : 'scene'; };
+  function jySetLimits(j) {
+    Object.assign(JY, {
+      kinds: j.kinds || JY.kinds, minLength: j.minLength || JY.minLength, maxLength: j.maxLength || JY.maxLength,
+      maxLegs: j.maxLegs || JY.maxLegs, maxLegsLive: j.maxLegsLive || JY.maxLegsLive,
+      levels: j.levels || JY.levels, levelLabels: j.levelLabels || JY.levelLabels,
+    });
+    startEd.render(); liveEd.render();
+  }
+  // Spec text of legs [{ kind, level, length }] (metres; the last one's ignored when endless).
+  function jySpec(legs, lastEndless) {
+    return legs.map((l, i) => {
+      let t = l.kind + (l.level ? ':' + l.level : '');
+      const end = lastEndless && i === legs.length - 1;
+      if (!end && l.length != null) t += '@' + (l.length % 1000 === 0 ? l.length / 1000 + 'km' : Math.round(l.length) + 'm');
+      return t;
+    }).join('>');
+  }
+  function jyParse(text) {
+    const t = String(text || '').trim().replace(/^journey:/, '').split(';')[0];
+    if (!t) return [];
+    return t.split('>').map((x) => {
+      const m = /^\s*([a-z]+)(?::([a-z]+))?(?:@\s*([0-9.]+)\s*(km|m)?)?\s*$/i.exec(x);
+      if (!m) return { kind: x.trim(), level: null, length: null };
+      return { kind: m[1].toLowerCase(), level: m[2] ? m[2].toLowerCase() : null,
+        length: m[3] ? Math.round(Number(m[3]) * (m[4] && m[4].toLowerCase() === 'm' ? 1 : 1000)) : null };
+    });
+  }
+  /**
+   * A list of leg rows (scene, road complexity, length) in el. opts:
+   * lastEndless (the last row has no length), maxLegs(), onChange().
+   */
+  function legEditor(el, errEl, opts) {
+    let legs = [];
+    const ed = {
+      get: () => legs.map((l) => Object.assign({}, l)),
+      set(v) { legs = v.map((l) => ({ kind: l.kind, level: l.level || null, length: l.length == null ? null : l.length })); ed.render(); },
+      add() {
+        const last = legs[legs.length - 1];
+        // A new last leg: the old last one now needs a length.
+        if (last && opts.lastEndless && last.length == null) last.length = Math.max(JY.minLength[last.kind] || 1000, 2000);
+        legs.push({ kind: 'suburban', level: null, length: opts.lastEndless ? null : 2000 });
+        ed.render(); opts.onChange && opts.onChange();
+      },
+      errors() {
+        const out = [];
+        if (!legs.length && opts.needOne) out.push('add at least one leg');
+        const max = opts.maxLegs ? opts.maxLegs() : JY.maxLegs;
+        if (legs.length > max) out.push('at most ' + max + ' legs');
+        legs.forEach((l, i) => {
+          const end = opts.lastEndless && i === legs.length - 1;
+          if (end) return;
+          const min = JY.minLength[l.kind] || 0;
+          if (l.length == null || !(l.length > 0)) out.push('leg ' + (i + opts.first()) + ': give a length');
+          else if (l.length < min) out.push('leg ' + (i + opts.first()) + ' (' + l.kind + '): at least ' + jyKm(min));
+          else if (l.length > JY.maxLength) out.push('leg ' + (i + opts.first()) + ': at most ' + jyKm(JY.maxLength));
+        });
+        return out;
+      },
+      render() {
+        el.innerHTML = '';
+        legs.forEach((l, i) => {
+          const end = opts.lastEndless && i === legs.length - 1;
+          const min = JY.minLength[l.kind] || 0;
+          const bad = !end && (l.length == null || l.length < min || l.length > JY.maxLength);
+          const row = document.createElement('div');
+          row.className = 'jy-leg' + (bad ? ' bad' : '');
+          const kinds = JY.kinds.map((k) => '<option value="' + k + '"' + (k === l.kind ? ' selected' : '') + '>' + (JY_NAMES[k] || k) + '</option>').join('');
+          const levels = '<option value="">Scene default</option>' + JY.levels.map((lv, j) =>
+            '<option value="' + lv + '"' + (lv === l.level ? ' selected' : '') + '>' + JY.levelLabels[j].charAt(0) + JY.levelLabels[j].slice(1).toLowerCase() + '</option>').join('');
+          row.innerHTML = '<span class="n">' + (i + opts.first()) + '</span>' +
+            '<select data-f="kind">' + kinds + '</select><select data-f="level">' + levels + '</select>' +
+            '<span class="len">' + (end ? '<span class="endless">endless (last)</span>'
+              : '<input type="number" data-f="length" step="0.1" min="' + (min / 1000) + '" value="' + (l.length == null ? '' : l.length / 1000) + '" /><span>km</span>') + '</span>' +
+            '<span class="tools"><button type="button" data-a="up" title="Move up">▲</button><button type="button" data-a="down" title="Move down">▼</button><button type="button" data-a="del" title="Remove">✕</button></span>' +
+            '<span class="min">' + (end ? 'the last leg never ends; add a leg to give it a length'
+              : 'at least ' + jyKm(min) + (l.kind === 'rural' ? ', measured along the journey\'s axis (the native road winds)' : ' of road')) + '</span>';
+          row.addEventListener('change', (e) => {
+            const fld = e.target.dataset.f;
+            if (fld === 'kind') l.kind = e.target.value;
+            if (fld === 'level') l.level = e.target.value || null;
+            if (fld === 'length') l.length = e.target.value === '' ? null : Math.round(Number(e.target.value) * 1000);
+            ed.render(); opts.onChange && opts.onChange();
+          });
+          row.addEventListener('click', (e) => {
+            const a = e.target.dataset && e.target.dataset.a;
+            if (!a) return;
+            if (a === 'del') legs.splice(i, 1);
+            if (a === 'up' && i > 0) legs.splice(i - 1, 0, legs.splice(i, 1)[0]);
+            if (a === 'down' && i + 1 < legs.length) legs.splice(i + 1, 0, legs.splice(i, 1)[0]);
+            // The last row is endless: one moved off the end needs a length.
+            for (let j = 0; j < legs.length - (opts.lastEndless ? 1 : 0); j++) if (legs[j].length == null) legs[j].length = Math.max(JY.minLength[legs[j].kind] || 1000, 2000);
+            ed.render(); opts.onChange && opts.onChange();
+          });
+          el.appendChild(row);
+        });
+        const errs = ed.errors();
+        errEl.textContent = errs.join(' · ');
+      },
+    };
+    return ed;
+  }
+
+  // The journey to start (Map & world): rows <-> the text field.
+  const startEd = legEditor(document.getElementById('s-journey-legs'), document.getElementById('s-journey-err'), {
+    lastEndless: true, needOne: true, first: () => 1, maxLegs: () => JY.maxLegs,
+    onChange: () => { document.getElementById('s-world-spec').value = jySpec(startEd.get(), true); },
+  });
+  function jyStartSync() {
+    const t = val('s-world-spec');
+    const legs = jyParse(t);
+    startEd.set(legs.length ? legs : jyParse('rural@3km>suburban@2km>urban@1km>highway'));
+    document.getElementById('s-world-spec').value = jySpec(startEd.get(), true);
+  }
+  function jyStartSpec() {
+    const errs = startEd.errors();
+    if (errs.length) log('journey', { problems: errs, note: 'the sim checks the legs too and answers bad_spec' }, 'err');
+    return jySpec(startEd.get(), true);
+  }
+  document.getElementById('s-journey-add').addEventListener('click', () => startEd.add());
+  document.getElementById('s-world-spec').addEventListener('change', () => { if (val('s-world') === 'journey') jyStartSync(); });
+
+  // The live panel: the leg under the car, the legs, and the editor of the road ahead.
+  let jyStatus = null;
+  let jyDirty = false;
+  let jyEditLeg = null; // the first leg the editor can touch, when it was filled
+  const liveEd = legEditor(document.getElementById('jy-edit-legs'), document.getElementById('jy-err'), {
+    lastEndless: true, needOne: false, first: () => (jyStatus && jyStatus.editable ? jyStatus.editable.leg + 2 : 1),
+    maxLegs: () => JY.maxLegsLive - (jyStatus && jyStatus.editable ? jyStatus.editable.leg + 1 : 0),
+    onChange: () => { jyDirty = true; jyLengthHint(); },
+  });
+  function jyFillEditor() {
+    const st = jyStatus;
+    if (!st || !st.editable) return;
+    const e = st.editable;
+    jyEditLeg = e.leg;
+    liveEd.set(st.legs.slice(e.leg + 1).map((l) => ({ kind: l.kind, level: l.ownLevel ? l.level : null, length: l.length })));
+    const L = st.legs[e.leg];
+    document.getElementById('jy-len').value = L.length == null ? '' : L.length / 1000;
+    jyDirty = false;
+    jyLengthHint();
+  }
+  function jyLengthHint() {
+    const st = jyStatus;
+    if (!st || !st.editable) return;
+    const e = st.editable;
+    const L = st.legs[e.leg];
+    const inp = document.getElementById('jy-len');
+    inp.disabled = !e.lengthOpen;
+    inp.min = e.minLength / 1000;
+    inp.placeholder = L.length == null ? 'endless' : '';
+    document.getElementById('jy-len-label').textContent = 'Leg ' + (e.leg + 1) + ' (' + (JY_NAMES[L.kind] || L.kind) + ') length';
+    const v = inp.value === '' ? null : Number(inp.value) * 1000;
+    let h = e.lengthOpen
+      ? 'Can still change: at least ' + jyKm(e.minLength) + (L.kind === 'rural' ? ' along the axis' : '') + ' from the leg\'s start' + (L.length == null ? '; leave empty to keep it endless (then no legs follow)' : '') + '.'
+      : 'Fixed: its end is already on the road built ahead. Only the legs after it can change.';
+    if (e.lengthOpen && v != null && v < e.minLength) h = '⚠ ' + h;
+    document.getElementById('jy-len-hint').textContent = h;
+  }
+  function jyRender() {
+    const st = jyStatus;
+    document.getElementById('jy-off').style.display = st ? 'none' : '';
+    document.getElementById('jy-on').style.display = st ? '' : 'none';
+    if (!st) return;
+    const c = st.current;
+    if (c) {
+      document.getElementById('jy-cur-n').textContent = 'Leg ' + (c.index + 1) + ' of ' + st.legs.length + ' ·';
+      document.getElementById('jy-cur-name').textContent = (JY_NAMES[c.kind] || c.kind) + ' · ' + jyLevelName(c.level) + (c.ownLevel ? '' : ' (scene default)');
+      document.getElementById('jy-cur-len').textContent = c.length == null ? 'endless leg' : jyKm(c.length) + (c.measure === 'axis' ? ' along the axis' : ' of road');
+      // (A guided leg's road runs on past its length through the turn back to the axis.)
+      const done = c.left == null ? null : Math.max(0, Math.min(1, c.driven / Math.max(1, c.driven + c.left)));
+      document.getElementById('jy-bar').style.width = done == null ? '100%' : Math.round(done * 100) + '%';
+      document.getElementById('jy-bar').style.opacity = done == null ? '.25' : '1';
+      document.getElementById('jy-cur-left').textContent = jyKm(c.driven) + ' driven' + (c.left == null ? ' · no end (last leg)' : ' · ' + jyKm(c.left) + ' left' + (st.next ? ', then ' + (JY_NAMES[st.next.kind] || st.next.kind) + ' · ' + jyLevelName(st.next.level) : ''));
+    } else {
+      document.getElementById('jy-cur-n').textContent = '';
+      document.getElementById('jy-cur-name').textContent = 'Waiting for the car…';
+      document.getElementById('jy-cur-len').textContent = '';
+      document.getElementById('jy-cur-left').textContent = '';
+    }
+    const e = st.editable;
+    const strip = document.getElementById('jy-strip');
+    strip.innerHTML = '';
+    st.legs.forEach((l, i) => {
+      const sp = document.createElement('span');
+      const cur = c && i === c.index;
+      sp.className = (c && i < c.index ? 'past ' : '') + (cur ? 'cur ' : '') + (e && i < e.leg ? 'fixed' : e && i === e.leg && !e.lengthOpen ? 'fixed' : 'open');
+      sp.textContent = (i + 1) + ' ' + l.kind + (l.ownLevel ? ':' + l.level : '') + ' ' + jyKm(l.length);
+      sp.title = (JY_NAMES[l.kind] || l.kind) + ', ' + jyLevelName(l.level) + ', ' + jyKm(l.length) + (e && i < e.leg ? ' — on the road already built' : '');
+      strip.appendChild(sp);
+    });
+    document.getElementById('jy-editable').textContent = e
+      ? 'The engine has built the road ' + jyKm(e.ahead) + ' ahead of the car. Changes start there, in leg ' + (e.leg + 1) + ' (' + (JY_NAMES[e.kind] || e.kind) + '): ' +
+        (e.lengthOpen ? 'its length and every leg after it can change.' : 'every leg after it can change.') +
+        (st.pending ? ' An edit is being applied…' : '')
+      : 'The road is not running yet.';
+    document.getElementById('jy-apply').disabled = !e || st.pending;
+    // Refill the editor when the first editable leg moved on and nothing is typed.
+    if (e && (!jyDirty || jyEditLeg === null) && jyEditLeg !== e.leg) jyFillEditor();
+    else if (e && jyEditLeg !== e.leg) document.getElementById('jy-msg').textContent = 'The car moved on: changes now start in leg ' + (e.leg + 1) + '. Reset to the plan to edit from there.';
+    jyLengthHint();
+  }
+  let jyBusy = false;
+  async function jyPoll(force) {
+    if (jyBusy || (!connected && !force)) return;
+    jyBusy = true;
+    const r = await op('world.journeyStatus');
+    jyBusy = false;
+    const st = r && r.ok ? r.value : null;
+    if (!st && !jyStatus) return jyRender();
+    jyStatus = st;
+    jyRender();
+  }
+  setInterval(() => { if (connected && document.getElementById('tab-static').classList.contains('active')) jyPoll(); }, 1000);
+  function jyEvent(event, p) {
+    if (event === 'worldJourneyEdit') {
+      document.getElementById('jy-msg').textContent = p && p.ok
+        ? 'Applied: the road from ' + (p.status && p.status.editable ? '' : '') + 'node ' + p.node + ' on follows ' + p.spec + ' (' + p.cut + ' nodes rebuilt).'
+        : 'Not applied: ' + (p && (p.message || p.code));
+      jyDirty = false; jyEditLeg = null;
+    }
+    jyPoll(true);
+  }
+  document.getElementById('jy-add').addEventListener('click', () => {
+    // The first leg added after an endless one gives that leg its shortest length.
+    const e = jyStatus && jyStatus.editable;
+    const inp = document.getElementById('jy-len');
+    if (e && e.lengthOpen && inp.value === '' && !liveEd.get().length) inp.value = e.minLength / 1000;
+    liveEd.add();
+  });
+  document.getElementById('jy-reset').addEventListener('click', () => { jyEditLeg = null; jyDirty = false; document.getElementById('jy-msg').textContent = ''; jyRender(); });
+  document.getElementById('jy-len').addEventListener('input', () => { jyDirty = true; jyLengthHint(); });
+  document.getElementById('jy-apply').addEventListener('click', async () => {
+    const st = jyStatus;
+    if (!st || !st.editable) return;
+    const errs = liveEd.errors();
+    const e = st.editable;
+    const lenTxt = document.getElementById('jy-len').value;
+    const length = lenTxt === '' ? null : Math.round(Number(lenTxt) * 1000);
+    if (e.lengthOpen && length != null && length < e.minLength) errs.unshift('leg ' + (e.leg + 1) + ': at least ' + jyKm(e.minLength));
+    if (length == null && liveEd.get().length) errs.unshift('leg ' + (e.leg + 1) + ' needs a length while legs follow it');
+    if (errs.length) { document.getElementById('jy-err').textContent = errs.join(' · '); return; }
+    const L = st.legs[e.leg];
+    const input = { legs: liveEd.get() };
+    if (e.lengthOpen && length !== L.length) input.length = length;
+    const r = await op('world.journeyEdit', input);
+    log('world.journeyEdit', { input: input, result: r }, r && r.ok ? 'applied' : 'err');
+    document.getElementById('jy-msg').textContent = r && r.ok
+      ? 'Sent: the engine takes back its road ahead and builds ' + r.value.spec + ' from there…'
+      : 'Refused: ' + ((r && (r.message || (r.error && r.error.message) || r.code || r.error)) || 'no answer');
+    jyPoll(true);
+  });
+
+  document.getElementById('s-world').addEventListener('change', renderWorldForm);
+  document.getElementById('s-seed-rand').addEventListener('click', () => { document.getElementById('s-seed').value = randomSeed(); });
+  renderWorldForm();
   const METRIC_FAMILIES = ['lane', 'longitudinal', 'steering', 'safety', 'events'];
   async function applyMetricFamilies() {
     for (const f of METRIC_FAMILIES) await op('metrics.selectFamily', f, checked('m-' + f));
@@ -1072,7 +1553,7 @@
     const g = await op('get');
     if (!g || g.ok === false || !g.scene) { log('loadCurrent', g, 'err'); return; }
     const set = (id, v) => { const el = document.getElementById(id); if (el != null && v != null) el.value = v; };
-    set('s-seed', g.scene.seed); set('s-scene', g.scene.sceneName); set('s-topo', g.scene.topography);
+    set('s-seed', g.scene.seed); set('s-topo', g.scene.topography);
     set('s-veh', g.vehicle.type); set('s-pseat', g.vehicle.passengerSeat || 0);
     set('s-aa', String(g.scene.antialias));
     set('s-units', g.units); if (g.general) { set('s-worm', g.general.showWorm); set('s-barriers', String(!!g.general.barriers)); }
@@ -1115,7 +1596,7 @@
     stage: async () => { await applyMetricFamilies(); return op('config.set', collectStatic()); },
     pending: () => op('config.pending'),
     apply: async () => {
-      if (!connected) { log('apply', { error: 'no sim connected — click Open simulation' }, 'err'); window.open('/', 'promptdrive-sim'); return; }
+      if (!reachable) { log('apply', { error: 'no sim connected — click Open simulation' }, 'err'); window.open('/', 'promptdrive-sim'); return; }
       await applyMetricFamilies();
       const set = await op('config.set', collectStatic());
       showOut('static-out', set);
@@ -1123,6 +1604,22 @@
       log('config.apply', { mode: 'reload', note: 'reloading sim…' }, 'applied');
       setTimeout(waitForReady, 1500);
     },
+    loadMap: () => stageAndReload('loadMap', collectMap()),
+    // Back to a state that loads: the rural scene with the normal road,
+    // a new seed and the start of the route.
+    recover: () => {
+      const seed = randomSeed();
+      document.getElementById('s-seed').value = seed;
+      return stageAndReload('recover', {
+        'scene.sceneName': 'Hills',
+        'scene.topography': 'normal',
+        'scene.seed': seed,
+        'scene.startNode': 0,
+        'world.kind': 'rural',
+      });
+    },
+    worldInfo: async () => { const r = await op('world.info'); showOut('world-out', r); return r; },
+    worldPos: async () => { const r = await op('world.position'); showOut('world-out', r); return r; },
     wheelRange: async () => { const r = await op('wheel.set', { steering: { rangeDeg: num('w-range') } }); renderWheel(); return r; },
     wheelCalSteer: () => op('wheel.calibrate', 'steer'),
     wheelCalThrottle: () => op('wheel.calibrate', 'throttle'),

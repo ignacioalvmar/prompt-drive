@@ -45,6 +45,17 @@ export function findContentMap(mapId, mapVersion) {
   return CONTENT_MAPS.find((m) => m.map_id === mapId && (mapVersion == null || m.map_version === mapVersion)) || null;
 }
 
+/** Id of the world this page runs (WorldRoads), 'rural' when none is loaded. */
+function activeWorldId() {
+  try {
+    const wr = typeof window !== 'undefined' ? window.WorldRoads : null;
+    const a = wr && wr.active ? wr.active() : null;
+    return a && typeof a.id === 'string' ? a.id : 'rural';
+  } catch (_e) {
+    return 'rural';
+  }
+}
+
 /** Compare the live scene config + road against a registry entry. */
 export function checkLiveMap(entry, handles, roadGraph) {
   if (!entry) return { ok: false, code: 'map_unknown', message: 'Map not in this build\'s registry' };
@@ -65,6 +76,17 @@ export function checkLiveMap(entry, handles, roadGraph) {
         message: `Map ${entry.map_id} ${entry.map_version} expected (${k} "${entry.scene[k]}"), loaded ${k} "${live[k]}"`,
       };
     }
+  }
+  // Every registry map is pinned on the native rural road (no `world` field).
+  // A guided world on the same seed builds a different road; say so at once.
+  const wantWorld = entry.world || 'rural';
+  const liveWorld = activeWorldId();
+  if (liveWorld !== wantWorld) {
+    return {
+      ok: false,
+      code: 'map_mismatch',
+      message: `Map ${entry.map_id} ${entry.map_version} expected world "${wantWorld}", loaded world "${liveWorld}"`,
+    };
   }
   // The engine resumes from its saved per-map progress (localStorage
   // `<seed>_<scene>_<topography>_node`) and discards every node behind that

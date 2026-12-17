@@ -61,6 +61,9 @@ const TRAFFIC_TUNING = {
   brakeRate: 7, // m/s² when the sensor demands slowing
   stoppedEventMinDist: 30, // spawnStopped distance clamp
   maxVehicles: 24, // hard cap incl. event spawns (density max + extras)
+  limitDecel: 2, // m/s² to slow down ahead of a lower speed limit (node.vmax)
+  limitNodes: 40, // nodes (~400 m) scanned ahead for speed limits
+  mergeNodes: 12, // nodes (~120 m) ahead at which a vehicle whose lane ends starts zip-merging
 };
 
 function trafficClampNum(v, lo, hi, fallback) {

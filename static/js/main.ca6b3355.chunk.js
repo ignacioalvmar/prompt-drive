@@ -3348,7 +3348,7 @@
   // Global on/off for road markings; the layout itself is carried PER-NODE (see
   // laneSync / node creation) so a lane change applies to the road generated
   // ahead of the car and only becomes visible as the car drives into it.
-  const laneU = { uMarkings: { value: 1 } };
+  const laneU = { uMarkings: { value: 1 }, uHand: { value: 1 } };
   // How many midline nodes ahead of the car a lane-config change starts applying.
   // It must sit just BEYOND the road-surface / terrain / tree build frontier so
   // the new layout is built fresh — and, crucially, so the autodrive line and the
@@ -3368,6 +3368,7 @@
     try {
       cfg = (typeof window !== "undefined" && window.LaneRoads) ? window.LaneRoads.get() : null;
     } catch (laneCfgErr) { cfg = null; }
+    if (WR_lanes()) cfg = null;
     const fwd = cfg ? cfg.forward : 1;
     const bwd = cfg ? cfg.backward : 1;
     const laneWidth = (cfg && cfg.width) ? cfg.width : laneBaseRoadWidth;
@@ -3386,6 +3387,11 @@
     const egoCenterSigned = isDefault ? 0 : (dividerOffset + laneWidth / 2);
     const egoRatio = isDefault ? 0 : (dividerRatio + 1 / total); // = egoCenterSigned / halfWidth
     laneResolved = { halfWidth, laneWidth, forward: fwd, backward: bwd, dividerOffset, egoCenterSigned, egoRatio, isDefault, total, dividerRatio };
+    try {
+      laneResolved.hand = WR_hand() < 0 ? "right" : "left";
+    } catch (laneHandErr) {
+      laneResolved.hand = "left";
+    }
     Yt = halfWidth;
     try {
       if (typeof window !== "undefined" && window.LaneRoads) window.LaneRoads._resolved = laneResolved;
@@ -3439,6 +3445,7 @@
   // now-wider carriageway so it can't end up inside a lane.
   const laneRestampAhead = () => {
     if (typeof si === "undefined" || !si || !si.vehicleNode) return;
+    if (WR_lanes()) return;
     let node = si.vehicleNode;
     for (let i = 0; i < LANE_LOOKAHEAD && node.next; i++) node = node.next;
     const from = node.prev || node;
@@ -3465,6 +3472,946 @@
   // Per-node spawn width at the (distant) midline frontier: just the current
   // target. Near-car tapers are handled by laneRestampAhead when the config
   // changes; between changes the config is stable so the frontier matches.
+  const WR_get = () => {
+    try {
+      return typeof window !== "undefined" && window.WorldRoads ? window.WorldRoads : null;
+    } catch (wrErr) {
+      return null;
+    }
+  };
+  // True when a guided world drives the midline. Constant for a session.
+  const WR_on = () => {
+    try {
+      const wr = WR_get();
+      return !!(wr && wr._on && wr._on());
+    } catch (wrErr) {
+      return false;
+    }
+  };
+  // Steer that creates node k + 1. Non-finite values fall back to straight so
+  // a bad table can never produce a NaN node (which stalls the whole world).
+  // The first bad steer is logged; the facade counts all of them.
+  let WR_steerWarned = false;
+  const WR_badSteer = (k, detail) => {
+    if (!WR_steerWarned) {
+      WR_steerWarned = true;
+      console.warn("WorldRoads: non-finite steer for node " + (k + 1) + " (" + detail + "); continuing straight");
+    }
+    try {
+      const wr = WR_get();
+      if (wr && wr._engineSteerError) wr._engineSteerError(k, detail);
+    } catch (wrErr) {}
+  };
+  const WR_steer = k => {
+    let v;
+    try {
+      v = isFinite(WR_gateV) ? WR_gateV : WR_get()._steer(k);
+    } catch (wrErr) {
+      WR_badSteer(k, wrErr && wrErr.message ? wrErr.message : wrErr);
+      return 0;
+    }
+    if (typeof v === "number" && isFinite(v)) return Math.max(-2.5, Math.min(2.5, v));
+    WR_badSteer(k, v);
+    return 0;
+  };
+  // Saved-progress key suffix (seam S6). Empty for the native rural road, so
+  // native keys are unchanged; a guided world never resumes a rural drive.
+  const WR_suffix = () => {
+    try {
+      const wr = WR_get();
+      const s = wr && wr._on && wr._on() && wr._suffix ? wr._suffix() : "";
+      return typeof s === "string" ? s : "";
+    } catch (wrErr) {
+      return "";
+    }
+  };
+  // Per-frame follow-up (seam S7), beside trafficTick. Attaches lazily once the
+  // car sits on a node, like RoadTraffic.
+  let WR_attached = false;
+  const WR_tick = dt => {
+    if (!WR_on()) return;
+    try {
+      const wr = WR_get();
+      if (!WR_attached) {
+        if (!si || !si.vehicleNode) return;
+        WR_attached = true;
+        if (wr._engineAttach) wr._engineAttach({ roadState: si, ego: Ae, sceneConfig: jh, THREE: r, world: zl, groundAt: WR_groundAt, retractFloor: WR_retractFloor, farRegen: WR_farRegen });
+      }
+      if (wr._engineUpdate) wr._engineUpdate(dt);
+    } catch (wrErr) {}
+  };
+  // The engine is rebuilding the road (seam S7).
+  const WR_reset = () => {
+    if (!WR_on()) return;
+    WR_attached = false;
+    try {
+      const wr = WR_get();
+      if (wr._engineReset) wr._engineReset();
+    } catch (wrErr) {}
+  };
+  // The midline starts a road from this seed (every load, every retry and
+  // every live regeneration), before its first steer. A synthetic world lays
+  // its road out from it; a suburban world plans its houses from a little
+  // behind the car's start node (initial) on.
+  const WR_begin = (seed, initial, origin) => {
+    if (!WR_on()) return;
+    try {
+      const wr = WR_get();
+      if (wr._engineBegin) wr._engineBegin({ seed: seed, initial: initial, origin: origin ? { x: origin.x, z: origin.z } : null });
+    } catch (wrErr) {}
+  };
+  // A journey with native rural legs (plan section D, T2) asks the facade,
+  // once per extendMidline() call, who steers the next node: the engine's
+  // own generator (WR_gate false) or the journey (true, the steer in
+  // WR_gateV). Every other guided world is guided everywhere, the rural road
+  // nowhere. Constant per page: WR_gateC().
+  let WR_gateCache = null;
+  const WR_gateC = () => {
+    if (WR_gateCache === null) {
+      try {
+        const wr = WR_get();
+        WR_gateCache = !!(WR_on() && wr._gateOn && wr._gateOn() === true);
+      } catch (wrErr) {
+        WR_gateCache = false;
+      }
+    }
+    return WR_gateCache;
+  };
+  let WR_gateV = NaN;
+  // The last n road nodes ({ x, z }, oldest first, the tail last).
+  const WR_behind = n => {
+    const out = [];
+    for (let p = si.tail; p && out.length < n; p = p.prev) out.push({ x: p.p.x, z: p.p.z });
+    return out.reverse();
+  };
+  // The generator takes the road (back) from the tail, or gives it up: its
+  // own state is set as after a retraction to the tail, with no target to
+  // avoid, no bridge and no overflow (the journey reached the axis heading).
+  const WR_reseed = ml => {
+    try {
+      const t = si.tail;
+      ml.bridging = false;
+      ml.allowEmergencyBridge = false;
+      ml.resetBridgeState();
+      ml.antiTargetRange = 0;
+      ml.antiWeight = 0;
+      ml.trackIndex = null;
+      ml.trackRevertCount = 0;
+      ml.antiTargetTriggerCount = 0;
+      ml.antiTargetRevert = 40;
+      ml.antiResetIndex = t.i;
+      ml.maxRetractIndex = Math.max(ml.maxRetractIndex, t.i);
+      ml.generationResets = 0;
+      ml.prevT = t.t || 0;
+      ml.originOverflow = 0;
+      const dx = Math.cos(t.a);
+      const dz = Math.sin(t.a);
+      const side = -(-dz * ml.originDir.x + dx * ml.originDir.z);
+      ml.prevOriginSide = side !== 0 ? side / Math.abs(side) : 0;
+      ml.waterFactor = Math.max(Math.min(1, 1 - (t.p.y - ll) / (ll * 2)), 0);
+      for (const tr of ml.turnTrackers) {
+        tr.n = t;
+        tr.da = t.da;
+        for (let j = 0; j < tr.m && tr.n.prev; j++) {
+          tr.n = tr.n.prev;
+          tr.da += tr.n.da;
+        }
+      }
+    } catch (wrErr) {}
+  };
+  // Seam G1: true when the journey steers the node after the tail.
+  const WR_gate = ml => {
+    WR_gateV = NaN;
+    if (!WR_on()) return false;
+    if (!WR_gateC()) return true;
+    try {
+      const t = si.tail;
+      const g = WR_get()._gate(t.i, { x: t.p.x, z: t.p.z, a: t.a, bridging: !!ml.bridging }, WR_behind);
+      if (g && (g.reseed || g.latched || g.enter)) WR_reseed(ml);
+      if (!g || g.native) return false;
+      if (typeof g.steer === "number" && isFinite(g.steer)) WR_gateV = g.steer;
+      return true;
+    } catch (wrErr) {
+      return true;
+    }
+  };
+  // A node's height before the engine's smoothing, which a running game has
+  // already applied behind the smoothing window and a load has not: the
+  // generator's bridges read it, so a journey's road is the same whether it
+  // was loaded or driven to. Everywhere else the height as it stands, as the
+  // engine reads it.
+  const WR_rawY = (n, ml) => (WR_gateC() && ml.smoothWindowHead && n.i < ml.smoothWindowHead.i ? n.p.y + n.h : n.p.y);
+  const WR_rawD2 = (n, ml, t) => {
+    if (!WR_gateC()) return n.p.distanceToSquared(t);
+    const dx = n.p.x - t.x;
+    const dy = WR_rawY(n, ml) - t.y;
+    const dz = n.p.z - t.z;
+    return dx * dx + dy * dy + dz * dz;
+  };
+  // Seam G2: the lowest tail node the generator may retract to (the start
+  // of its stretch), or -Infinity.
+  const WR_floor = () => {
+    if (!WR_gateC()) return -Infinity;
+    try {
+      const f = WR_get()._floor();
+      return typeof f === "number" && isFinite(f) ? f : -Infinity;
+    } catch (wrErr) {
+      return -Infinity;
+    }
+  };
+  // Live journey edits (plan section D): the engine builds its road some
+  // 2,000 nodes ahead of the car, so an edit to the legs ahead takes the
+  // road back to node k (WorldRoads._retractWant) and lets the generator
+  // build the edited legs from there, as after one of its own retractions.
+  // WR_retractFloor is the lowest k it may take: past every node the near
+  // grid, the road meshes, the far grid's lookahead and the fine samples
+  // have built from, plus a margin. Infinity until the road runs.
+  const WR_RETRACT_MARGIN = 20;
+  const WR_retractFloor = () => {
+    try {
+      if (!si || !si.tail || !si.vehicleNode || !zl) return Infinity;
+      let k = si.vehicleIndex;
+      const ng = zl.nearGrid;
+      const fg = zl.farGrid;
+      const rc = zl.roadController;
+      if (ng && Array.isArray(ng.lods)) for (const l of ng.lods) if (l && l.node && isFinite(l.node.i)) k = Math.max(k, l.node.i);
+      if (rc && isFinite(rc.farIndex)) k = Math.max(k, rc.farIndex);
+      if (fg && isFinite(fg.checkIndex)) k = Math.max(k, fg.checkIndex);
+      if (si.discretisedTail && isFinite(si.discretisedTail.i)) k = Math.max(k, si.discretisedTail.i);
+      return k + WR_RETRACT_MARGIN;
+    } catch (wrErr) {
+      return Infinity;
+    }
+  };
+  // Far cells to build again (their heights and their sunk road tiles), at
+  // most once each: the engine's far grid generates staged cells a few rows
+  // a frame and shows each one when it is done.
+  // force: a cell being built too (its nodes were taken back).
+  const WR_farStage = (fg, cell, force) => {
+    if (!cell) return;
+    const queued = fg.stagingCells.indexOf(cell) >= 0;
+    if (!force && (!cell.ready || queued)) return;
+    const key = cell.originCoords;
+    const e = key ? key.x : null;
+    const t = key ? key.z : null;
+    const exit = e !== null && kl[e] && kl[e][t] && kl[e][t].i <= si.tail.i ? kl[e][t] : si.tail;
+    cell.genRow = 0;
+    cell.resetOverlapMap(exit, e !== null && Dl[e] ? Dl[e][t] : null);
+    if (!queued && cell.ready) fg.stagingCells.push(cell);
+  };
+  // The far grid sinks its terrain under the near grid's strip along the
+  // road (Dl, tile vertices round every node). The nodes taken back (gone:
+  // x, z pairs) leave no strip: their vertices are dropped and the nodes
+  // kept before the cut mark theirs again (the overlap check goes back
+  // there); cells holding a dropped vertex are built again.
+  const WR_farForget = (gone, back) => {
+    const fg = zl && zl.farGrid;
+    if (!fg || !gone.length) return;
+    const R = Ml + 1;
+    const cells = new Set();
+    const drop = (e, t, i, s) => {
+      const c = Dl[e] && Dl[e][t];
+      if (c && c[i] && i in c && s in c[i]) {
+        delete c[i][s];
+        cells.add(e + "," + t);
+      }
+    };
+    for (let g = 0; g < gone.length; g += 2) {
+      const tx = Math.floor(gone[g] / zt);
+      const tz = Math.floor(gone[g + 1] / zt);
+      for (let dx = -R; dx <= R + 1; dx++) {
+        for (let dz = -R; dz <= R + 1; dz++) {
+          const X = (tx + dx) * zt;
+          const Z = (tz + dz) * zt;
+          const e = Math.floor(X / Mt);
+          const t = Math.floor(Z / Mt);
+          const i = Math.round((X - e * Mt) / zt);
+          const s2 = Math.round((Z - t * Mt) / zt);
+          drop(e, t, i, s2);
+          if (i === 0) drop(e - 1, t, Dt, s2);
+          if (s2 === 0) drop(e, t - 1, i, Dt);
+          if (i === 0 && s2 === 0) drop(e - 1, t - 1, Dt, Dt);
+        }
+      }
+    }
+    // Cells last touched by a node taken back end on the tail; cells first
+    // touched by one have no road now (as after the engine's own reset).
+    const T = si.tail;
+    const stale = n => !!n && typeof n.i === "number" && n.i > T.i;
+    for (const e of Object.keys(kl)) for (const t of Object.keys(kl[e])) if (stale(kl[e][t])) kl[e][t] = T;
+    for (const e of Object.keys(Cl)) {
+      for (const t of Object.keys(Cl[e])) {
+        if (stale(Cl[e][t])) {
+          delete Cl[e][t];
+          if (kl[e]) delete kl[e][t];
+        }
+      }
+    }
+    // A loaded cell (and its wall renderer, which walks the road from them)
+    // holding a node taken back holds the tail instead, and is built again:
+    // the nodes taken back keep their links, and once the road grows past
+    // their indices a walk from one would run off their old end.
+    const forced = new Set();
+    for (const e of Object.keys(fg.loadedCells)) {
+      for (const t of Object.keys(fg.loadedCells[e])) {
+        const c = fg.loadedCells[e][t];
+        if (!c) continue;
+        let hit = false;
+        if (stale(c.originNode)) {
+          c.originNode = T;
+          hit = true;
+        }
+        if (stale(c.exitNode)) {
+          c.exitNode = T;
+          hit = true;
+        }
+        const w = c.farWallRenderer;
+        if (w && (stale(w.originNode) || stale(w.entryNode) || stale(w.exitNode))) hit = true;
+        if (hit) {
+          cells.add(e + "," + t);
+          forced.add(e + "," + t);
+        }
+      }
+    }
+    if (back && back.next) {
+      fg.overlapCheckNode = back.next;
+      fg.overlapPrevCheck.x = Math.floor(back.p.x / zt);
+      fg.overlapPrevCheck.z = Math.floor(back.p.z / zt);
+    }
+    for (const key of cells) {
+      const [e, t] = key.split(",");
+      WR_farStage(fg, fg.loadedCells[e] && fg.loadedCells[e][t], forced.has(key));
+    }
+  };
+  // Build again every loaded far cell that reaches u >= from along the axis
+  // (o: { x, z, cx, cz }): a live edit changed the relief there. Returns the
+  // number of cells staged.
+  const WR_farRegen = (from, o) => {
+    try {
+      const fg = zl && zl.farGrid;
+      if (!fg || !o || !isFinite(from)) return 0;
+      let n = 0;
+      for (const e of Object.keys(fg.loadedCells)) {
+        for (const t of Object.keys(fg.loadedCells[e])) {
+          const cell = fg.loadedCells[e][t];
+          if (!cell || !cell.originPos) continue;
+          let top = -Infinity;
+          for (const [ax, az] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+            const u = (cell.originPos.x + ax * Mt - o.x) * o.cx + (cell.originPos.z + az * Mt - o.z) * o.cz;
+            if (u > top) top = u;
+          }
+          if (top < from) continue;
+          const before = fg.stagingCells.length;
+          WR_farStage(fg, cell);
+          n += fg.stagingCells.length - before;
+        }
+      }
+      return n;
+    } catch (wrErr) {
+      return 0;
+    }
+  };
+  // After a cut the road and the far grid's overlap check catch up with
+  // the car in bursts (WR_burst nodes a frame instead of one) until both
+  // reach 1,000 nodes ahead again: the far grid stages no cell while its
+  // overlap check is behind.
+  let WR_burst = 0;
+  const WR_regrow = ml => {
+    if (!WR_burst) return;
+    if (si.tail.i >= si.vehicleIndex + 1000 && zl && zl.farGrid && zl.farGrid.overlapCheckNode.i >= si.vehicleIndex + 1000) {
+      WR_burst = 0;
+      return;
+    }
+    for (let j = 1; j < WR_burst && ml.didExtend && si.tail.i < si.vehicleIndex + mt; j++) {
+      ml.extendMidline();
+      ml.smoothHeight();
+    }
+  };
+  // The cut itself, at the top of the midline's update: the tail goes back
+  // to node k (no further than the floor, never onto a bridge: the facade
+  // then asks again further on), the
+  // smoothing window and the generator's state follow it as after its own
+  // retractions, and the update reports a reset so the road, the scene and
+  // both grids handle it. The facade hears the outcome (_retractDone).
+  const WR_retractNow = ml => {
+    if (!WR_gateC()) return false;
+    let wr = null;
+    let k = NaN;
+    try {
+      wr = WR_get();
+      if (!wr || typeof wr._retractWant !== "function") return false;
+      k = wr._retractWant();
+    } catch (wrErr) {
+      return false;
+    }
+    if (!(typeof k === "number" && isFinite(k))) return false;
+    try {
+      k = Math.floor(k);
+      const floor = WR_retractFloor();
+      if (k >= si.tail.i) {
+        wr._retractDone({ ok: true, k: si.tail.i, floor: floor, cut: 0 });
+        return false;
+      }
+      if (k < floor) {
+        wr._retractDone({ ok: false, k: null, floor: floor, cut: 0 });
+        return false;
+      }
+      // Never onto a bridge (the edit was checked for node k exactly).
+      let at = si.tail;
+      while (at && at.i > k) at = at.prev;
+      if (!at || at.bridge || (at.next && at.next.bridge) || at.i !== k) {
+        wr._retractDone({ ok: false, k: null, floor: floor, cut: 0, bridge: true });
+        return false;
+      }
+      k = at.i;
+      const gone = [];
+      const from = si.tail.i;
+      while (si.tail.i > k) {
+        if (si.tail.prev == null || si.tail.i - si.head.i < ft) break;
+        gone.push(si.tail.p.x, si.tail.p.z);
+        si.tail = si.tail.prev;
+        delete si.tail.next;
+        si.tail.next = null;
+      }
+      if (ml.smoothWindowHead.i > si.tail.i - ft) {
+        let j = 0;
+        if (ml.smoothWindowHead.i <= si.tail.i) {
+          j = Math.max(0, si.tail.i - ml.smoothWindowHead.i);
+        } else {
+          ml.smoothWindowHead = si.tail;
+          ml.smoothWindowHead.p.y += ml.smoothWindowHead.h;
+        }
+        for (; j <= ft; j++) {
+          if (ml.smoothWindowHead.prev) {
+            ml.smoothWindowHead = ml.smoothWindowHead.prev;
+            ml.smoothWindowHead.p.y += ml.smoothWindowHead.h;
+          }
+        }
+      }
+      WR_reseed(ml);
+      ml.didExtend = false;
+      let back = si.tail;
+      for (let j = 0; j < 30 && back.prev; j++) back = back.prev;
+      WR_farForget(gone, back.prev ? back.prev : null);
+      WR_burst = 8;
+      wr._retractDone({ ok: true, k: si.tail.i, floor: floor, cut: from - si.tail.i });
+      return true;
+    } catch (wrErr) {
+      try {
+        wr._retractDone({ ok: false, k: null, floor: NaN, cut: 0, error: String(wrErr && wrErr.message) });
+      } catch (wrErr2) {}
+      return false;
+    }
+  };
+  // Pose { x, z, a } of node 0, or null to keep the engine's own origin.
+  const WR_pose0 = () => {
+    try {
+      const wr = WR_get();
+      const p = wr && wr._on && wr._on() && wr._pose0 ? wr._pose0() : null;
+      return p && isFinite(p.x) && isFinite(p.z) && isFinite(p.a) ? p : null;
+    } catch (wrErr) {
+      return null;
+    }
+  };
+  // Terrain profile (seam S4): { heightmap, roadWidth, smoothWindow } that
+  // replaces the topography's entry, or the entry itself when no world is
+  // active or the profile is incomplete (a NaN height would bury the road).
+  // name is the topography's name (road complexity): a world with a relief
+  // ladder picks that level's rung.
+  const WR_terrain = (topo, name) => {
+    if (!WR_on()) return topo;
+    try {
+      const wr = WR_get();
+      const t = wr._terrain ? wr._terrain(name) : null;
+      const h = t && t.heightmap;
+      if (h && isFinite(h.heightScale) && isFinite(h.heightOffset) && Array.isArray(h.resolutions) && h.resolutions.length > 0 && isFinite(t.roadWidth) && t.roadWidth > 0 && Number.isInteger(t.smoothWindow) && t.smoothWindow > 0) {
+        return t;
+      }
+      if (t) console.warn("WorldRoads: incomplete terrain profile; keeping the topography's terrain");
+    } catch (wrErr) {}
+    return topo;
+  };
+  // The Hills scene's height object (seam S4 / worlds A): the engine's own
+  // heightmap class built from the (world) terrain profile, then wrapped for
+  // a journey's blended relief: the terrain's own calls pass two arguments to
+  // getXZ, the road's midline calls a third.
+  // Without a world this is exactly new Heightmap(seed, topo.heightmap).
+  const WR_heightmap = (seed, terrain, Heightmap) => {
+    const hm = new Heightmap(seed, terrain.heightmap);
+    WR_blend(hm, seed, terrain, Heightmap);
+    return hm;
+  };
+  // A journey's relief (plan section D, M2): every leg stands on its kind's
+  // rung, so the height object holds one engine heightmap per distinct rung
+  // (the base one is hm itself) and answers by the axis distance u of
+  // (x, z) from node 0: one rung inside a leg, a smoothstep between two in
+  // the band at a boundary. The rungs and the bands live on the facade
+  // (terrain.journey.live: profiles, names, first, bands) and follow its
+  // seed; a live edit may add rungs, so each one's heightmap is built when
+  // first asked. Every journey is wrapped (one rung and no band answer the
+  // base heightmap itself). Both argument forms blend the same way; the
+  // argument count reaches each heightmap unchanged.
+  const WR_blend = (hm, seed, terrain, Heightmap) => {
+    const j = terrain && terrain.journey;
+    if (!WR_on() || !j || !j.live || !Array.isArray(j.live.profiles) || !Array.isArray(j.live.names)) return;
+    try {
+      const live = j.live;
+      const own = { getXZ: hm.getXZ, getXZLayer: hm.getXZLayer };
+      const first = live.first;
+      const base = live.names[first];
+      const maps = [];
+      const one = (i, fn, self, args) => {
+        if (i === first || live.names[i] === base) return own[fn].apply(self, args);
+        let m = maps[i];
+        if (!m) m = maps[i] = new Heightmap(seed, live.profiles[i]);
+        return m[fn].apply(m, args);
+      };
+      const at = (fn, self, args) => {
+        // The axis starts at node 0, which a journey that opens on a rural
+        // leg finds as the engine does (its search sees that leg's relief):
+        // until then (live.origin null) the first leg's relief only.
+        const o = live.origin;
+        if (!o) return one(first, fn, self, args);
+        const u = (args[0] - o.x) * o.cx + (args[1] - o.z) * o.cz;
+        const bands = live.bands;
+        let p = live.first;
+        for (let b = 0; b < bands.length; b++) {
+          const band = bands[b];
+          if (u < band.a) break;
+          if (u < band.a + band.len) {
+            let t = (u - band.a) / band.len;
+            t = t * t * (3 - 2 * t);
+            const h0 = one(band.from, fn, self, args);
+            return h0 + (one(band.to, fn, self, args) - h0) * t;
+          }
+          p = band.to;
+        }
+        return one(p, fn, self, args);
+      };
+      hm.getXZ = function () {
+        return at("getXZ", this, arguments);
+      };
+      hm.getXZLayer = function () {
+        return at("getXZLayer", this, arguments);
+      };
+    } catch (wrErr) {}
+  };
+  // Road-aware ground (worlds A): the height the near terrain will have at
+  // (x, z), for scenery built before the near grid reaches it. It repeats
+  // the near cells' blend (lerpHeight, with the apron patch): held at the
+  // road's height over the carriageway, the verge and the apron, then eased
+  // up to the terrain over rm metres. node is any node near (x, z); the
+  // nearest segment is found from it as the engine does (ii). The terrain
+  // is asked in its own two-argument form.
+  const WR_groundAt = (x, z, node) => {
+    const hm = zl && zl.heightmap;
+    if (!hm || typeof hm.getXZ !== "function") return null;
+    const terrain = () => hm.getXZ(x, z);
+    try {
+      if (!node || !node.p || !node.next || !node.next.p) return terrain();
+      const l = ii(x, z, node);
+      if (!l || !l.n || !l.n.next || !isFinite(l.d) || !isFinite(l.y)) return terrain();
+      const h = l.n.h + l.t * (l.n.next.h - l.n.h);
+      const gfa = l.n.gfa + l.t * (l.n.next.gfa - l.n.gfa);
+      let ga = Math.max(Math.abs(l.g), Math.abs(h)) / 3.6;
+      let w = l.w + Ut + ga;
+      if (WR_decoC()) {
+        w += WR_apron(l);
+      }
+      const y = l.y - (0.01 + gfa * 0.01);
+      ga = 1 - ga * ga;
+      const rm = 4 + Math.min(0.75, Math.max(0.4, ga)) * 16;
+      if (!(l.d < w + rm)) return terrain();
+      if (l.d < w && !l.n.bridge) return y;
+      let lt = oi.hockeyLerp(Math.max(0, Math.min(1, (l.d - w) * 2 / rm)));
+      const g = terrain();
+      if (l.n.bridge && g < 0) {
+        lt = g > -y ? Math.max(lt, g / -y) : 1;
+      }
+      const out = g * lt + y * (1 - lt);
+      return isFinite(out) ? out : terrain();
+    } catch (wrErr) {
+      try {
+        return terrain();
+      } catch (wrErr2) {
+        return null;
+      }
+    }
+  };
+  // Scene menu (worlds B): the scene row's entries are world kinds, served by
+  // WorldRoads._menu. Without world.js the row offers RURAL only.
+  const WR_menu = () => {
+    try {
+      const wr = WR_get();
+      return wr && wr._menu ? wr._menu : null;
+    } catch (wrErr) {
+      return null;
+    }
+  };
+  const WR_menuKeys = () => {
+    try {
+      const m = WR_menu();
+      const k = m && m.keys();
+      if (Array.isArray(k) && k.length > 0) return k;
+    } catch (wrErr) {}
+    return ["rural"];
+  };
+  const WR_menuKind = () => {
+    try {
+      const m = WR_menu();
+      const k = m && m.current();
+      if (typeof k === "string") return k;
+    } catch (wrErr) {}
+    return "rural";
+  };
+  const WR_menuOptions = () => {
+    try {
+      const m = WR_menu();
+      const l = m && m.labels();
+      if (Array.isArray(l) && l.length > 0) return l;
+    } catch (wrErr) {}
+    return ["RURAL"];
+  };
+  const WR_menuBgs = hills => {
+    try {
+      const m = WR_menu();
+      const b = m && m.bgs(hills);
+      if (Array.isArray(b) && b.length > 0) return b;
+    } catch (wrErr) {}
+    return [hills];
+  };
+  const WR_levelOptions = (key, own) => {
+    try {
+      const m = WR_menu();
+      const l = m && m.levelLabels(key);
+      if (Array.isArray(l) && l.length === own.length) return l;
+    } catch (wrErr) {}
+    return own;
+  };
+  const WR_menuSwitch = key => {
+    try {
+      const m = WR_menu();
+      return !!(m && m.switchTo(key));
+    } catch (wrErr) {
+      return false;
+    }
+  };
+  const WR_menuReload = () => {
+    try {
+      const m = WR_menu();
+      if (m) {
+        m.reload();
+        return;
+      }
+    } catch (wrErr) {}
+    window.location.reload();
+  };
+  // Lane stamps (seam S3). True when the world stamps every node's lanes
+  // itself, so a LaneRoads change must leave the road alone. Constant for a
+  // session.
+  const WR_lanes = () => {
+    if (!WR_on()) return false;
+    try {
+      const wr = WR_get();
+      return !!(wr._lanes && wr._lanes());
+    } catch (wrErr) {
+      return false;
+    }
+  };
+  // Cached WR_on() for hot paths (terrain vertices, walls). Constant for a page.
+  let WR_onCache = null;
+  const WR_onC = () => (WR_onCache === null ? (WR_onCache = WR_on()) : WR_onCache);
+  // Traffic hand (worlds-plan WP11): 1 left-hand traffic (the engine's own,
+  // always on the rural road), -1 right-hand. Lane stamps measure positions
+  // toward the ego's side of the road; the sites that turn them into the node
+  // normal's direction (autopilot line, lane markings, warning signs, metrics)
+  // multiply by this. Constant for a page.
+  let WR_handCache = 0;
+  const WR_hand = () => {
+    if (WR_handCache === 0) {
+      let h = 1;
+      try {
+        const wr = WR_get();
+        if (WR_onC() && wr._hand && wr._hand() === -1) h = -1;
+      } catch (wrErr) {}
+      WR_handCache = h;
+    }
+    return WR_handCache;
+  };
+  // Warning signs stand on the near side of the road (the driver's left in
+  // left-hand traffic): in right-hand traffic, mirror the spot the engine
+  // chose across the node's centre point.
+  const WR_mirrorSign = (pos, node) => {
+    if (WR_hand() !== -1 || !pos || !node || !node.p) return;
+    pos.x = 2 * node.p.x - pos.x;
+    pos.z = 2 * node.p.z - pos.z;
+  };
+  // Decoration (seam S5): true when the world has a decoration table, so the
+  // gates below run. Constant for a page; false on the rural road.
+  let WR_decoCache = null;
+  const WR_decoC = () => {
+    if (WR_decoCache === null) {
+      WR_decoCache = false;
+      if (WR_onC()) {
+        try {
+          const wr = WR_get();
+          WR_decoCache = !!(wr._deco && wr._deco());
+        } catch (wrErr) {}
+      }
+    }
+    return WR_decoCache;
+  };
+  // Replace the LaneRoads stamp of a new node with the world's stamp for its
+  // index: the lane fields, the half-width w (computed as laneRestampAhead
+  // does) and the speed limit vmax in m/s. A missing or unusable stamp keeps
+  // the LaneRoads stamp, so a bad table never leaves a node without a width.
+  // Then the node's decoration (seam S5), which needs the final width.
+  let WR_stampWarned = false;
+  const WR_stampLanes = (wr, node) => {
+    const s = wr._stamp ? wr._stamp(node.i) : null;
+    if (!s) return;
+    if (!(isFinite(s.laneTotal) && s.laneTotal >= 1 && isFinite(s.laneWidth) && s.laneWidth > 0 && isFinite(s.laneDivRatio) && isFinite(s.laneEgoRatio))) {
+      if (!WR_stampWarned) {
+        WR_stampWarned = true;
+        console.warn("WorldRoads: unusable lane stamp for node " + node.i + "; keeping the LaneRoads lanes");
+      }
+      return;
+    }
+    node.laneTotal = s.laneTotal;
+    node.laneDivRatio = s.laneDivRatio;
+    node.laneEgoRatio = s.laneEgoRatio;
+    node.laneWidth = s.laneWidth;
+    node.laneIsDefault = false;
+    node.w = node.laneTotal * node.laneWidth / 2;
+    if (typeof s.vmax === "number" && isFinite(s.vmax) && s.vmax > 0) node.vmax = s.vmax;
+  };
+  const WR_stamp = node => {
+    if (!WR_on()) return;
+    try {
+      WR_stampLanes(WR_get(), node);
+    } catch (wrErr) {}
+    if (!WR_decoC()) return;
+    try {
+      // A shared frozen profile, or null where the engine decorates as usual.
+      node.wrDeco = WR_get()._decoNode(node) || null;
+    } catch (wrErr) {
+      node.wrDeco = null;
+    }
+    try {
+      // Flat ground beyond the verge under the street kit's pavement (WP8)
+      // or the highway kit's cross-section (WP10).
+      const ap = WR_get()._apron ? WR_get()._apron(node.i, node.w) : 0;
+      node.wrApron = typeof ap === "number" && isFinite(ap) && ap > 0 ? Math.min(ap, 20) : 0;
+    } catch (wrErr) {
+      node.wrApron = 0;
+    }
+    try {
+      // The highway kit's guardrail (driver's left) and median barrier
+      // (right) stop the car as the engine's own walls do (WP10). Set before
+      // the engine's wall generators run, which then leave the node alone.
+      const wl = WR_get()._walls ? WR_get()._walls(node.i, node.w) : null;
+      if (wl) {
+        if (typeof wl.left === "number" && isFinite(wl.left) && wl.left > node.w) node.lWallDist = wl.left;
+        if (typeof wl.right === "number" && isFinite(wl.right) && wl.right > node.w) node.rWallDist = wl.right;
+      }
+    } catch (wrErr) {}
+  };
+  // Apron (WP8) at a road projection l (node l.n, fraction l.t to the next
+  // node): metres added to the flat strip of the terrain. 0 on the rural road.
+  const WR_apron = l => {
+    if (!WR_decoC()) return 0;
+    const a = l.n;
+    const b = a && a.next;
+    const wa = a && a.wrApron > 0 ? a.wrApron : 0;
+    const wb = b && b.wrApron > 0 ? b.wrApron : 0;
+    return wa === wb ? wa : wa + l.t * (wb - wa);
+  };
+  // --- Decoration gates (seam S5). Each returns the native answer on the
+  // rural road and in a world without a decoration table. ---
+  // Road walls, fences, guardrails, caps and end markers allowed at a node.
+  const WR_wallsAt = node => !(WR_decoC() && node && node.wrDeco && node.wrDeco.walls === false);
+  // Vegetation edgeDist metres outside the carriageway of the segment that
+  // starts at node: 0 none, 1 grass only, 3 grass and trees.
+  const WR_vegLevel = (node, edgeDist) => {
+    const d = node && node.wrDeco;
+    if (!d) return 3;
+    return edgeDist < d.grass ? 0 : edgeDist < d.trees ? 1 : 3;
+  };
+  // Edge distance of world (x, z) for a decoration gate. edgeDist is the
+  // engine's (ii: from the segment whose node normal lines bracket the
+  // point). Inside a tight turn those lines cross a few metres from the road,
+  // and past the crossing the bracketing segment need not be the nearest, so
+  // ii can overstate the distance (by about a metre 12 m inside an 80° turn in
+  // two nodes). The chords of the two segments either side are checked too; a
+  // chord lies inside the curve, so this only ever makes a gate stricter.
+  const WR_edgeNear = (node, edgeDist, x, z) => {
+    let e = edgeDist;
+    let a = node;
+    for (let k = 0; k < 2 && a.prev; k++) a = a.prev;
+    for (let k = 0; k < 5 && a && a.next; k++, a = a.next) {
+      const b = a.next;
+      const dx = b.p.x - a.p.x;
+      const dz = b.p.z - a.p.z;
+      const len2 = dx * dx + dz * dz;
+      if (!(len2 > 0)) continue;
+      let u = ((x - a.p.x) * dx + (z - a.p.z) * dz) / len2;
+      u = u < 0 ? 0 : u > 1 ? 1 : u;
+      const d = Math.hypot(a.p.x + u * dx - x, a.p.z + u * dz - z) - (a.w + u * (b.w - a.w));
+      if (d < e) e = d;
+    }
+    return e;
+  };
+  // Record the vegetation level of near-terrain vertex t (row * res1 + col,
+  // as heights and treeMask; at world x, z) on its cell, for the grass
+  // placer. A grass blade or bush lands up to half a metre from its vertex on
+  // each axis (Ao), so the vertex must be that much farther out for the blade
+  // to stay outside the grass band, and a vertex that close to a zone line
+  // (the normal line of the node where a zone starts) takes the stricter zone.
+  const WR_GRASS_JITTER = Math.SQRT1_2;
+  const WR_ahead = (node, x, z) => node.n.z * (x - node.p.x) - node.n.x * (z - node.p.z);
+  const WR_vegOf = (d, edge) => (!d ? 3 : d.grass > 0 && edge < d.grass + WR_GRASS_JITTER ? 0 : edge < d.trees ? 1 : 3);
+  // A suburban world's cul-de-sacs (WP18): paving at world (x, z), within a
+  // blade's reach, where no grass grows. The facade says once whether its
+  // world has any (_paves); the others never pay for the call.
+  let WR_pavedFn;
+  const WR_pavedAt = (x, z) => {
+    if (WR_pavedFn === undefined) {
+      try {
+        const w = WR_get();
+        WR_pavedFn = w && typeof w._pavedAt === "function" && typeof w._paves === "function" && w._paves() === true ? w._pavedAt : null;
+      } catch (wrErr) {
+        WR_pavedFn = null;
+      }
+    }
+    if (!WR_pavedFn) return false;
+    try {
+      return WR_pavedFn(x, z) === true;
+    } catch (wrErr) {
+      return false;
+    }
+  };
+  const WR_vegNear = (cell, t, node, edgeDist, x, z) => {
+    const size = cell.res1 * cell.res1;
+    if (!cell.wrVeg || cell.wrVeg.length !== size) cell.wrVeg = new Uint8Array(size);
+    if (!node) {
+      cell.wrVeg[t] = 3;
+      return;
+    }
+    const d = node.wrDeco;
+    const dPrev = node.prev ? node.prev.wrDeco : d;
+    const dNext = node.next ? node.next.wrDeco : d;
+    if (!d && !dPrev && !dNext) {
+      cell.wrVeg[t] = 3;
+      return;
+    }
+    const edge = WR_edgeNear(node, edgeDist, x, z);
+    let level = WR_vegOf(d, edge);
+    if (dPrev !== d && WR_ahead(node, x, z) < WR_GRASS_JITTER) level = Math.min(level, WR_vegOf(dPrev, edge));
+    if (dNext !== d && WR_ahead(node.next, x, z) > -WR_GRASS_JITTER) level = Math.min(level, WR_vegOf(dNext, edge));
+    if (level > 0 && WR_pavedAt(x, z)) level = 0;
+    cell.wrVeg[t] = level;
+  };
+  // A suburban or urban world's building stands at world (x, z) (WP18,
+  // WP19): no tree there.
+  const WR_builtAt = (x, z) => {
+    try {
+      const w = WR_get();
+      return !!w && typeof w._builtAt === "function" && w._builtAt(x, z) === true;
+    } catch (wrErr) {
+      return false;
+    }
+  };
+  // A near tree at world (x, z), edgeDist outside the carriageway by ii.
+  const WR_nearTreeOk = (node, edgeDist, x, z) => (!(node && node.wrDeco) || WR_vegLevel(node, WR_edgeNear(node, edgeDist, x, z)) === 3) && !WR_builtAt(x, z);
+  // Trees and field walls cleared at world (x, z), beyond the near terrain.
+  const WR_clearAt = (x, z) => {
+    try {
+      return WR_get()._clearAt(x, z) === true;
+    } catch (wrErr) {
+      return false;
+    }
+  };
+  // A roadside object (engine type name) at node index k: warning signs
+  // follow the zone's signs flag; wall caps and verge (wall-end) markers its
+  // walls flag; anything else (bridge supports) stays.
+  const WR_objectOk = (type, k) => {
+    if (type !== "WarningSign" && type !== "WallCap" && type !== "VergeMarker") return true;
+    let d = null;
+    try {
+      d = WR_get()._decoAt(k);
+    } catch (wrErr) {
+      return true;
+    }
+    if (!d) return true;
+    return type === "WarningSign" ? d.signs !== false : d.walls !== false;
+  };
+  // Trim a road wall segment (startNode .. endNode, both drawn) to the nodes
+  // whose zone allows walls: the first allowed run from its start. A segment
+  // that loses an end is a copy, so the generator's own record (which a later
+  // contiguous segment updates) is untouched. Null when nothing is left.
+  const WR_wallSeg = e => {
+    if (!WR_decoC()) return e;
+    let s = e.startNode;
+    const end = e.endNode;
+    while (s && s.i < end.i && !WR_wallsAt(s)) s = s.next;
+    if (!s || s.i >= end.i) return null;
+    let t = s;
+    while (t.i < end.i && t.next && WR_wallsAt(t.next)) t = t.next;
+    if (t.i - s.i < 1) return null;
+    if (s === e.startNode && t === end) return e;
+    const c = new e.constructor(s, t, e.type, e.distance);
+    c.contiguousStart = s === e.startNode && e.contiguousStart;
+    return c;
+  };
+  // Collision distance of a road wall at a node: in a guided world never
+  // inside the node's carriageway plus verge, wherever the segment's own
+  // distance came from (the rule laneRestampAhead applies on the rural road).
+  const WR_wallMag = (node, dist) => (WR_onC() ? Math.max(dist, node.w + Ut) : dist);
+  // Autopilot speed limit at the car (m/s): the lowest per-node vmax over the
+  // next WR_VMAX_NODES nodes, each raised by the distance from the car (x, z)
+  // left to brake for it at WR_VMAX_DECEL (v^2 = vmax^2 + 2 a d). A node's
+  // limit holds from that node on, so the one the car is past (the vehicle
+  // node) applies now. Infinity when nothing ahead has a limit, and always on
+  // the rural road. While the limit binds, the autopilot brakes with
+  // WR_VMAX_BRAKE per unit of relative overspeed (the native gain is 1, which
+  // needs ~15% overspeed to follow a 2 m/s^2 curve).
+  const WR_VMAX_DECEL = 2;
+  const WR_VMAX_NODES = 40;
+  const WR_VMAX_BRAKE = 8;
+  // Share of the limit below it over which the throttle fades out while the
+  // autopilot holds a limit (native: 20% of its target).
+  const WR_VMAX_HOLD = 0.02;
+  const WR_vmaxAhead = (node, x, z) => {
+    if (!node || !WR_on()) return Infinity;
+    let lim = Infinity;
+    let d = 0;
+    for (let j = 0; j < WR_VMAX_NODES && node; j++) {
+      if (node.vmax > 0) {
+        const v = Math.sqrt(node.vmax * node.vmax + 2 * WR_VMAX_DECEL * d);
+        if (v < lim) lim = v;
+      }
+      const nx = node.next;
+      if (!nx) break;
+      const ex = nx.p.x - node.p.x;
+      const ez = nx.p.z - node.p.z;
+      const len = Math.sqrt(ex * ex + ez * ez);
+      // First edge: only what is left of it in front of the car.
+      d += j === 0 && len > 0 ? Math.max(0, len - Math.max(0, ((x - node.p.x) * ex + (z - node.p.z) * ez) / len)) : len;
+      node = nx;
+    }
+    return lim;
+  };
+  // Autopilot cruise speed on a straight (m/s). The engine cruises at a share
+  // of the vehicle's top speed (native: topSpeed * 0.6 in a lane, 0.8 on the
+  // centre line), 97 km/h for the Roadster. Where a guided world sets a limit
+  // at the car's node, the straight-road target is raised to 10% over it (up
+  // to 95% of the top speed), so on a straight the limit binds and the car
+  // holds it (WR_vmaxAhead, WR_VMAX_HOLD): a highway is driven at 130 km/h.
+  // Bends still slow it as before. Rural: the native speed.
+  const WR_cruiseTop = (native, node, topSpeed) => {
+    if (!WR_onC() || !node || !(node.vmax > 0)) return native;
+    return Math.max(native, Math.min(node.vmax * 1.1, topSpeed * 0.95));
+  };
   const laneNextWidth = prevW => {
     laneSync();
     return Yt;
@@ -3492,6 +4439,10 @@
   // texture is flattened to clean asphalt first so its baked centre line is gone.
   Xt.onBeforeCompile = e => {
     e.uniforms.uMarkings = laneU.uMarkings;
+    try {
+      laneU.uHand.value = WR_hand();
+    } catch (wrErr) {}
+    e.uniforms.uHand = laneU.uHand;
     e.vertexShader = e.vertexShader.replace(
       "#include <common>",
       "#include <common>\n  attribute vec3 laneParam;\n  varying vec3 vLaneParam;\n"
@@ -3502,11 +4453,11 @@
     );
     e.fragmentShader = e.fragmentShader.replace(
       "#include <map_pars_fragment>",
-      "#include <map_pars_fragment>\n  varying vec3 vLaneParam;\n  uniform float uMarkings;\n"
+      "#include <map_pars_fragment>\n  varying vec3 vLaneParam;\n  uniform float uMarkings;\n  uniform float uHand;\n"
     );
     e.fragmentShader = e.fragmentShader.replace(
       "#include <map_fragment>",
-      "#include <map_fragment>\n\n  if(uMarkings > 0.5) {\n    float hw = max(0.5, vLaneParam.x);        // local road half-width (m)\n    float total = max(1.0, vLaneParam.y);     // lane count across the road\n    float dratio = vLaneParam.z;              // divider offset / half-width\n    float S = (vUv.x - 0.5) * 2.0 * hw;        // signed lateral position (m)\n    float laneW = 2.0 * hw / total;\n    float divOff = hw * dratio;\n    float bwd = total * (1.0 + dratio) * 0.5;  // oncoming-lane count\n    float aa = 0.05;\n    float lw = 0.10;                           // half line width (m)\n    // flatten texture to clean asphalt (removes any baked-in markings)\n    float gy = min(dot(diffuseColor.rgb, vec3(0.3333)), 0.46);\n    diffuseColor.rgb = vec3(gy);\n    float k = floor((S - divOff) / laneW + 0.5);\n    float boundary = divOff + k * laneW;\n    // same-direction lane lines: dashed (longitudinal UV drives the dash)\n    float dash = step(0.4, fract(vUv.y * 0.5));\n    // fade a lane line as it nears the carriageway edge, so a lane that grows in\n    // (or merges out) as the road widens/narrows appears/disappears smoothly\n    float edgeFade = smoothstep(hw - 0.10, hw - 0.45, abs(boundary));\n    float laneLine = 0.0;\n    if(abs(k) >= 1.0) {\n      laneLine = (1.0 - smoothstep(lw - aa, lw + aa, abs(S - boundary))) * dash * edgeFade;\n    }\n    // edge lines: solid\n    float edge = 1.0 - smoothstep(lw - aa, lw + aa, abs(abs(S) - (hw - 0.30)));\n    float white = max(laneLine, edge);\n    diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.93, 0.93, 0.93), white);\n    // opposing-traffic divider: solid yellow (only when there are oncoming lanes)\n    if(bwd > 0.5) {\n      float yellow = 1.0 - smoothstep(lw - aa, lw + aa, abs(S - divOff));\n      diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.90, 0.74, 0.20), yellow);\n    }\n  }\n"
+      "#include <map_fragment>\n\n  if(uMarkings > 0.5) {\n    float hw = max(0.5, vLaneParam.x);        // local road half-width (m)\n    float total = max(1.0, vLaneParam.y);     // lane count across the road\n    float dratio = vLaneParam.z;              // divider offset / half-width\n    float S = (0.5 - vUv.x) * 2.0 * hw * uHand; // lateral position (m), + toward the ego side\n    float laneW = 2.0 * hw / total;\n    float divOff = hw * dratio;\n    float bwd = total * (1.0 + dratio) * 0.5;  // oncoming-lane count\n    float aa = 0.05;\n    float lw = 0.10;                           // half line width (m)\n    // flatten texture to clean asphalt (removes any baked-in markings)\n    float gy = min(dot(diffuseColor.rgb, vec3(0.3333)), 0.46);\n    diffuseColor.rgb = vec3(gy);\n    float k = floor((S - divOff) / laneW + 0.5);\n    float boundary = divOff + k * laneW;\n    // same-direction lane lines: dashed (longitudinal UV drives the dash)\n    float dash = step(0.4, fract(vUv.y * 0.5));\n    // fade a lane line as it nears the carriageway edge, so a lane that grows in\n    // (or merges out) as the road widens/narrows appears/disappears smoothly\n    float edgeFade = smoothstep(hw - 0.10, hw - 0.45, abs(boundary));\n    float laneLine = 0.0;\n    if(abs(k) >= 1.0) {\n      laneLine = (1.0 - smoothstep(lw - aa, lw + aa, abs(S - boundary))) * dash * edgeFade;\n    }\n    // edge lines: solid\n    float edge = 1.0 - smoothstep(lw - aa, lw + aa, abs(abs(S) - (hw - 0.30)));\n    float white = max(laneLine, edge);\n    diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.93, 0.93, 0.93), white);\n    // opposing-traffic divider: solid yellow (only when there are oncoming lanes)\n    if(bwd > 0.5) {\n      float yellow = 1.0 - smoothstep(lw - aa, lw + aa, abs(S - divOff));\n      diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.90, 0.74, 0.20), yellow);\n    }\n  }\n"
     );
   };
   let Jt = lt.wallGenHorizon;
@@ -3928,6 +4879,9 @@
       i.gfa = i.n.gfa + i.t * (i.n.next.gfa - i.n.gfa);
       i.ga = Math.max(Math.abs(i.g), Math.abs(i.h)) / 3.6;
       i.w += Ut + i.ga;
+      if (WR_decoC()) {
+        i.w += WR_apron(i);
+      }
       i.y -= 0.01 + i.gfa * 0.01;
       i.ga = 1 - i.ga * i.ga;
       ai.rm = 4 + Math.min(0.75, Math.max(0.4, i.ga)) * 16;
@@ -4056,6 +5010,7 @@
         }
         this.heights[t] = s;
         this.roadProx[t] = i;
+        if (WR_decoC()) WR_vegNear(this, t, n.n, i, a, o);
         this.treeMask[t] = 0;
         this.verts[e] = a - this.tileset.origin.x;
         this.verts[e + 1] = s - this.tileset.origin.y;
@@ -4711,6 +5666,9 @@
     clearCache() {
       if (!(this.cacheCount <= this.maxCached)) {
         for (vi.ox in this.cache) {
+          if (!this.cacheAccess[vi.ox]) {
+            this.cacheAccess[vi.ox] = {};
+          }
           for (vi.oz in this.cache[vi.ox]) {
             if (this.cacheAccess[vi.ox][vi.oz]) {
               this.cacheAccess[vi.ox][vi.oz] = false;
@@ -6494,8 +7452,8 @@
       if (e.i - t.i < 1) {
         if (e.i == t.i) {
           this.p.copy(e.p);
-          this.p.x += e.n.x * (Yt + 1.1) * this.side;
-          this.p.z += e.n.z * (Yt + 1.1) * this.side;
+          this.p.x += e.n.x * ((WR_onC() ? e.w : Yt) + 1.1) * this.side;
+          this.p.z += e.n.z * ((WR_onC() ? e.w : Yt) + 1.1) * this.side;
           ta.addObject(ea.WallCap, this.p, Math.PI - e.a, e.i);
         }
         return null;
@@ -6531,7 +7489,7 @@
       this.mesh.material = Jn;
     }
     getDistFromGradient(e) {
-      return Yt + 1;
+      return (WR_onC() && this.drawNode ? this.drawNode.w : Yt) + 1;
     }
     drawSegment(e) {
       this.seg = e;
@@ -6727,6 +7685,9 @@
       this.active.splice(a, 0, e);
     }
     addObject(e, t, i, s, n = null) {
+      if (WR_decoC() && !WR_objectOk(e, s)) {
+        return;
+      }
       if (!(e in $n)) {
         console.error("Unrecognised roadside object type ", e);
         return;
@@ -7824,10 +8785,15 @@
       if (!e) {
         return;
       }
+      e = WR_wallSeg(e);
+      if (!e) {
+        return;
+      }
       let t = e.startNode;
       while (t.i < e.endNode.i) {
-        if (!t.rWallDist || t.rWallDist > e.distance) {
-          t.rWallDist = e.distance;
+        const wrDist = WR_wallMag(t, e.distance);
+        if (!t.rWallDist || t.rWallDist > wrDist) {
+          t.rWallDist = wrDist;
           t.wallSide = -1;
         }
         t = t.next;
@@ -7838,10 +8804,15 @@
       if (!e) {
         return;
       }
+      e = WR_wallSeg(e);
+      if (!e) {
+        return;
+      }
       let t = e.startNode;
       while (t.i < e.endNode.i) {
-        if (!t.lWallDist || t.lWallDist > -e.distance) {
-          t.lWallDist = -e.distance;
+        const wrDist = WR_wallMag(t, -e.distance);
+        if (!t.lWallDist || t.lWallDist > wrDist) {
+          t.lWallDist = wrDist;
           t.wallSide = 1;
         }
         t = t.next;
@@ -7964,13 +8935,14 @@
           var e;
           var t;
           var i;
-          if (this.placementNode.da < -0.1) {
+          if (this.placementNode.da * WR_hand() < -0.1) {
             s = Fa - ((e = this.placementNode.prev) === null || e === undefined || (t = e.prev) === null || t === undefined || (i = t.prev) === null || i === undefined ? undefined : i.a) || this.placementNode.a;
             this.placementPos.set(this.placementNode.p.x + this.placementNode.n.x * (this.placementNode.w + 1), this.placementNode.p.y, this.placementNode.p.z + this.placementNode.n.z * (this.placementNode.w + 1));
           } else {
             s = Fa - this.placementNode.a;
             this.placementPos.set(this.placementNode.p.x - this.placementNode.n.x * (this.placementNode.w + 1), this.placementNode.p.y, this.placementNode.p.z - this.placementNode.n.z * (this.placementNode.w + 1));
           }
+          WR_mirrorSign(this.placementPos, this.placementNode);
           if (this.turnTail.i >= this.lastSignIndex && this.turnTail.i - this.lastSignIndex < 5) {
             this.combineWithLastGradSign(this.turnTail.i, s);
           }
@@ -8039,12 +9011,13 @@
           var i;
           var s;
           e = Fa - this.placementNode.a;
-          if (this.placementNode.da < -0.1) {
+          if (this.placementNode.da * WR_hand() < -0.1) {
             this.placementPos.set(this.placementNode.p.x + this.placementNode.n.x * (this.placementNode.w + 1), this.placementNode.p.y, this.placementNode.p.z + this.placementNode.n.z * (this.placementNode.w + 1));
             e = Fa - ((t = this.placementNode.prev) === null || t === undefined || (i = t.prev) === null || i === undefined || (s = i.prev) === null || s === undefined ? undefined : s.a) || this.placementNode.a;
           } else {
             this.placementPos.set(this.placementNode.p.x - this.placementNode.n.x * (this.placementNode.w + 1), this.placementNode.p.y, this.placementNode.p.z - this.placementNode.n.z * (this.placementNode.w + 1));
           }
+          WR_mirrorSign(this.placementPos, this.placementNode);
           this.lastSignIndex = this.gradTail.i;
           this.lastSignPos.copy(this.placementPos);
           this.lastSignRot = e;
@@ -9806,13 +10779,13 @@
           };
           s = ii(e.position[0] * Tt + this.originPos.x, e.position[1] * Tt + this.originPos.z, this.originNode, false);
           s.e = Ut + Math.abs(s.da);
-          if (s.d - (s.w + s.e) > 2) {
+          if (s.d - (s.w + s.e) > 2 && (!WR_decoC() || WR_nearTreeOk(s.n, s.d - s.w, e.position[0] * Tt + this.originPos.x, e.position[1] * Tt + this.originPos.z))) {
             this.trees.push(e);
           }
         }
       } else if (this.originNode.dswl || this.originNode.dswr) {
         let e = ii(this.originPos.x + 5, this.originPos.z + 5, this.originNode);
-        if (e.d < e.w + 4 && (e.s > 0 && this.originNode.dswl || e.s < 0 && this.originNode.dswr)) {
+        if (e.d < e.w + 4 && (e.s > 0 && this.originNode.dswl || e.s < 0 && this.originNode.dswr) && (!WR_decoC() || WR_nearTreeOk(e.n, e.d - e.w, this.originPos.x + 5, this.originPos.z + 5))) {
           let t = (e.w + 2 - e.d) / 10;
           if (t > 0 && t < 0.2) {
             this.trees.push({
@@ -9874,8 +10847,8 @@
         if (Mo.r < 2) {
           Mo.tm *= Mo.r / 2;
         }
-        this.treeMask[Mo.ind] = Mo.tm;
-        if (this.renderFoliage && (Mo.grassProb = Mo.j < this.res1 && Mo.r > 0.2 && Mo.r < 20 ? Mo.h > 2 ? this.grads[Mo.ind] < 0.2 ? 1 : 0.4 - this.grads[Mo.ind] : Mo.h - 1 : 0, Mo.grassProb > bo.next())) {
+        this.treeMask[Mo.ind] = this.wrVeg && this.wrVeg[Mo.ind] < 3 ? 0 : Mo.tm;
+        if (this.renderFoliage && !(this.wrVeg && this.wrVeg[Mo.ind] === 0) && (Mo.grassProb = Mo.j < this.res1 && Mo.r > 0.2 && Mo.r < 20 ? Mo.h > 2 ? this.grads[Mo.ind] < 0.2 ? 1 : 0.4 - this.grads[Mo.ind] : Mo.h - 1 : 0, Mo.grassProb > bo.next())) {
           if (Mo.r < Ut) {
             Mo.h -= Ut - Mo.r;
           } else {
@@ -10397,7 +11370,7 @@
                   this.leftWallNodes.push(Po.rd.n);
                   Po.leftIndex = this.wallsToDraw.length;
                 }
-                Po.d = Lo + 0.1;
+                Po.d = (WR_onC() ? Po.rd.n.w + 1.25 : Lo) + 0.1;
                 Po.na.set(Po.rd.n.p.x - Po.rd.n.n.x * Po.d * Po.rd.s, Po.rd.n.p.z - Po.rd.n.n.z * Po.d * Po.rd.s);
                 this.wallsToDraw.push([Po.node[0], Po.node[1], Po.na.x - this.originPos.x - Po.offset[0], Po.na.y - this.originPos.z - Po.offset[1], Po.rd.n]);
                 this.wallOffsets.push(Po.offset);
@@ -10471,8 +11444,12 @@
           Po.nextVert.x += Po.fieldToTile.x;
           Po.nextVert.y += Po.fieldToTile.z;
           Po.byWater = Po.h < 5;
+          Po.wrClear = WR_decoC() && WR_clearAt(Po.nextVert.x + this.originPos.x, Po.nextVert.y + this.originPos.z);
+          if (Po.wrClear) {
+            Po.byWater = true;
+          }
           Po.h -= Po.hOffset;
-          if (Po.nearWall && jh.value.detailLodIndex > 0) {
+          if (Po.nearWall && jh.value.detailLodIndex > 0 && !Po.wrClear) {
             this.verts[this.curVertIndex++] = Po.nextVert.x + Po.ti.x * 0.2;
             this.verts[this.curVertIndex++] = Po.h;
             this.verts[this.curVertIndex++] = Po.nextVert.y + Po.ti.y * 0.2;
@@ -10557,10 +11534,10 @@
           Po.target = this.leftWallNodes[Po.ci + 1];
           if (Po.target.i - Po.curNode.i < 30) {
             while (Po.curNode.i <= Po.target.i) {
-              Po.curNode.dswl = Lo;
+              if (WR_wallsAt(Po.curNode)) Po.curNode.dswl = WR_onC() ? Po.curNode.w + 1.25 : Lo;
               Po.curNode = Po.curNode.next;
             }
-          } else if (!Po.curNode.prev?.dswl) {
+          } else if (!Po.curNode.prev?.dswl && WR_wallsAt(Po.curNode)) {
             Po.curNode.dsel = true;
           }
         }
@@ -10573,10 +11550,10 @@
           Po.target = this.rightWallNodes[Po.ci + 1];
           if (Po.target.i - Po.curNode.i < 30) {
             while (Po.curNode.i <= Po.target.i) {
-              Po.curNode.dswr = -Lo;
+              if (WR_wallsAt(Po.curNode)) Po.curNode.dswr = WR_onC() ? -(Po.curNode.w + 1.25) : -Lo;
               Po.curNode = Po.curNode.next;
             }
-          } else if (!Po.curNode.prev?.dswr) {
+          } else if (!Po.curNode.prev?.dswr && WR_wallsAt(Po.curNode)) {
             Po.curNode.dser = true;
           }
         }
@@ -10819,6 +11796,9 @@
         Zo.index = e * this.res1 * 3 + Zo.i * 3;
         Zo.index3 = e * this.res1 + Zo.i;
         Zo.tm = this.treeMap[Zo.index3];
+        if (Zo.tm != 0 && WR_decoC() && WR_clearAt(this.originPos.x + e * 10 + 5, this.originPos.z + Zo.i * 10 + 5)) {
+          Zo.tm = 0;
+        }
         if (Zo.tm != 0 && (Zo.doContinue = false, this.heights[Zo.index3] < 0 && (this.treeMask[Zo.index3] = 0, Zo.doContinue = true), this.heights[Zo.index3 + 1] < 0 && (this.treeMask[Zo.index3 + 1] = 0, Zo.doContinue = true), this.heights[Zo.index3 + this.res1] < 0 && (this.treeMask[Zo.index3 + this.res1] = 0, Zo.doContinue = true), this.heights[Zo.index3 + 1 + this.res1] < 0 && (this.treeMask[Zo.index3 + 1 + this.res1] = 0, Zo.doContinue = true), !Zo.doContinue)) {
           if (this.grads[Zo.index] > 0.2) {
             this.treeMask[Zo.index3] = 0;
@@ -11078,9 +12058,10 @@
       let s = t.topography;
       this.topoIndex = this.topoList.indexOf(s);
       delete this.heightmap;
-      this.heightmap = new wi(e, Vs.topography[s].heightmap);
-      bt(Vs.topography[s].smoothWindow);
-      Vt(Vs.topography[s].roadWidth);
+      const wrTerrain = WR_terrain(Vs.topography[s], s);
+      this.heightmap = WR_heightmap(e, wrTerrain, wi);
+      bt(wrTerrain.smoothWindow);
+      Vt(wrTerrain.roadWidth);
       if (!Hs) {
         this.initSea();
       }
@@ -13609,6 +14590,10 @@
       return this.sceneMeta;
     }
     set(e, t, i = false) {
+      if (e == "sceneName" && t === "Planet") {
+        console.warn("SceneConfig: the Off-world (Planet) scene is unavailable (its assets are not shipped); staying on " + this.value.sceneName);
+        return;
+      }
       if (i || !d.value) {
         if (e == "verticalFov") {
           Ct = t;
@@ -13627,7 +14612,10 @@
       for (t in this.value) {
         e = window.localStorage.getItem(Dh[t]) || Ch[t];
         if (t == "sceneName") {
-          if (!(e in yh)) {
+          if (e === "Planet") {
+            console.warn("SceneConfig: the Off-world (Planet) scene is unavailable (its assets are not shipped); loading Hills");
+            e = Ch.sceneName;
+          } else if (!(e in yh)) {
             console.warn("Loaded unrecognsied scene name " + e + ", restoring default");
             e = Ch.sceneName;
           }
@@ -13710,7 +14698,7 @@
       } catch (Cu) {}
     }
     getConfigKey() {
-      return this.value.seed + "_" + this.value.sceneName + "_" + this.value.topography;
+      return this.value.seed + "_" + this.value.sceneName + "_" + this.value.topography + WR_suffix();
     }
   }();
   var jh = Nh;
@@ -13882,8 +14870,9 @@
       return this.playerProfile;
     }
     recordSeed(e) {
-      if (!this.playerProfile.seeds.includes(e)) {
-        this.playerProfile.seeds.push(e);
+      const pdSeeds = this.playerProfile && this.playerProfile.seeds;
+      if (Array.isArray(pdSeeds) && !pdSeeds.includes(e)) {
+        pdSeeds.push(e);
       }
     }
     savePlayerProfile() {
@@ -14155,7 +15144,7 @@
           if (!this.extendMidline()) {
             this.generationResets++;
           }
-          if (this.antiTargetRevert == 320 || this.generationResets > this.maxResets || si.tail.prev == null) {
+          if (!WR_gateC() && (this.antiTargetRevert == 320 || this.generationResets > this.maxResets || si.tail.prev == null)) {
             this.generationResets = 0;
             this.antiTargetRevert = 15;
             console.error("Bad seed ", si.head.a);
@@ -14255,6 +15244,7 @@
       this.revert();
       laneSync();
       this.rand = new window.alea(e);
+      WR_begin(e, jh.initialNode, t);
       si.head = {
         i: 0,
         p: new r.W(t.x, this.heightmap.getXZ(t.x, t.z, this.heightmap.midlineDepth), t.z),
@@ -14262,7 +15252,7 @@
           x: 1,
           z: 0
         },
-        a: Math.PI / 2,
+        a: WR_pose0() ? WR_pose0().a : Math.PI / 2,
         da: 0,
         t: 0,
         c: new r.W(),
@@ -14276,6 +15266,7 @@
         prev: null
       };
       laneStampNode(si.head);
+      WR_stamp(si.head);
       si.tail = si.head;
       si.vehicleNode = si.head;
       si.vehicleIndex = si.head.i;
@@ -14422,6 +15413,7 @@
       cl.gradLon = (cl.feelAvg - cl.feelA) / cl.feelDist;
       cl.gradLon /= dl;
       cl.bT = 0;
+      if (!WR_gate(this)) {
       if (cl.feelDif !== 0) {
         cl.bT = (cl.feelAvg - cl.feelA) / cl.feelDif;
       }
@@ -14603,7 +15595,7 @@
           if (pl.shouldBridge || this.trackRevertCount > 5 && this.bridge.spawnNode && si.tail.i - this.bridge.spawnNode.i < this.antiTargetRevert) {
             this.bridging = true;
             this.improveBridgeStartNode();
-            this.bridge.landing.y = (this.bridge.spawnNode.p.y + this.bridge.landing.y) / 2;
+            this.bridge.landing.y = (WR_rawY(this.bridge.spawnNode, this) + this.bridge.landing.y) / 2;
             this.bridge.height = this.bridge.landing.y;
           }
           this.didExtend = false;
@@ -14632,7 +15624,7 @@
             this.antiTargetTriggerCount = 0;
             pl.revertDistance = this.antiTargetRevert;
           }
-          pl.resetIndex = si.tail.i - pl.revertDistance;
+          pl.resetIndex = Math.max(si.tail.i - pl.revertDistance, WR_floor());
           while (si.tail.i > pl.resetIndex) {
             if (!si.tail.bridge && si.tail.prev?.bridge) {
               for (pl.bn = si.tail.prev; pl.bn?.bridge;) {
@@ -14730,6 +15722,9 @@
       if (this.isStraight) {
         cl.bT = 0;
       }
+      } else {
+        cl.bT = WR_steer(si.tail.i);
+      }
       this.prevT = cl.bT;
       cl.bDir = si.tail.a - cl.bT * rl;
       if (cl.bDir < -Math.PI) {
@@ -14772,6 +15767,7 @@
         prev: si.tail
       };
       laneStampNode(i);
+      WR_stamp(i);
       if (this.bridging || this.isStraight && i.p.y <= 2) {
         i.bridge = true;
       }
@@ -14821,7 +15817,7 @@
       let e;
       let t;
       let i = this.bridge.spawnNode.prev;
-      let s = this.bridge.spawnNode.p.distanceToSquared(this.bridge.landing);
+      let s = WR_rawD2(this.bridge.spawnNode, this, this.bridge.landing);
       let n = new r.V();
       let a = new r.V();
       a.x = i.p.x - i.prev.p.x;
@@ -14830,8 +15826,8 @@
       n.set(this.bridge.landing.x - i.p.x, this.bridge.landing.z - i.p.z).normalize();
       t = a.dot(n);
       let o = a.dot(n);
-      for (let r = 0; r < 20 && i.prev && !(Math.abs(i.p.y - this.bridge.landing.y) > 2); r++) {
-        e = i.p.distanceToSquared(this.bridge.landing);
+      for (let r = 0; r < 20 && i.prev && !(Math.abs(WR_rawY(i, this) - this.bridge.landing.y) > 2); r++) {
+        e = WR_rawD2(i, this, this.bridge.landing);
         a.x = i.p.x - i.prev.p.x;
         a.y = i.p.z - i.prev.p.z;
         a.normalize();
@@ -14933,9 +15929,13 @@
       this.smoothWindowHead = this.smoothWindowHead.next;
     }
     update() {
+      if (WR_retractNow(this)) {
+        return false;
+      }
       if (si.tail.i < si.vehicleIndex + mt) {
         this.extendMidline();
         this.smoothHeight();
+        WR_regrow(this);
       } else if (si.tail.i - si.head.i > mt) {
         cl.n = si.head.next;
         delete si.head;
@@ -16378,7 +17378,10 @@
         this.checkIndex = this.checkNode.i;
         this.checkTilesetForNode(this.checkNode);
       } else if (this.overlapCheckNode.i < si.vehicleIndex + 1000) {
-        this.updateOverlapMap();
+        for (let wrJ = 0; wrJ < (WR_burst || 1); wrJ++) {
+          if (wrJ > 0 && !(this.overlapCheckNode.next && this.overlapCheckNode.i < si.vehicleIndex + 1000)) break;
+          this.updateOverlapMap();
+        }
       } else if (this.preStagedCells.length) {
         Nl.psc = this.preStagedCells.shift();
         delete this.preStagedCellMap[this.getCellKey(Nl.psc[0], Nl.psc[1])];
@@ -16717,9 +17720,14 @@
     }
     getHeight(e, t, i) {
       let s = this.nearGrid.testHeight(e.x, e.z);
-      return s || this.heightmap.getXZ(e.x, e.z, i);
+      return s || (i === undefined ? this.heightmap.getXZ(e.x, e.z) : this.heightmap.getXZ(e.x, e.z, i));
     }
     getOriginPose(e = 0) {
+      const wrPose = WR_pose0();
+      if (wrPose) {
+        this.vehicleOrigin.set(wrPose.x, this.getHeightAt(wrPose.x, wrPose.z), wrPose.z);
+        return this.vehicleOrigin;
+      }
       let t = new window.alea(Ze);
       let i = 0 + e * 500;
       let s = e * 500;
@@ -17802,7 +18810,7 @@
       console.log("Got a new record!");
     }
     submitRecord(e, t, i, s, n = "Anonymous") {
-      if (Wh.value) {
+      if (Wh.value && !WR_on()) {
         Wh.value.emit("challengeRecord", {
           key: i,
           topography: e,
@@ -17853,7 +18861,7 @@
       }
     }
     checkRecordBreak(e, t, i) {
-      return !(e < 1) && (this.tr = t.personal[od.view.topography][od.view.vehicle], (e < this.tr || this.tr < 0) && (t.personal[od.view.topography][od.view.vehicle] = e, true));
+      return !WR_on() && !(e < 1) && (this.tr = t.personal[od.view.topography][od.view.vehicle], (e < this.tr || this.tr < 0) && (t.personal[od.view.topography][od.view.vehicle] = e, true));
     }
     updateFastestMile(e) {
       nd.live.value += e * 1000 / 1000;
@@ -18656,7 +19664,7 @@
       if (!(_laneHalf > 0.2)) _laneHalf = Math.max(0.2, _hw - Ae.wheels.width / 2);
       // ego-lane centre derived from the local node geometry; egoRatio ramps with
       // the road so the line slides into the new lane exactly where the road does.
-      let _egoTarget = _hw * _egoRatio;
+      let _egoTarget = _hw * _egoRatio * WR_hand();
       this.roadEdgeProximity = (Yd.m.d * Yd.m.s - _egoTarget) / _laneHalf;
       if (this.roadEdgeProximity < 0) {
         this.roadEdgeProximity = Math.max(-1, Math.min(0, (this.roadEdgeProximity + 0.5) * 2));
@@ -18746,6 +19754,9 @@
       }
       this.inputs.steer = Math.max(Math.min(Ae.metrics.maxSteer, this.inputs.steer), -Ae.metrics.maxSteer);
       this.targetSpeed = this.lookahead;
+      const wrVmax = WR_vmaxAhead(si.vehicleNode, Ae.position.x, Ae.position.z);
+      const wrVmaxBound = wrVmax < this.targetSpeed;
+      if (wrVmaxBound) this.targetSpeed = wrVmax;
       if (Ae.speed > this.targetSpeed) {
         this.targetDecel = (this.targetSpeed * this.targetSpeed - Ae.speed * Ae.speed) / (Yd.dist * 2);
         this.inputs.accel = 0;
@@ -18754,11 +19765,13 @@
         } else {
           this.brakeThreshold = Math.max(1.05, 1.5 - this.bendinessMax * Ae.metrics.brake / 4);
         }
+        if (wrVmaxBound) this.brakeThreshold = Math.min(this.brakeThreshold, 1.01);
         this.brakeFactor = 1 + this.bendinessMax * 3;
         this.brakeFactor *= 1 - (Ae.slip * 5 + Math.abs(this.inputs.steer) * 3);
         if (Ae.speed / this.targetSpeed > this.brakeThreshold) {
           this.inputs.brake = Ae.speed / this.targetSpeed - 1;
           this.inputs.brake *= this.brakeFactor;
+          if (wrVmaxBound) this.inputs.brake = Math.max(this.inputs.brake, (Ae.speed / this.targetSpeed - 1) * WR_VMAX_BRAKE);
           this.inputs.brake = Math.min(1, this.inputs.brake);
         } else {
           this.inputs.brake = 0;
@@ -18769,6 +19782,7 @@
       } else {
         if (Ae.speed > this.targetSpeed * 0.8) {
           this.inputs.accel = Ae.metrics.accel * (1 - Math.max(0.1, (Ae.speed - this.targetSpeed * 0.8) / (this.targetSpeed * 0.2)));
+          if (wrVmaxBound) this.inputs.accel = Ae.metrics.accel * Math.min(1, Math.max(0.1, (this.targetSpeed - Ae.speed) / (this.targetSpeed * WR_VMAX_HOLD)));
         } else {
           this.inputs.accel = Ae.metrics.accel;
         }
@@ -18789,10 +19803,10 @@
     updateTarget() {
       const pdBend = Ae.metrics.bendSpeed || 15;
       if (Fe.value.autodriveSide == 0) {
-        this.lookahead = pdBend + this.bendinessVal * (Ae.metrics.topSpeed * 0.8 - pdBend);
+        this.lookahead = pdBend + this.bendinessVal * (WR_cruiseTop(Ae.metrics.topSpeed * 0.8, si.vehicleNode, Ae.metrics.topSpeed) - pdBend);
         this.maxTargetDist = 10 + Math.max(0, Math.min(this.lookahead, Ae.speed) - 10);
       } else {
-        this.lookahead = pdBend + this.bendinessVal * (Ae.metrics.topSpeed * 0.6 - pdBend);
+        this.lookahead = pdBend + this.bendinessVal * (WR_cruiseTop(Ae.metrics.topSpeed * 0.6, si.vehicleNode, Ae.metrics.topSpeed) - pdBend);
         this.maxTargetDist = Ae.wheels.length + 2 + Ae.speed / 4;
       }
       if (this.targetPos.distanceTo(Ae.position) < this.maxTargetDist) {
@@ -18825,7 +19839,8 @@
       // enabled the side setting is overridden to the forward lane — "None"
       // (road centre) and "Right" (oncoming lane) would drive the autopilot
       // head-on into traffic.
-      const adSide = trafficLaneCentred() ? -1 : Fe.value.autodriveSide;
+      // Right-hand traffic: the ego's side is +n (WR_hand() -1).
+      const adSide = WR_hand() * (trafficLaneCentred() ? -1 : Fe.value.autodriveSide);
       const adOffset =
         (adNode.laneIsDefault === false && adNode.laneEgoRatio != null
           ? adNode.laneEgoRatio * adNode.w
@@ -19652,14 +20667,22 @@
           if (si.vehicleNode) {
             const _mp = ii(Ae.position.x, Ae.position.z, si.vehicleNode, true);
             if (_mp) {
-              // Lane position relative to the EGO LANE CENTER. With multi-lane
-              // roads the engine publishes the resolved lane geometry on
-              // window.LaneRoads._resolved; use it when present and non-default.
-              let _geom = null;
-              try { _geom = (typeof window !== "undefined" && window.LaneRoads) ? window.LaneRoads._resolved : null; } catch (_g) { _geom = null; }
-              if (_geom && !_geom.isDefault) {
-                _moff = (_mp.d * _mp.s) - _geom.egoCenterSigned; // signed deviation from ego-lane center
-                _mhalf = _geom.laneWidth / 2; // lane half-width (center to boundary)
+              // Lane position relative to the EGO LANE CENTER, from the lane
+              // stamps of the road under the car, so a lane change tapering in,
+              // or a guided world's stamps, apply exactly where the road
+              // changes. _mp.n is the node behind the car and _mp.t the
+              // fraction to the next one; the lane fields are interpolated
+              // along that segment like the half-width _mp.w, so the lane
+              // centre moves smoothly through a taper.
+              const _ln = _mp.n;
+              if (_ln && _ln.laneIsDefault === false && _ln.laneEgoRatio != null && _ln.laneWidth > 0) {
+                const _lx = _ln.next && _ln.next.laneIsDefault === false && _ln.next.laneEgoRatio != null && _ln.next.laneWidth > 0 ? _ln.next : _ln;
+                const _lt = _mp.t || 0;
+                const _ler = _ln.laneEgoRatio + (_lx.laneEgoRatio - _ln.laneEgoRatio) * _lt;
+                // The stamp measures toward the ego's side (the driver's left
+                // in left-hand traffic); d * s is + to the left.
+                _moff = (_mp.d * _mp.s) - WR_hand() * _ler * _mp.w; // signed deviation from ego-lane center
+                _mhalf = (_ln.laneWidth + (_lx.laneWidth - _ln.laneWidth) * _lt) / 2; // lane half-width (center to boundary)
               } else {
                 // Default single carriageway: original behaviour. The engine
                 // treats |rawProx| = 0.5 as the nominal driving line, so the
@@ -20664,7 +21687,7 @@
       // side.
       const rnOffset =
         (e.laneIsDefault === false && e.laneEgoRatio != null ? e.laneEgoRatio * e.w : Yt / 2) *
-        (trafficLaneCentred() ? -1 : Fe.value.autodriveSide);
+        WR_hand() * (trafficLaneCentred() ? -1 : Fe.value.autodriveSide);
       if (this.autodrive) {
         this.setPose(e.p.x + e.n.x * rnOffset, e.p.y, e.p.z + e.n.z * rnOffset, Math.PI / 2 - t, true);
       } else {
@@ -21183,6 +22206,7 @@
     }
     pregenerate() {
       d.set(true);
+      WR_reset();
       el.sendUpdate("sceneConfigChange", {
         ...jh.value,
         initNode: jh.initialNode,
@@ -21543,6 +22567,7 @@
         this.camController.update(e);
         zl.update(e, t);
         trafficTick(e, this.vehicleController);
+        WR_tick(e);
       } catch (Cu) {
         console.error(Cu);
         this.onError(Cu.stack.toString());
@@ -22842,13 +23867,13 @@
   const Op = () => {
     const [e, t] = Object(s.useState)(false);
     const [i, n] = Object(s.useState)(Ze);
-    const [a, o] = Object(s.useState)(jh.value.sceneName);
+    const [a, o] = Object(s.useState)(WR_menuKind());
     const [r, h] = Object(s.useState)(jh.value.topography);
     const [l, d] = Object(s.useState)(false);
     const [c, p] = Object(s.useState)(false);
     const [u, g] = Object(s.useState)(false);
     const [m, x] = Object(s.useState)(Ze);
-    const [v, w] = Object(s.useState)(jh.value.sceneName);
+    const [v, w] = Object(s.useState)(WR_menuKind());
     const [f, b] = Object(s.useState)(jh.value.topography);
     const [A, y] = Object(s.useState)(false);
     Object(s.useEffect)(() => {
@@ -22885,12 +23910,13 @@
             },
             children: "scene"
           }), Object(vc.jsx)(Rp, {
-            options: ["HILLS", "OFF-WORLD"],
-            bgs: [Ap, yp],
-            selectedIndex: Ih.indexOf(v),
+            options: WR_menuOptions(),
+            bgs: WR_menuBgs(Ap),
+            selectedIndex: WR_menuKeys().indexOf(v),
             onSelectIndex: e => {
-              if (e < 2) {
-                w(Ih[e]);
+              const wrKeys = WR_menuKeys();
+              if (e < wrKeys.length) {
+                w(wrKeys[e]);
               }
             }
           }), Object(vc.jsx)("div", {
@@ -22901,7 +23927,7 @@
             },
             children: "road complexity"
           }), Object(vc.jsx)(Rp, {
-            options: ["STRAIGHT", "CASUAL", "EASY", "NORMAL", "HARD"],
+            options: WR_levelOptions(v, ["STRAIGHT", "CASUAL", "EASY", "NORMAL", "HARD"]),
             bgs: ["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAARgAAAA8CAYAAAC9xKUYAAAACXBIWXMAAAsTAAALEwEAmpwYAAAGkGlUWHRYTUw6Y29tLmFkb2JlLnhtcAAAAAAAPD94cGFja2V0IGJlZ2luPSLvu78iIGlkPSJXNU0wTXBDZWhpSHpyZVN6TlRjemtjOWQiPz4gPHg6eG1wbWV0YSB4bWxuczp4PSJhZG9iZTpuczptZXRhLyIgeDp4bXB0az0iQWRvYmUgWE1QIENvcmUgOS4wLWMwMDAgNzkuMTcxYzI3ZiwgMjAyMi8wOC8xNi0xODowMjo0MyAgICAgICAgIj4gPHJkZjpSREYgeG1sbnM6cmRmPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5LzAyLzIyLXJkZi1zeW50YXgtbnMjIj4gPHJkZjpEZXNjcmlwdGlvbiByZGY6YWJvdXQ9IiIgeG1sbnM6eG1wPSJodHRwOi8vbnMuYWRvYmUuY29tL3hhcC8xLjAvIiB4bWxuczp4bXBNTT0iaHR0cDovL25zLmFkb2JlLmNvbS94YXAvMS4wL21tLyIgeG1sbnM6c3RFdnQ9Imh0dHA6Ly9ucy5hZG9iZS5jb20veGFwLzEuMC9zVHlwZS9SZXNvdXJjZUV2ZW50IyIgeG1sbnM6ZGM9Imh0dHA6Ly9wdXJsLm9yZy9kYy9lbGVtZW50cy8xLjEvIiB4bWxuczpwaG90b3Nob3A9Imh0dHA6Ly9ucy5hZG9iZS5jb20vcGhvdG9zaG9wLzEuMC8iIHhtcDpDcmVhdG9yVG9vbD0iQWRvYmUgUGhvdG9zaG9wIENDIDIwMTkgKFdpbmRvd3MpIiB4bXA6Q3JlYXRlRGF0ZT0iMjAyMi0wNy0yMFQxODoyNjo1MCswMTowMCIgeG1wOk1ldGFkYXRhRGF0ZT0iMjAyMi0xMi0xOVQxNzo0Mjo0MVoiIHhtcDpNb2RpZnlEYXRlPSIyMDIyLTEyLTE5VDE3OjQyOjQxWiIgeG1wTU06SW5zdGFuY2VJRD0ieG1wLmlpZDpjMWZkNWU2My03NDI2LWI3NGMtYTNjYy1mNDk2MDg2NGYxNGYiIHhtcE1NOkRvY3VtZW50SUQ9ImFkb2JlOmRvY2lkOnBob3Rvc2hvcDpkN2ZkMWIzMS1kMDBmLTBhNGUtYjBmMS01ZTFiNzU3MWNmYzYiIHhtcE1NOk9yaWdpbmFsRG9jdW1lbnRJRD0ieG1wLmRpZDpkN2RiZGM1Zi02OTcwLWYyNGQtOGVjYi1kY2U0NDQ1NWNmMTgiIGRjOmZvcm1hdD0iaW1hZ2UvcG5nIiBwaG90b3Nob3A6Q29sb3JNb2RlPSIzIj4gPHhtcE1NOkhpc3Rvcnk+IDxyZGY6U2VxPiA8cmRmOmxpIHN0RXZ0OmFjdGlvbj0iY3JlYXRlZCIgc3RFdnQ6aW5zdGFuY2VJRD0ieG1wLmlpZDpkN2RiZGM1Zi02OTcwLWYyNGQtOGVjYi1kY2U0NDQ1NWNmMTgiIHN0RXZ0OndoZW49IjIwMjItMDctMjBUMTg6MjY6NTArMDE6MDAiIHN0RXZ0OnNvZnR3YXJlQWdlbnQ9IkFkb2JlIFBob3Rvc2hvcCBDQyAyMDE5IChXaW5kb3dzKSIvPiA8cmRmOmxpIHN0RXZ0OmFjdGlvbj0ic2F2ZWQiIHN0RXZ0Omluc3RhbmNlSUQ9InhtcC5paWQ6NWJlMDMwNDYtMmI1OS1kNzQ1LTkxNTItNGEyMzJjYjFiMjQ3IiBzdEV2dDp3aGVuPSIyMDIyLTA3LTIwVDE4OjI2OjUwKzAxOjAwIiBzdEV2dDpzb2Z0d2FyZUFnZW50PSJBZG9iZSBQaG90b3Nob3AgQ0MgMjAxOSAoV2luZG93cykiIHN0RXZ0OmNoYW5nZWQ9Ii8iLz4gPHJkZjpsaSBzdEV2dDphY3Rpb249InNhdmVkIiBzdEV2dDppbnN0YW5jZUlEPSJ4bXAuaWlkOmMxZmQ1ZTYzLTc0MjYtYjc0Yy1hM2NjLWY0OTYwODY0ZjE0ZiIgc3RFdnQ6d2hlbj0iMjAyMi0xMi0xOVQxNzo0Mjo0MVoiIHN0RXZ0OnNvZnR3YXJlQWdlbnQ9IkFkb2JlIFBob3Rvc2hvcCAyNC4wIChXaW5kb3dzKSIgc3RFdnQ6Y2hhbmdlZD0iLyIvPiA8L3JkZjpTZXE+IDwveG1wTU06SGlzdG9yeT4gPC9yZGY6RGVzY3JpcHRpb24+IDwvcmRmOlJERj4gPC94OnhtcG1ldGE+IDw/eHBhY2tldCBlbmQ9InIiPz7yvX13AAAAwUlEQVR42u3asQ3AIAxEUZepqAn773lMYRSUV7wFztKvXEkKoIMRAIEBBAZAYACBAQQGQGAAgQEEBkBgAIEBBAZAYACBAQQGQGAAgQEEBkBgAIEBBAZAYACBAQQGQGCAKwIzADpUkgXQQWAAgQEEBkBggDOBmVzptYF7fl0leQA6eAYCfPICAgMgMIDAAAIDIDCAwAACAyAwgMAAAgMgMIDAAAIDIDCAwAACAyAwgMAAAgMgMIDAAAIDIDCAwAD/tQGalucfXEH8mwAAAABJRU5ErkJggg==", "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAARgAAAA8CAYAAAC9xKUYAAAACXBIWXMAAAsTAAALEwEAmpwYAAAGkGlUWHRYTUw6Y29tLmFkb2JlLnhtcAAAAAAAPD94cGFja2V0IGJlZ2luPSLvu78iIGlkPSJXNU0wTXBDZWhpSHpyZVN6TlRjemtjOWQiPz4gPHg6eG1wbWV0YSB4bWxuczp4PSJhZG9iZTpuczptZXRhLyIgeDp4bXB0az0iQWRvYmUgWE1QIENvcmUgOS4wLWMwMDAgNzkuMTcxYzI3ZiwgMjAyMi8wOC8xNi0xODowMjo0MyAgICAgICAgIj4gPHJkZjpSREYgeG1sbnM6cmRmPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5LzAyLzIyLXJkZi1zeW50YXgtbnMjIj4gPHJkZjpEZXNjcmlwdGlvbiByZGY6YWJvdXQ9IiIgeG1sbnM6eG1wPSJodHRwOi8vbnMuYWRvYmUuY29tL3hhcC8xLjAvIiB4bWxuczp4bXBNTT0iaHR0cDovL25zLmFkb2JlLmNvbS94YXAvMS4wL21tLyIgeG1sbnM6c3RFdnQ9Imh0dHA6Ly9ucy5hZG9iZS5jb20veGFwLzEuMC9zVHlwZS9SZXNvdXJjZUV2ZW50IyIgeG1sbnM6ZGM9Imh0dHA6Ly9wdXJsLm9yZy9kYy9lbGVtZW50cy8xLjEvIiB4bWxuczpwaG90b3Nob3A9Imh0dHA6Ly9ucy5hZG9iZS5jb20vcGhvdG9zaG9wLzEuMC8iIHhtcDpDcmVhdG9yVG9vbD0iQWRvYmUgUGhvdG9zaG9wIENDIDIwMTkgKFdpbmRvd3MpIiB4bXA6Q3JlYXRlRGF0ZT0iMjAyMi0wNy0yMFQxODoyNjo1MCswMTowMCIgeG1wOk1ldGFkYXRhRGF0ZT0iMjAyMi0xMi0xOVQxNzo0MjoyNFoiIHhtcDpNb2RpZnlEYXRlPSIyMDIyLTEyLTE5VDE3OjQyOjI0WiIgeG1wTU06SW5zdGFuY2VJRD0ieG1wLmlpZDozYWRjY2Y0OS1kNWYyLTBlNDYtOWM4NS02MDU4ZDJmM2Q3YTIiIHhtcE1NOkRvY3VtZW50SUQ9ImFkb2JlOmRvY2lkOnBob3Rvc2hvcDo3MjIyMDVhZS0wNmM4LTdlNGItYjBiNS02OTIyNmQ3YWM0NGEiIHhtcE1NOk9yaWdpbmFsRG9jdW1lbnRJRD0ieG1wLmRpZDpkN2RiZGM1Zi02OTcwLWYyNGQtOGVjYi1kY2U0NDQ1NWNmMTgiIGRjOmZvcm1hdD0iaW1hZ2UvcG5nIiBwaG90b3Nob3A6Q29sb3JNb2RlPSIzIj4gPHhtcE1NOkhpc3Rvcnk+IDxyZGY6U2VxPiA8cmRmOmxpIHN0RXZ0OmFjdGlvbj0iY3JlYXRlZCIgc3RFdnQ6aW5zdGFuY2VJRD0ieG1wLmlpZDpkN2RiZGM1Zi02OTcwLWYyNGQtOGVjYi1kY2U0NDQ1NWNmMTgiIHN0RXZ0OndoZW49IjIwMjItMDctMjBUMTg6MjY6NTArMDE6MDAiIHN0RXZ0OnNvZnR3YXJlQWdlbnQ9IkFkb2JlIFBob3Rvc2hvcCBDQyAyMDE5IChXaW5kb3dzKSIvPiA8cmRmOmxpIHN0RXZ0OmFjdGlvbj0ic2F2ZWQiIHN0RXZ0Omluc3RhbmNlSUQ9InhtcC5paWQ6NWJlMDMwNDYtMmI1OS1kNzQ1LTkxNTItNGEyMzJjYjFiMjQ3IiBzdEV2dDp3aGVuPSIyMDIyLTA3LTIwVDE4OjI2OjUwKzAxOjAwIiBzdEV2dDpzb2Z0d2FyZUFnZW50PSJBZG9iZSBQaG90b3Nob3AgQ0MgMjAxOSAoV2luZG93cykiIHN0RXZ0OmNoYW5nZWQ9Ii8iLz4gPHJkZjpsaSBzdEV2dDphY3Rpb249InNhdmVkIiBzdEV2dDppbnN0YW5jZUlEPSJ4bXAuaWlkOjNhZGNjZjQ5LWQ1ZjItMGU0Ni05Yzg1LTYwNThkMmYzZDdhMiIgc3RFdnQ6d2hlbj0iMjAyMi0xMi0xOVQxNzo0MjoyNFoiIHN0RXZ0OnNvZnR3YXJlQWdlbnQ9IkFkb2JlIFBob3Rvc2hvcCAyNC4wIChXaW5kb3dzKSIgc3RFdnQ6Y2hhbmdlZD0iLyIvPiA8L3JkZjpTZXE+IDwveG1wTU06SGlzdG9yeT4gPC9yZGY6RGVzY3JpcHRpb24+IDwvcmRmOlJERj4gPC94OnhtcG1ldGE+IDw/eHBhY2tldCBlbmQ9InIiPz59L7euAAAH30lEQVR42u2dyZqqMBCF9bazyKCA0O//nnU3J59pBCEhDIlnUasWaZPKn5pS2YjIJmD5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", "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAARgAAAA8CAYAAAC9xKUYAAAACXBIWXMAAAsTAAALEwEAmpwYAAAGymlUWHRYTUw6Y29tLmFkb2JlLnhtcAAAAAAAPD94cGFja2V0IGJlZ2luPSLvu78iIGlkPSJXNU0wTXBDZWhpSHpyZVN6TlRjemtjOWQiPz4gPHg6eG1wbWV0YSB4bWxuczp4PSJhZG9iZTpuczptZXRhLyIgeDp4bXB0az0iQWRvYmUgWE1QIENvcmUgNS42LWMxNDUgNzkuMTYzNDk5LCAyMDE4LzA4LzEzLTE2OjQwOjIyICAgICAgICAiPiA8cmRmOlJERiB4bWxuczpyZGY9Imh0dHA6Ly93d3cudzMub3JnLzE5OTkvMDIvMjItcmRmLXN5bnRheC1ucyMiPiA8cmRmOkRlc2NyaXB0aW9uIHJkZjphYm91dD0iIiB4bWxuczp4bXA9Imh0dHA6Ly9ucy5hZG9iZS5jb20veGFwLzEuMC8iIHhtbG5zOnhtcE1NPSJodHRwOi8vbnMuYWRvYmUuY29tL3hhcC8xLjAvbW0vIiB4bWxuczpzdEV2dD0iaHR0cDovL25zLmFkb2JlLmNvbS94YXAvMS4wL3NUeXBlL1Jlc291cmNlRXZlbnQjIiB4bWxuczpkYz0iaHR0cDovL3B1cmwub3JnL2RjL2VsZW1lbnRzLzEuMS8iIHhtbG5zOnBob3Rvc2hvcD0iaHR0cDovL25zLmFkb2JlLmNvbS9waG90b3Nob3AvMS4wLyIgeG1wOkNyZWF0b3JUb29sPSJBZG9iZSBQaG90b3Nob3AgQ0MgMjAxOSAoV2luZG93cykiIHhtcDpDcmVhdGVEYXRlPSIyMDIyLTA3LTIwVDE4OjI2OjUwKzAxOjAwIiB4bXA6TWV0YWRhdGFEYXRlPSIyMDIyLTA3LTIwVDIyOjI1OjI3KzAxOjAwIiB4bXA6TW9kaWZ5RGF0ZT0iMjAyMi0wNy0yMFQyMjoyNToyNyswMTowMCIgeG1wTU06SW5zdGFuY2VJRD0ieG1wLmlpZDpiMDMwZWJhNi0zM2ExLTczNGEtOWVmYS1mNWNiZTYxOGUwNmUiIHhtcE1NOkRvY3VtZW50SUQ9ImFkb2JlOmRvY2lkOnBob3Rvc2hvcDo1NWZiMTAyYi03OTQxLWIxNGQtYWMzYi1hOGQwN2QzNjRhOTkiIHhtcE1NOk9yaWdpbmFsRG9jdW1lbnRJRD0ieG1wLmRpZDpkN2RiZGM1Zi02OTcwLWYyNGQtOGVjYi1kY2U0NDQ1NWNmMTgiIGRjOmZvcm1hdD0iaW1hZ2UvcG5nIiBwaG90b3Nob3A6Q29sb3JNb2RlPSIzIiBwaG90b3Nob3A6SUNDUHJvZmlsZT0ic1JHQiBJRUM2MTk2Ni0yLjEiPiA8eG1wTU06SGlzdG9yeT4gPHJkZjpTZXE+IDxyZGY6bGkgc3RFdnQ6YWN0aW9uPSJjcmVhdGVkIiBzdEV2dDppbnN0YW5jZUlEPSJ4bXAuaWlkOmQ3ZGJkYzVmLTY5NzAtZjI0ZC04ZWNiLWRjZTQ0NDU1Y2YxOCIgc3RFdnQ6d2hlbj0iMjAyMi0wNy0yMFQxODoyNjo1MCswMTowMCIgc3RFdnQ6c29mdHdhcmVBZ2VudD0iQWRvYmUgUGhvdG9zaG9wIENDIDIwMTkgKFdpbmRvd3MpIi8+IDxyZGY6bGkgc3RFdnQ6YWN0aW9uPSJzYXZlZCIgc3RFdnQ6aW5zdGFuY2VJRD0ieG1wLmlpZDo1YmUwMzA0Ni0yYjU5LWQ3NDUtOTE1Mi00YTIzMmNiMWIyNDciIHN0RXZ0OndoZW49IjIwMjItMDctMjBUMTg6MjY6NTArMDE6MDAiIHN0RXZ0OnNvZnR3YXJlQWdlbnQ9IkFkb2JlIFBob3Rvc2hvcCBDQyAyMDE5IChXaW5kb3dzKSIgc3RFdnQ6Y2hhbmdlZD0iLyIvPiA8cmRmOmxpIHN0RXZ0OmFjdGlvbj0ic2F2ZWQiIHN0RXZ0Omluc3RhbmNlSUQ9InhtcC5paWQ6YjAzMGViYTYtMzNhMS03MzRhLTllZmEtZjVjYmU2MThlMDZlIiBzdEV2dDp3aGVuPSIyMDIyLTA3LTIwVDIyOjI1OjI3KzAxOjAwIiBzdEV2dDpzb2Z0d2FyZUFnZW50PSJBZG9iZSBQaG90b3Nob3AgQ0MgMjAxOSAoV2luZG93cykiIHN0RXZ0OmNoYW5nZWQ9Ii8iLz4gPC9yZGY6U2VxPiA8L3htcE1NOkhpc3Rvcnk+IDwvcmRmOkRlc2NyaXB0aW9uPiA8L3JkZjpSREY+IDwveDp4bXBtZXRhPiA8P3hwYWNrZXQgZW5kPSJyIj8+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", "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAARgAAAA8CAYAAAC9xKUYAAAACXBIWXMAAAsTAAALEwEAmpwYAAAGymlUWHRYTUw6Y29tLmFkb2JlLnhtcAAAAAAAPD94cGFja2V0IGJlZ2luPSLvu78iIGlkPSJXNU0wTXBDZWhpSHpyZVN6TlRjemtjOWQiPz4gPHg6eG1wbWV0YSB4bWxuczp4PSJhZG9iZTpuczptZXRhLyIgeDp4bXB0az0iQWRvYmUgWE1QIENvcmUgNS42LWMxNDUgNzkuMTYzNDk5LCAyMDE4LzA4LzEzLTE2OjQwOjIyICAgICAgICAiPiA8cmRmOlJERiB4bWxuczpyZGY9Imh0dHA6Ly93d3cudzMub3JnLzE5OTkvMDIvMjItcmRmLXN5bnRheC1ucyMiPiA8cmRmOkRlc2NyaXB0aW9uIHJkZjphYm91dD0iIiB4bWxuczp4bXA9Imh0dHA6Ly9ucy5hZG9iZS5jb20veGFwLzEuMC8iIHhtbG5zOnhtcE1NPSJodHRwOi8vbnMuYWRvYmUuY29tL3hhcC8xLjAvbW0vIiB4bWxuczpzdEV2dD0iaHR0cDovL25zLmFkb2JlLmNvbS94YXAvMS4wL3NUeXBlL1Jlc291cmNlRXZlbnQjIiB4bWxuczpkYz0iaHR0cDovL3B1cmwub3JnL2RjL2VsZW1lbnRzLzEuMS8iIHhtbG5zOnBob3Rvc2hvcD0iaHR0cDovL25zLmFkb2JlLmNvbS9waG90b3Nob3AvMS4wLyIgeG1wOkNyZWF0b3JUb29sPSJBZG9iZSBQaG90b3Nob3AgQ0MgMjAxOSAoV2luZG93cykiIHhtcDpDcmVhdGVEYXRlPSIyMDIyLTA3LTIwVDE4OjI2OjUwKzAxOjAwIiB4bXA6TWV0YWRhdGFEYXRlPSIyMDIyLTA3LTIwVDIyOjI0OjE5KzAxOjAwIiB4bXA6TW9kaWZ5RGF0ZT0iMjAyMi0wNy0yMFQyMjoyNDoxOSswMTowMCIgeG1wTU06SW5zdGFuY2VJRD0ieG1wLmlpZDpkOGQzZTNhOC1lZTRkLWRmNDYtOTc0MS00YThkOGZmNDVmYjYiIHhtcE1NOkRvY3VtZW50SUQ9ImFkb2JlOmRvY2lkOnBob3Rvc2hvcDo2MDk3Y2Y0Zi01MzRhLTA5NGMtYjg1MS03NDAzODQ1NjM5YjciIHhtcE1NOk9yaWdpbmFsRG9jdW1lbnRJRD0ieG1wLmRpZDpkN2RiZGM1Zi02OTcwLWYyNGQtOGVjYi1kY2U0NDQ1NWNmMTgiIGRjOmZvcm1hdD0iaW1hZ2UvcG5nIiBwaG90b3Nob3A6Q29sb3JNb2RlPSIzIiBwaG90b3Nob3A6SUNDUHJvZmlsZT0ic1JHQiBJRUM2MTk2Ni0yLjEiPiA8eG1wTU06SGlzdG9yeT4gPHJkZjpTZXE+IDxyZGY6bGkgc3RFdnQ6YWN0aW9uPSJjcmVhdGVkIiBzdEV2dDppbnN0YW5jZUlEPSJ4bXAuaWlkOmQ3ZGJkYzVmLTY5NzAtZjI0ZC04ZWNiLWRjZTQ0NDU1Y2YxOCIgc3RFdnQ6d2hlbj0iMjAyMi0wNy0yMFQxODoyNjo1MCswMTowMCIgc3RFdnQ6c29mdHdhcmVBZ2VudD0iQWRvYmUgUGhvdG9zaG9wIENDIDIwMTkgKFdpbmRvd3MpIi8+IDxyZGY6bGkgc3RFdnQ6YWN0aW9uPSJzYXZlZCIgc3RFdnQ6aW5zdGFuY2VJRD0ieG1wLmlpZDo1YmUwMzA0Ni0yYjU5LWQ3NDUtOTE1Mi00YTIzMmNiMWIyNDciIHN0RXZ0OndoZW49IjIwMjItMDctMjBUMTg6MjY6NTArMDE6MDAiIHN0RXZ0OnNvZnR3YXJlQWdlbnQ9IkFkb2JlIFBob3Rvc2hvcCBDQyAyMDE5IChXaW5kb3dzKSIgc3RFdnQ6Y2hhbmdlZD0iLyIvPiA8cmRmOmxpIHN0RXZ0OmFjdGlvbj0ic2F2ZWQiIHN0RXZ0Omluc3RhbmNlSUQ9InhtcC5paWQ6ZDhkM2UzYTgtZWU0ZC1kZjQ2LTk3NDEtNGE4ZDhmZjQ1ZmI2IiBzdEV2dDp3aGVuPSIyMDIyLTA3LTIwVDIyOjI0OjE5KzAxOjAwIiBzdEV2dDpzb2Z0d2FyZUFnZW50PSJBZG9iZSBQaG90b3Nob3AgQ0MgMjAxOSAoV2luZG93cykiIHN0RXZ0OmNoYW5nZWQ9Ii8iLz4gPC9yZGY6U2VxPiA8L3htcE1NOkhpc3Rvcnk+IDwvcmRmOkRlc2NyaXB0aW9uPiA8L3JkZjpSREY+IDwveDp4bXBtZXRhPiA8P3hwYWNrZXQgZW5kPSJyIj8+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", "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAARgAAAA8CAYAAAC9xKUYAAAACXBIWXMAAAsTAAALEwEAmpwYAAAGymlUWHRYTUw6Y29tLmFkb2JlLnhtcAAAAAAAPD94cGFja2V0IGJlZ2luPSLvu78iIGlkPSJXNU0wTXBDZWhpSHpyZVN6TlRjemtjOWQiPz4gPHg6eG1wbWV0YSB4bWxuczp4PSJhZG9iZTpuczptZXRhLyIgeDp4bXB0az0iQWRvYmUgWE1QIENvcmUgNS42LWMxNDUgNzkuMTYzNDk5LCAyMDE4LzA4LzEzLTE2OjQwOjIyICAgICAgICAiPiA8cmRmOlJERiB4bWxuczpyZGY9Imh0dHA6Ly93d3cudzMub3JnLzE5OTkvMDIvMjItcmRmLXN5bnRheC1ucyMiPiA8cmRmOkRlc2NyaXB0aW9uIHJkZjphYm91dD0iIiB4bWxuczp4bXA9Imh0dHA6Ly9ucy5hZG9iZS5jb20veGFwLzEuMC8iIHhtbG5zOnhtcE1NPSJodHRwOi8vbnMuYWRvYmUuY29tL3hhcC8xLjAvbW0vIiB4bWxuczpzdEV2dD0iaHR0cDovL25zLmFkb2JlLmNvbS94YXAvMS4wL3NUeXBlL1Jlc291cmNlRXZlbnQjIiB4bWxuczpkYz0iaHR0cDovL3B1cmwub3JnL2RjL2VsZW1lbnRzLzEuMS8iIHhtbG5zOnBob3Rvc2hvcD0iaHR0cDovL25zLmFkb2JlLmNvbS9waG90b3Nob3AvMS4wLyIgeG1wOkNyZWF0b3JUb29sPSJBZG9iZSBQaG90b3Nob3AgQ0MgMjAxOSAoV2luZG93cykiIHhtcDpDcmVhdGVEYXRlPSIyMDIyLTA3LTIwVDE4OjI2OjUwKzAxOjAwIiB4bXA6TWV0YWRhdGFEYXRlPSIyMDIyLTA3LTIwVDIyOjIzOjI2KzAxOjAwIiB4bXA6TW9kaWZ5RGF0ZT0iMjAyMi0wNy0yMFQyMjoyMzoyNiswMTowMCIgeG1wTU06SW5zdGFuY2VJRD0ieG1wLmlpZDpmMjI5ZmVhYS1kM2Q5LTI3NDktOTMxYy1hOTcxZmNiNGUwMzkiIHhtcE1NOkRvY3VtZW50SUQ9ImFkb2JlOmRvY2lkOnBob3Rvc2hvcDowMWQxODExZC1hNjczLTc5NDctOGU1ZS0yYTc5OWE4MjVlMzUiIHhtcE1NOk9yaWdpbmFsRG9jdW1lbnRJRD0ieG1wLmRpZDpkN2RiZGM1Zi02OTcwLWYyNGQtOGVjYi1kY2U0NDQ1NWNmMTgiIGRjOmZvcm1hdD0iaW1hZ2UvcG5nIiBwaG90b3Nob3A6Q29sb3JNb2RlPSIzIiBwaG90b3Nob3A6SUNDUHJvZmlsZT0ic1JHQiBJRUM2MTk2Ni0yLjEiPiA8eG1wTU06SGlzdG9yeT4gPHJkZjpTZXE+IDxyZGY6bGkgc3RFdnQ6YWN0aW9uPSJjcmVhdGVkIiBzdEV2dDppbnN0YW5jZUlEPSJ4bXAuaWlkOmQ3ZGJkYzVmLTY5NzAtZjI0ZC04ZWNiLWRjZTQ0NDU1Y2YxOCIgc3RFdnQ6d2hlbj0iMjAyMi0wNy0yMFQxODoyNjo1MCswMTowMCIgc3RFdnQ6c29mdHdhcmVBZ2VudD0iQWRvYmUgUGhvdG9zaG9wIENDIDIwMTkgKFdpbmRvd3MpIi8+IDxyZGY6bGkgc3RFdnQ6YWN0aW9uPSJzYXZlZCIgc3RFdnQ6aW5zdGFuY2VJRD0ieG1wLmlpZDo1YmUwMzA0Ni0yYjU5LWQ3NDUtOTE1Mi00YTIzMmNiMWIyNDciIHN0RXZ0OndoZW49IjIwMjItMDctMjBUMTg6MjY6NTArMDE6MDAiIHN0RXZ0OnNvZnR3YXJlQWdlbnQ9IkFkb2JlIFBob3Rvc2hvcCBDQyAyMDE5IChXaW5kb3dzKSIgc3RFdnQ6Y2hhbmdlZD0iLyIvPiA8cmRmOmxpIHN0RXZ0OmFjdGlvbj0ic2F2ZWQiIHN0RXZ0Omluc3RhbmNlSUQ9InhtcC5paWQ6ZjIyOWZlYWEtZDNkOS0yNzQ5LTkzMWMtYTk3MWZjYjRlMDM5IiBzdEV2dDp3aGVuPSIyMDIyLTA3LTIwVDIyOjIzOjI2KzAxOjAwIiBzdEV2dDpzb2Z0d2FyZUFnZW50PSJBZG9iZSBQaG90b3Nob3AgQ0MgMjAxOSAoV2luZG93cykiIHN0RXZ0OmNoYW5nZWQ9Ii8iLz4gPC9yZGY6U2VxPiA8L3htcE1NOkhpc3Rvcnk+IDwvcmRmOkRlc2NyaXB0aW9uPiA8L3JkZjpSREY+IDwveDp4bXBtZXRhPiA8P3hwYWNrZXQgZW5kPSJyIj8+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"],
             selectedIndex: Sh.indexOf(f),
             onSelectIndex: e => b(Sh[e])
@@ -22928,15 +23954,19 @@
               className: e ? "menu-panel-button" : "menu-panel-button-inactive",
               onMouseDown: () => {
                 if (e) {
+                  if (c && WR_menuSwitch(v)) {
+                    if (l) {
+                      Ve(m);
+                    }
+                    jh.set("topography", f, true);
+                    WR_menuReload();
+                    return;
+                  }
                   if (l) {
                     Ve(m);
                     jh.set("topography", f, true);
-                    jh.set("sceneName", v, true);
                     jh.set("seed", m);
-                  } else if (c) {
-                    jh.set("topography", f, true);
-                    jh.set("sceneName", v);
-                  } else {
+                  } else if (u) {
                     jh.set("topography", f);
                   }
                   n(Ze);
