@@ -4,7 +4,7 @@ The integration API lets an external service **read** the full simulation
 configuration and **submit** two kinds of change:
 
 - **Static config** — setup baked at world/vehicle generation (seed, scene,
-  topography, vehicle type — Roadster / Truck / driverless Shuttle — initial
+  topography, world (rural road or a guided world), vehicle type — Roadster / Truck / driverless Shuttle — initial
   season / time of day / weather, lanes, antialias). Applying it reloads the
   sim so the engine regenerates the world.
 - **Dynamic config** — live changes a running sim applies without a restart
@@ -36,6 +36,8 @@ mechanism as `LaneRoads`, `DrivingMetrics`, and `InstrumentCluster`.
   - [Introspection — `schema()`, `get()`](#introspection)
   - [Dynamic config — `dynamic.*`](#dynamic-config--dynamic)
   - [Static config — `config.*`](#static-config--config)
+  - [Worlds — `world.*`](#worlds--world)
+  - [Engine health — `health()`](#engine-health--health)
   - [Telemetry — `telemetry.*`](#telemetry--telemetry)
   - [Traffic — `traffic.*`](#traffic--traffic)
   - [Steering wheel — `wheel.*`](#steering-wheel--wheel)
@@ -54,6 +56,7 @@ mechanism as `LaneRoads`, `DrivingMetrics`, and `InstrumentCluster`.
   - [Cross-tab (`BroadcastChannel`)](#cross-tab-broadcastchannel)
   - [WebSocket (`src/api/socket.js`)](#websocket-srcapisocketjs)
   - [Auto-start (bypass the “begin” splash)](#auto-start-bypass-the-begin-splash)
+  - [Guided worlds (preview)](#guided-worlds-preview)
 - [Validation & error codes](#validation--error-codes)
 - [The test console (`api-test.html`)](#the-test-console-api-testhtml)
 - [Source & build](#source--build)
@@ -119,10 +122,16 @@ ready                         // Promise, resolves with the facade once handles 
 schema()                      // full config descriptor (self-documenting)
 get(path?)                    // resolved snapshot, or one value by dot-path
 
-config.set(partial)           // stage static fields
+config.set(partial)           // stage static fields (incl. world.*)
 config.pending()              // staged-but-not-applied diff
+config.clear()                // drop everything staged
 config.apply({ mode })        // 'reload' (default) | 'ahead'
 config.autostart(bool)        // bypass the "begin" splash on next load
+
+world.get()  world.list()     // active / stored / staged world; what this build can load
+world.set(spec)  world.reset()  world.apply()  world.check(spec)
+world.info()  world.position()  // active world's tables; car's route coordinate
+health()                      // engine 'loading' | 'running' | 'error' (Critical Error)
 
 dynamic.set(partial)          // apply many live fields at once
 dynamic.season(name)  dynamic.timeOfDay(t)  dynamic.weather(w)  // three independent axes
@@ -201,13 +210,12 @@ descriptors plus the API field table, so it survives content additions.
   version: "1.0",
   fields: {
     "vehicle.gripFactor": { type:"float", class:"both", min:0.25, max:3, step:0.01, desc:"…" },
-    "scene.sceneName":     { type:"enum",  class:"static", values:["Hills","Planet"], desc:"…" },
+    "scene.sceneName":     { type:"enum",  class:"static", values:["Hills"], desc:"…" },
     …
   },
   // runtime-discovered, when the sim is live:
   scenes: {
-    Hills:  { topography:[…], skins:[…], skinWeathers:{ summer:[…], winter:[…] } },
-    Planet: { … }
+    Hills:  { topography:[…], skins:[…], skinWeathers:{ summer:[…], winter:[…] } }
   }
 }
 ```
@@ -272,7 +280,7 @@ Convenience wrappers each call `dynamic.set` for one field:
 | `autodrive(bool)` | `controls.autodrive` | Autopilot follows the ego lane. |
 | `headlights(bool)` | `controls.headlights` | Manual override of auto-dusk behaviour. |
 | `camera(mode)` | `controls.camera` | `"next"` cycles; or a mode key/label from `cameraModes()` — the engine steps toward it. `cameraModes()` returns the current vehicle's full set (e.g. Near/Far Chase, First Person in-cabin, Bonnet, Hood). |
-| `lanes(cfg)` | `lanes` | `{forward, backward, width}`. **Live changes clamp to ±1/direction.** |
+| `lanes(cfg)` | `lanes` | `{forward, backward, width}`. **Live changes clamp to ±1/direction.** `world_controlled` while a guided world with a lane table runs. |
 | `cruise(cfg)` | `controls.cruise` | `{ enabled, speed, unit }`. `speed` is m/s by default; pass `unit:'display'` to give it in the current display units (MPH/KPH) — the autopilot's target speed. Returns `{ enabled, speedMs, speedDisplay, unit }`. |
 | `fov(f)` | `graphics.verticalFov` | `40`–`80`. |
 | `units(u)` | `units` | `0` MPH/MI, `1` KPH/KM. |
@@ -285,8 +293,8 @@ recommended replacement for the old opaque `scene.weatherIndex`, which conflated
 time of day and weather in one flat list. Under the hood they desugar to the
 engine's `skin` + `weatherIndex` (on the Hills scene, `weatherIndex = timeIdx*4 +
 weatherIdx`); `scene.skin` / `scene.weatherIndex` remain for advanced use.
-Caveats: the three axes apply fully to the **Hills** scene (Planet keeps raw
-skin/weatherIndex); `fog` has no dedicated engine preset, so it is synthesized as
+Caveats: the three axes apply to the **Hills** scene (the only scene offered;
+see `scene.sceneName`); `fog` has no dedicated engine preset, so it is synthesized as
 thick haze (tightened fog distance) on top of the chosen time of day; and `rain`
 is conveyed by overcast light + wet haze + rain audio (the engine has no rain
 particle mesh), while `snow` shows falling snow. `seasons()`, `timesOfDay()` and
@@ -327,15 +335,137 @@ PromptDrive.config.apply({ mode: 'reload' }); // commit + reload → starts in w
 ```
 
 - `config.set(partial)` validates and stages; returns per-path
-  `{ ok, value, staged:true }`. Nothing is written or reloaded yet.
+  `{ ok, value, staged:true }`. Nothing is written or reloaded yet. A seed the
+  engine would refuse (empty, or containing `?` or whitespace) returns
+  `bad_value` with a `message` instead of loading into the engine's
+  "Bad seed" screen.
 - `config.pending()` returns the staged-but-not-applied diff.
+- `config.clear()` drops everything staged (including a staged world) →
+  `{ ok, value:{ cleared:[paths] } }`.
 - `config.apply({ mode })`:
   - `'reload'` (default) — writes staged fields to `localStorage` and reloads.
     String fields (`seed`, `sceneName`, `topography`, vehicle `type`) are written
     raw; the rest as JSON, matching exactly how the engine reads them back.
+    The engine prefers `?seed=`, `?node=` and `?topo=` over `localStorage`, so
+    when this apply commits `scene.seed`, `scene.startNode` or
+    `scene.topography`, the matching query parameter is removed from the
+    address bar first and listed in the result's `droppedQuery`.
   - `'ahead'` — for `lanes` only: stamps the new layout onto the road ahead
-    (the `LaneRoads` rebuild-ahead model) without a reload.
+    (the `LaneRoads` rebuild-ahead model) without a reload. Returns
+    `world_controlled` while a guided world with a lane table runs, and
+    `requires_apply` (`applyMode:'reload'`) while a world is staged.
 - `config.autostart(bool)` — see [auto-start](#auto-start-bypass-the-begin-splash).
+
+**Choosing the world.** The `world.*` keys stage which world the next load
+runs (see [Worlds](#worlds--world)). The keys given in one `config.set` call
+describe one world and are checked together, at stage time, against what this
+build can load:
+
+```js
+PromptDrive.config.set({ 'world.kind': 'test', 'world.test': 'lanes', 'scene.seed': 'demo7' });
+PromptDrive.config.apply();                       // reloads into test:lanes on seed demo7
+
+PromptDrive.config.set({ 'world.spec': 'test:seg:60x0,40x0.5,200x0' }); // whole spec, alone
+PromptDrive.config.set({ 'world.kind': 'highway', 'world.hand': 'right' }); // right-hand traffic
+PromptDrive.config.set({ 'world.kind': 'suburban' }); // endless suburb laid out from scene.seed
+PromptDrive.config.set({ 'world.kind': 'urban' }); // endless city blocks laid out from scene.seed
+PromptDrive.config.set({ 'world.journey': 'rural@3km>suburban@2km>urban@1km>highway' }); // one road, four scenes
+PromptDrive.config.set({ 'world.hand': 'right' }); // alone: the staged (else stored) world, mirrored
+PromptDrive.config.set({ 'world.kind': 'rural' }); // back to the native road
+```
+
+`world.test` implies `world.kind: 'test'` and `world.journey` implies
+`'journey'`.
+`world.hand` (`left` | `right`) sets the traffic hand of the world it comes
+with; given alone it re-stages the staged world, else the stored one, with
+that hand (see *Traffic hand* under [Guided worlds](#guided-worlds-preview)).
+The rural road answers `bad_config` to `right`.
+`world.spec` describes the whole world and must come alone (`bad_config`
+otherwise). On success each given key answers `{ ok, value, staged:true,
+world:'<spec>' }`, and a new world replaces any staged before. On failure
+every given key carries the same world error code (see
+[Validation & error codes](#validation--error-codes)) and nothing is staged.
+Staged `lanes` are ignored by a world with its own lane table; staging such a
+world after them adds a `warning`, staging `lanes` after it returns
+`world_controlled`. Saved progress and `scene.startNode` are kept per world.
+
+### Worlds — `world.*`
+
+The road a load runs: the native rural generator, or a guided world that
+follows a precomputed layout (design: [`worlds-plan.md`](worlds-plan.md);
+mechanics: [Guided worlds](#guided-worlds-preview)). A world is read once per
+load, so every change applies on reload. Everything here works before the
+sim starts, except `position()`.
+
+| Call | Returns |
+| --- | --- |
+| `world.get()` | `{ active, stored, storedSpec, pending, error, live }`: the world this page runs (`id`, `kind`, `label`, `guided`, `hand`, `nodes`, `terrain`, `lanes`, `deco`, …), the one stored for the next load and its spec, the one staged with `config.set` (spec or `null`), why a `?world=` was refused (or `null`), and the live drive state (`vehicleIndex`, `routeEndNode`, `routeEnded`, …). |
+| `world.list()` | What this build can load: `kinds` (with `available`), `tests` (built-in tables), `hands` (`['left', 'right']`), terrain profiles and relief ladders, decoration profiles and the journey vocabulary. |
+| `world.check(spec)` | Validates a spec string or config object without storing it → `{ ok, value, spec, id, guided, hand, lanes, deco }` or the error `set` would return. |
+| `world.set(spec)` | Stores the world for the next load → `{ ok, value, spec, appliesOn:'reload' }`. |
+| `world.reset()` | Stores the rural road for the next load. |
+| `world.journey()` | On a journey, its plan for the running seed: `spec`, `seed`, `version`, `legs` (`{ index, kind, node0, node1, u0, u1, length, roadMetres, draws, forced }`), `boundaries`, the relief `bands`, `leg` (the index under the car) and, with rural legs, `runtime` (`segments` of the live road, `starts`: the node each leg began on, and `stats`; see *Journey* under [Guided worlds](#guided-worlds-preview)). `null` on any other world. |
+| `world.journeyStatus()` | On a journey, the journey as it is driven: `spec` (with live edits), `leg` (index under the car), `current` (`{ index, kind, level, ownLevel, length, measure, start, driven, left }`: road complexity, metres asked (`null`: the endless last leg; `measure` `'road'`, or `'axis'` on a rural leg), metres driven and left), `next`, `legs`, `editable` (`{ leg, kind, lengthOpen, minLength, ahead, node }`: the first leg an edit can touch, whether its length can still change and from what minimum, and how far ahead of the car the edited road starts), `pending`, `edits` and `limits` (`minLength` per kind, `maxLegs`, `levels`, `labels`). `null` on any other world. |
+| `world.journeyEdit({ legs, length })` | On a journey, change the road ahead while driving: `legs` (`[{ kind, level, length }]`, or the text `'kind[:level][@length]>…'`) replace every leg after `editable.leg`, the last one endless; `length` (metres, or `null` for endless) gives `editable.leg` another length, from `editable.minLength` on, if `editable.lengthOpen`. Answers `{ pending: true, spec, leg, node }`; `worldJourneyEdit` follows once the engine has rebuilt its road from there. Refusals: `too_short`, `too_late` (that leg's end is on road already built), `bad_spec`, `edit_pending`, `not_ready`, `no_journey`. Edits live in the page: a reload drives the journey as configured. See *Live edits* under [Guided worlds](#guided-worlds-preview). |
+| `world.apply()` | Same as `config.apply({ mode:'reload' })`: commits anything staged and reloads. |
+| `world.info()` | `active()` plus the active tables: `segments` (steer; `null` for the highway, the suburb and the city, which are generated), `laneTable`, `decoTable`, `terrainProfile`, `synth` (a synthetic world's generator, seed and progress, below; `null` otherwise), `live`, `error`. |
+| `world.position()` | Where the car is along the road (below). `not_ready` until the car is on the road. |
+
+**`world.position()`** finds the nearest of the road's 1 m sub-samples around
+the car's node and refines it along the local tangent:
+
+```js
+{
+  world: 'test:basic', kind: 'test',
+  hand: 'left',                 // traffic hand: 'left' | 'right'
+  node: 57, t: 0.34, s: 57.34,  // route coordinate: s = node + t (10 m per node)
+  x, y, z, heading,             // engine frame, metres / radians
+  lateral: -1.42,               // m from the road midline, + = driver's right
+  onRoad: true,
+  routeEndNode: 162,            // last table node (null on rural and the endless highway, suburb and city)
+  onRunout: false               // s ≥ routeEndNode: the endless straight run-out
+}
+```
+
+`lateral` is physical: it does not flip with the traffic hand. On a
+two-way road in left-hand traffic the autopilot's usual `lateral` is about
+−1.4 m; in a right-hand world it is about +1.4 m. Over a test drive `s` and
+`lateral` matched an independent projection onto the node polyline within
+0.005 node and 2 cm.
+
+**Query parameters.** `?world=<spec>` chooses the world for one load and is
+persisted, like `?seed=`. A spec the build cannot load is refused, logged,
+reported by `world.get().error` and the `worldError` event, and the stored
+world is kept.
+
+**Panel.** The in-game settings sidebar has a **world** section: the world
+running now, a kind / test table / custom spec picker for the next
+load (kinds this build cannot load are greyed out), a **Traffic** choice
+(left-hand / right-hand, shown for the highway, the suburb, the city and built-in test tables;
+a custom spec takes `;hand:right` in its text),
+**Load world** and **Back to rural**.
+
+### Engine health — `health()`
+
+The engine reports a failed load or generation only on screen ("Critical
+Error") and stops, while the API keeps answering and the last `tick` stays
+in place. `health()` tells the caller:
+
+```js
+PromptDrive.health();
+// → { ok:true, value:{ engine:'running', attached:true, error:null, loadError:null } }
+// after a Critical Error:
+// → { ok:true, value:{ engine:'error', attached:true,
+//      error:{ title:'Critical Error', message:'Apologies - please click below …', at:13.3 } } }
+```
+
+`engine` is `'loading'` until the handles attach, `'running'` after, and
+`'error'` once the error screen shows (the `simError` event fires once).
+`loadError` keeps the first uncaught page error before the engine attached,
+for a load that died without the error screen. To recover, stage a fresh
+static config and apply it: the API still works on a failed sim, e.g.
+`config.set({ 'scene.seed': 'a1b2c3d4', 'scene.startNode': 0, 'world.kind': 'rural' })`
+then `config.apply()`.
 
 You can stage `both`-class fields via `config.set` too; on `apply({reload})`
 they are applied live before the reload so they also persist.
@@ -363,10 +493,17 @@ they are applied live before the reload so they also persist.
   weather,      // "clear" | "rain" | "snow" | "fog" (null off the Hills grid)
   agent,        // voice-agent interaction state (see feedback.*), when the feedback layer is loaded
   lane,         // { forward, backward } under the car, when multi-lane roads are active
+  road,         // { node, hand, maxspeedKmh[, leg] } — the road node under the car, the
+                // traffic hand ('left' | 'right') and its speed limit (km/h) when a guided
+                // world's lane table sets one, else null.
+                // On a journey also leg: { index, kind, level }, the leg under the car.
   traffic       // { count, lead: { gap, speed, lane, id } | null } when traffic is active —
                 // the ego's lead vehicle (bumper gap in m, speed m/s), for THW/TTC measures
 }
 ```
+
+For the car's position along the road (route coordinate, lateral offset)
+use [`world.position()`](#worlds--world).
 
 **`telemetry.metrics()`** / **`telemetry.report()`** — the structured
 driving-performance report from the metrics subsystem (SDLP, lateral position,
@@ -407,6 +544,12 @@ PromptDrive.traffic.clear();  // remove all traffic vehicles
   a full stop — behind anything in their lane (other traffic, a stopped
   vehicle, or the ego). Ego↔traffic collisions play the engine's collision
   audio and count in the driving-metrics `collisions` events.
+- Lanes are read per road node, so the layout at the spawn point decides which
+  lanes a vehicle can spawn in. Where a lane ends (a lane drop tapering in),
+  its vehicles keep to the shrinking carriageway and zip-merge with the next
+  lane in road order; a vehicle whose side has no lane left is removed. On a
+  guided world with speed limits, traffic spawns and cruises at most at the
+  limit (*Guided worlds*).
 - With traffic enabled, a default 1+1 road is treated as **lane-centred**: same
   width, but the ego autopilot follows its own lane's centre (markings drawn)
   so the oncoming lane is clear.
@@ -459,7 +602,7 @@ PromptDrive.wheel.captureButton('weatherNext'); // bind the next pressed button
 - **Atmosphere buttons**: `weatherNext/Prev` and `timeNext/Prev` step one axis
   by name (clear → rain → snow → fog, morning → midday → dusk → night,
   wrapping) through `dynamic.weather` / `dynamic.timeOfDay`, leaving the other
-  axes untouched. They act on the Hills scene only (no-op on Planet).
+  axes untouched.
   `skinNext/Prev` cycle the season.
 - **Live buttons**: `wheel.state().value.buttons[i].pressed` is the raw
   per-button state (the test console shows it as a live chip row); every bound
@@ -708,6 +851,11 @@ tool or task works. There is no default pack. Error codes: `bad_session_config`,
 `pack_unavailable`, `pack_mismatch`, `hash_mismatch`, `tools_version_unsupported`,
 `map_mismatch`, `map_not_loaded`, `map_start_offset`, `road_graph_missing`.
 `content.map.apply('synth-town-01')` stages the map's scene config (reload).
+A content map is pinned on the native road: `content.map.list()` gives each
+map's `{ map_id, map_version, label, scene, pinned }`. While a
+[guided world](#guided-worlds-preview) runs, the map check gives
+`map_mismatch` (`expected world "rural"`), and `map.apply` stores the rural
+road again before it reloads.
 Sessions start at the map's start node. `map_start_offset` means the sim resumed a
 previous drive mid-route instead of starting at the map's start node; the saved
 progress is reset when it is reported, so reloading and loading the session again
@@ -876,6 +1024,12 @@ PromptDrive.subscribe((event, payload) => { … }); // every event
 | `applied` | `{ path, value }` | API — fired for each successful dynamic change. |
 | `ended` | `{ report, downloaded }` | API — fired by `end()` when the sim is finalized. |
 | `tick` | ego `state()` | API — ~10 Hz while there is a listener (the “live feed”). |
+| `simError` | `{ title, message, at }` | API — the engine showed its "Critical Error" screen and stopped (see [`health()`](#engine-health--health)). Fired once. |
+| `worldReady` | `world.get().active` | World — the world's road is loaded and the car is on it (rural: when the engine attaches; guided: when the engine attaches to the world, again after a regeneration). |
+| `worldError` | `{ kind, code, message, … }` | World — `kind:'rejected'`: a `?world=` was refused at load (`code` as for `world.set`); `kind:'steer'`, `code:'bad_steer'`: the first unusable steer of this load (`world`, `node`, `detail`), the road continues straight. |
+| `worldLeg` | `{ index, kind, level, length, node, from }` | World — journeys: the car entered another leg (`level`: its road complexity; `length`: metres asked, `null` for the endless last leg; `from` is the leg it left, `null` for the first leg at the start). Fired first for the leg the car starts on, then at every boundary. |
+| `worldJourneyEdit` | `{ ok, spec, leg, node, cut, cells, status }` or `{ ok: false, code, message }` | World — journeys: a live edit (`world.journeyEdit`) is on the road from `node` (`cut` nodes the engine built again; `status` as `world.journeyStatus()`), or could not be applied. |
+| `worldRouteEnd` | `{ world, node, routeEndNode }` | World — the car passed the last table node; the endless run-out follows. Fired once per load. |
 | `vehicleState` | `{ changed, snapshot }` | Vehicle — fired for each `vehicle.set`. |
 | `vehicleReset` | `{ snapshot }` | Vehicle — fired by `vehicle.reset`. |
 | `vehicleBenchmark` | `{ on }` | Vehicle — benchmark mode engaged/released. |
@@ -918,9 +1072,9 @@ Every field addressable via `get`/`set`, with its class. **S** = static (needs
 
 | Path | Type | Class | Values / range |
 | --- | --- | --- | --- |
-| `scene.seed` | string | **S** | any seed string; change reloads |
+| `scene.seed` | string | **S** | any non-empty string without `?` or whitespace (the engine refuses those); change reloads |
 | `scene.startNode` | integer | **S** | ≥ 0. Without it the sim resumes where the last drive on the same seed/scene/topography stopped (saved per map in localStorage). |
-| `scene.sceneName` | enum | **S** | `Hills`, `Planet` |
+| `scene.sceneName` | enum | **S** | `Hills`. The engine's Off-world scene (`Planet`) is not offered: its assets are not shipped in `static/media/` and loading it hangs. `Planet` returns `bad_value`, and a stored `Planet` loads as `Hills`. |
 | `scene.topography` | enum | **S** | `straight`, `casual`, `easy`, `normal`, `hard` |
 | `scene.season` | enum | **S+D** | `spring`, `summer`, `fall`, `winter` (Hills). The palette/skin. |
 | `scene.timeOfDay` | enum | **S+D** | `morning`, `midday`, `dusk`, `night` (Hills). Independent of weather. |
@@ -929,7 +1083,12 @@ Every field addressable via `get`/`set`, with its class. **S** = static (needs
 | `scene.weatherIndex` | integer | **S+D** | *Advanced.* Raw weather-list index; prefer `scene.timeOfDay` + `scene.weather`. On Hills = `timeIdx*4 + weatherIdx`. |
 | `scene.dayNightCycle` | enum | **S+D** | `0` off, `1`=180 s, `2`=480 s, `3`=900 s |
 | `scene.antialias` | boolean | **S** | renderer init flag |
-| `lanes` | object | **S+D** | `{ forward 1–5, backward 0–5, width 2.4–3.75|null }`; live ±1/direction |
+| `world.kind` | enum | **S** | `rural`, `highway`, `suburban`, `urban`, `journey`, `test`. `highway`, `suburban` and `urban` are laid out from `scene.seed` and take no other `world.*` key but `world.hand`; `journey` needs `world.journey`. See [Worlds](#worlds--world). |
+| `world.test` | string | **S** | built-in test table (`basic`, `turns`, `loop`, `long`, `lanes`, `deco`); implies `world.kind: 'test'` |
+| `world.journey` | string | **S** | a journey's legs, `<kind>[:<level>]@<length>>…><kind>` (`rural@3km>suburban:hard@2km>urban@1km>highway`); implies `world.kind: 'journey'`. Kinds `rural`, `country`, `highway`, `suburban`, `urban`; an optional road complexity per leg (`straight` … `hard`; otherwise the scene's); lengths in `km` or `m`, the last leg endless, at most 12 legs. A spec that does not parse, a leg below its kind's shortest or an unknown kind answers `bad_spec`. See *Journey* under [Guided worlds](#guided-worlds-preview). |
+| `world.hand` | enum | **S** | `left` (default), `right`: the traffic hand. `right` needs a highway, suburban, urban, journey or test world (`bad_config` on rural). Alone, it re-stages the staged or stored world. See *Traffic hand* under [Guided worlds](#guided-worlds-preview). |
+| `world.spec` | string | **S** | the whole world as a spec string (`rural`, `highway`, `suburban`, `urban`, `test:<name>`, `test:seg:…[;lanes:…][;deco:…]`, `journey:<legs>`; a highway, suburban, urban, journey or test spec may end in `;hand:right`); give it alone |
+| `lanes` | object | **S+D** | `{ forward 1–5, backward 0–5, width 2.4–3.75|null }`; live ±1/direction; `world_controlled` on a guided world with a lane table |
 | `traffic` | object | **S** | `{ enabled, density 0–16, speed 2–45 m/s, oncoming, seed }`; the stopped-vehicle event is live via [`traffic.spawnStopped`](#traffic--traffic) |
 | `wheel` | object | **D** | Steering-wheel rig `{ enabled, deviceId, axes, steering, pedals, pushToTalk, bindings }` — applies live; see [`wheel.*`](#steering-wheel--wheel) |
 
@@ -1151,6 +1310,388 @@ Default is **off**, so the normal app still shows the splash.
 > hidden/background tabs. For headless automation, keep the page/tab in the
 > foreground (or use a headed browser context) so generation completes.
 
+### Guided worlds (preview)
+
+The road can follow a precomputed layout instead of the native rural generator
+(design: [`worlds-plan.md`](worlds-plan.md)). This build ships the mechanism,
+development steer tables, the endless highway with its roadside kit, the
+endless suburb with its houses and cul-de-sacs, the endless city with its
+street wall and cross streets, and journeys (below).
+Agents use [`PromptDrive.world.*`](#worlds--world) and the
+`world.*` config keys; underneath, the facade is `window.WorldRoads`
+(`src/world/` → `static/js/world.js`), described here.
+
+- **Query params:** `?world=rural`, `?world=highway`, `?world=suburban`,
+  `?world=urban` (below),
+  `?world=test:<name>` (`basic`, `turns`,
+  `loop`, `long`, `lanes`, `deco`) or `?world=test:seg:<count>x<steer>,…`
+  (run-length steer table; steer > 0 turns left by `steer × 0.463` rad per
+  10 m node, |steer| ≤ 2.5, the first 6 steers must be 0). Append
+  `;lanes:<count>x<forward>+<backward>[w<width>][v<vmax>],…` for a lane table
+  (see *Lanes and speed limits*) and `;deco:<count>x<profile>,…` for a
+  decoration table (see *Roadside decoration*), each at most once, in either
+  order. Any highway, suburban, urban or test spec may end in `;hand:right` for right-hand
+  traffic (see *Traffic hand*), e.g. `?world=highway;hand:right`.
+  `&worldPose=x,z,heading` places node 0.
+  A valid `?world=` is persisted (`localStorage['pd-world-config']`) like
+  `?seed=`; an invalid one is logged and the stored world is kept.
+- **Script:** `WorldRoads.set('test:basic')` → `{ ok, value }` or
+  `{ ok:false, code, message }` (`bad_spec`, `unknown_kind`,
+  `kind_unavailable`, `unknown_test`, `bad_table`,
+  `bad_lanes`, `bad_deco`, `bad_pose`, `bad_config`), then
+  `WorldRoads.apply()` reloads. `WorldRoads.check(spec)` validates the same
+  way without storing. `WorldRoads.reset()` returns to rural. `set`/`reset`
+  also drop `?world=` from the address bar, so the reload is not
+  overridden by the old URL. An object works too:
+  `set({ kind: 'test', segments: [[60, 0], …], lanes: [[60, { forward: 1, backward: 1 }], …], deco: [[60, 'rural'], [100, 'urban']] })`.
+- **Read:** `active()` (the world this page runs: `id`, `guided`, `hand`,
+  `nodes`, `pose0`, `terrain`, `lanes`, `deco`), `get()` (stored for the
+  next load), `hand()` (`'left'` | `'right'`, the active world's traffic
+  hand), `list()` (kinds with their terrain profile, `hands`, terrain
+  profiles, decoration profiles, test tables with `lanes` and `deco` flags;
+  `synthetic` marks a kind laid out from the seed), `segments()` (`null` for the highway, the suburb and the city),
+  `steerAt(k)`, `synth()` (a synthetic world's generator, below; `null` otherwise),
+  `lanes()` (the active lane table or `null`), `stampAt(k)`
+  (node `k`'s lane stamp or `null`), `stampsLanes(world?)` (does the stored,
+  or the given, world stamp lanes), `deco()` (the active decoration table or
+  `null`), `decoAt(k)` (node `k`'s profile `{ name, walls, signs, grass,
+  trees }` or `null`), `clearAt(x, z)` (are trees and field walls cleared at
+  that world point, also round a suburb's houses
+  and cul-de-sacs, and a city's buildings and cross streets), `terrain()` (the
+  active profile's heightmap parameters, `roadWidth` and `smoothWindow`;
+  `null` on rural), `live()` (`vehicleIndex`, `routeEndNode`, `routeEnded`,
+  `steerErrors`, `clearCells`, `builtCells` (10 m cells a suburb's houses
+  and cul-de-sacs, or a city's buildings and cross streets, keep clear)),
+  `error()`,
+  `on('attach' | 'routeEnd' | 'reset' | 'steerError', fn)`,
+  and `scenery` (see *Kerbs and sidewalks*).
+- **Terrain:** a guided world brings its own ground, with no water, sea
+  walls or bridges. The highway, suburban and urban kinds stand on a
+  **relief ladder**: `scene.topography` (the scene menu's road complexity,
+  shown there as FLAT · GENTLE · ROLLING · HILLY · STEEP for these scenes)
+  picks one of five rungs. A seed keeps its road and its hills at every
+  level; only their height changes (the road's x, z and heading are
+  identical). Buildings stand halfway up their footprint on a slope (the
+  uphill side at most 2.5 m into the ground, a plinth down to the lowest
+  point), so a street of houses steps up a hill. Measured over 8 seeds
+  (ladder version 2), steepest grade / the largest climb within 2 km per
+  level (`straight` … `hard`):
+
+  | Kind | straight | casual | easy | normal | hard | ceiling |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | highway (3 km / 1 km / 333 m hills) | 1.4 % / 12 m | 3.1 % / 27 m | 4.8 % / 41 m | 6.1 % / 53 m | 7.5 % / 65 m | 8 % |
+  | suburban (a village on hills) | 1.3 % / 8 m | 5.8 % / 33 m | 10.7 % / 62 m | 15.6 % / 91 m | 21.4 % / 124 m | 23 % |
+  | urban | level | 4.0 % / 40 m | 8.1 % / 81 m | 12.1 % / 122 m | 16.2 % / 164 m | 18 % |
+
+  Typical grades (95th percentile) are about 40 % of the steepest. A
+  motorway keeps to 8 %. The plan view of a guided road does not change
+  with the level, unlike the rural road, which steers round its hills.
+
+  A live change of road complexity rebuilds the terrain and the road's
+  heights; `world.on('terrain')` reports `{ ladder, level }` and
+  `WorldRoads.active().relief` the rung in use. Test tables keep the
+  `gentle` profile (rolling ground about 30-70 m high, grades under 8 %),
+  whatever the level.
+- **Highway:** `?world=highway` (or `world.kind: 'highway'`) is an endless
+  motorway laid out from `scene.seed`: straights of 0.5-3 km and curves of
+  radius 600-2,000 m turning 12-45°, entered and left on clothoid
+  transitions, with the heading kept within ±60° of the first straight, so
+  the road never comes back on itself. The engine road is one carriageway
+  of 3 lanes of 3.5 m, all one way, at 130 km/h (36.1 m/s), with the
+  `motorway` roadside and the highway kit everywhere, on `gentle` terrain;
+  it takes no table, lanes, decoration or pose (`bad_config`), only
+  `;hand:right` (below). The autopilot drives the lane next to the median,
+  3.5 m right of the midline (left in right-hand traffic), and cruises at
+  about 128 km/h. The same seed always gives the
+  same road, node for node, and the same overpasses, gantries and noise
+  walls; another seed (`scene.seed`, `?seed=`, the scene menu) gives
+  another one. The engine hands its seed over each time it starts a road,
+  so a new seed from the scene menu lays out a new highway live, without
+  a reload.
+  `synth()` reports `{ kind, version, seed, seedSource, features,
+  laidOutMetres, corridor, rules }`: `seedSource` is `engine` once the
+  engine has started its road (before that `storage` or `default`),
+  `features` and `laidOutMetres` how far the layout has been drawn, and
+  `corridor` the steer cache (`chunkNodes` 1,024, `cached`, `computed`,
+  `hits`, `clamped`).
+- **Suburban:** `?world=suburban` (or `world.kind: 'suburban'`) is an
+  endless collector laid out from `scene.seed`: straights of 80-300 m and
+  curves turning 15-90° on arcs of radius 40-200 m, between clothoid
+  transitions, with the heading kept within ±100° of the first straight.
+  Every curve is replayed on the engine's nodes before it is used and drawn
+  again if the road would come back within 70 m inside 640 m of road, or
+  within 240 m up to 10 km back, so two passes never meet and their houses
+  never overlap. One lane each way of 3.25 m at 50 km/h (13.9 m/s), the
+  `suburban` roadside with its kerbs and sidewalks everywhere, `gentle`
+  terrain; it takes no table, lanes, decoration or pose (`bad_config`), only
+  `;hand:right`. `synth()` reports it as for the highway (`kind:
+  'suburban'`, with its own `rules`), and the engine hands its seed over
+  each time it starts a road, so a new seed lays out a new suburb live.
+  - **Houses** stand on 20 m lots, 8 per side every 160 m (one *chunk* of
+    16 nodes), set back 6-9 m behind the sidewalk: one or two storeys,
+    gabled (about 80%) or hipped roofs, ridge along the street or a gable
+    to it, sometimes a flat-roofed garage beside; about one lot in ten is
+    empty.
+  - **Cul-de-sacs:** from the third chunk on, about every other chunk has
+    one: a 6 m street, 35-75 m long, leaving the road on either side and
+    ending in a turning circle of 9 m radius, with a 2 m sidewalk and
+    houses along it and round the end. The kerb and sidewalk open at its
+    mouth, and both corners are rounded with a 6 m radius. Cul-de-sacs are
+    scenery: the car cannot turn into them.
+  - **Trees and grass** keep off the houses and the cul-de-sacs.
+  - **Same seed, same suburb:** a chunk is a pure function of the seed and
+    its index, whichever chunk is planned first, wherever the engine puts
+    node 0. `scenery.hashes(from, to)` (below) returns the chunk hashes; they
+    are the same after a reload and in Node
+    (`packages/world-plan/src/suburb/plan.js`).
+  - Chunks are planned as the engine creates the road's nodes (about 2 ms
+    each), from 100 nodes behind the start node, and forgotten 300 nodes
+    behind the car. They stream from 160 m behind the car to 800 m ahead.
+- **Urban:** `?world=urban` (or `world.kind: 'urban'`) is an endless walk
+  through a lattice of city blocks laid out from `scene.seed`. Columns run
+  north-south 60-150 m apart and rows east-west 80-150 m apart. Heading
+  north, the road turns east or west at about every other row, leaning back
+  toward its first column; heading east or west, it turns north at about
+  every other column. It never heads south, so it never comes back on itself.
+  Every turn is the same tight corner of four nodes (about 25 m), and the
+  autopilot takes it at the speed limit. One lane each way of 3.25 m at
+  50 km/h (13.9 m/s), the `urban` roadside with its kerbs and 2.2 m
+  sidewalks everywhere, `flat` terrain; it takes no table, lanes, decoration
+  or pose (`bad_config`), only `;hand:right`. `synth()` reports it as for
+  the highway (`kind: 'urban'`, with its own `rules`), and a new seed lays
+  out a new city live.
+  - **Street wall:** both sides of every street are lined with abutting
+    blocks 10-24 m wide, 3-6 storeys tall, their fronts 6 m from the centre
+    line (0.4 m behind the sidewalk, paved up to the wall). About one in eight
+    is an office with glass upper floors; a quarter of the others have a
+    gabled roof. Each corner has a corner building with its street corner
+    cut off.
+  - **Cross streets:** where the road goes straight over a lattice line, a
+    6 m street with 2 m sidewalks leaves it on each side for one block. It
+    joins the road again if the road crosses the block's far end within
+    1 km; otherwise it ends at a sidewalk and closing buildings. The kerb
+    opens at each mouth, and both corners are rounded with a 4 m radius.
+    Cross streets are scenery: the car cannot turn into them.
+  - **Trees and grass** keep off the buildings, the paving and the cross
+    streets.
+  - **Same seed, same city:** as for the suburb, a 16-node chunk is a pure
+    function of the seed and its index; `scenery.hashes(from, to)` returns
+    the chunk hashes, the same after a reload and in Node
+    (`packages/world-plan/src/urban/plan.js`). Chunks are planned, streamed
+    and forgotten as in the suburb.
+  - **Night windows:** in every world with buildings, each facade texture
+    band has a fixed set of window panes and a fixed pattern of those lit at
+    night, shifted by whole bays from storey to storey and building to
+    building. About 56 % of the panes in the city are lit;
+    `scenery.state().map.windows` counts them. Only the facades glow: no light
+    is added.
+- **Journey:** `?world=journey:country@3km>suburban@2km>urban@1km>highway`
+  (or `world.spec` with that text) is one road through several scenes,
+  laid out from `scene.seed` (plan section D;
+  `packages/world-plan/src/journey/plan.js`). Also `world.journey` with
+  the legs alone, or the legs editor under **World** in the settings. Legs
+  are `rural`, `highway`, `suburban`, `urban` or `country` (a winding
+  two-lane road with the native roadside, one 3 m lane each way at
+  80 km/h). Every leg but the last has a length (`@3km`, `@800m`; at least
+  2 km of highway, 1 km of suburban, 600 m of urban and 1.5 km of rural or
+  country), the last is endless, and there are at most 12. It may end in
+  `;hand:right`; it takes no table, lanes, decoration or pose.
+  - A `rural` leg is the engine's own road, with its own steering,
+    roadside, walls and bridges on the native Hills relief (one 3 m lane
+    each way at 100 km/h). Its length is progress along the journey's axis
+    (the heading of node 0), not road metres, so it drives longer. Past its
+    boundary the next leg joins at the first node where the road heads
+    within 69° of the axis, is not on a bridge and an entry arc of at least
+    30 nodes would not come near the road behind (it waits at most 240
+    nodes); the arc turns gently back to the axis. A guided leg hands the
+    road back to the engine on its last node, and the engine never
+    retracts into a guided leg. If the native road stalls or doubles back
+    behind the hand-back, 40 nodes steer it back to the axis.
+    `journey().runtime` lists the live stretches (`native`, `entry`,
+    `guided`, `bail`) and where each leg began.
+  - Each leg brings its kind's road, lanes, speed limit, roadside, street
+    kit and buildings. A slower leg's lanes and limit begin 300 m before its
+    boundary; around every boundary 150 m before and 50 m after keep the
+    native roadside. Each leg stands on its kind's relief ladder at the road
+    complexity level (a country leg on the suburban ladder), blended across
+    a boundary over at least 600 m inside the leg that holds the longer band
+    (`active().relief` is `{ ladder: 'journey', level, legs }`).
+  - `WorldRoads.journey()` describes the plan for the running seed (`legs`
+    with their first and last nodes and axis positions, `boundaries`, the
+    relief `bands`, `leg` under the car) and `WorldRoads.on('leg', fn)`
+    reports `{ index, kind, node, from }` when the car enters another leg
+    (the API's `worldLeg`; telemetry `road.leg` is `{ index, kind }`).
+    The id is `journey:v<version>-<hash of the legs>`, so each journey keeps
+    its own saved progress.
+  - **Per-leg road complexity:** `kind:level` (`suburban:hard@2km`) puts
+    one leg on its own rung of its kind's relief ladder; legs without one
+    follow the scene's road complexity. `world.list().journey` gives the
+    kinds, `minLength` per kind, `maxLength`, `maxLegs`, `levels` and
+    `levelLabels`.
+  - **Live edits:** the engine builds its road about 2 km ahead of the car
+    (`world.journeyStatus().editable.ahead`), and that much of the journey
+    is fixed. `world.journeyEdit({ legs, length })` (or
+    `WorldRoads.journeyEdit`) changes the rest: the first leg past that
+    point (`editable.leg`) may take another length from
+    `editable.minLength` on while its own end is not built yet
+    (`lengthOpen`), and every leg after it is replaced. The engine takes
+    its road back to that point and builds the edited legs from there, so
+    the road ahead is the one a journey with the edited legs would have had
+    from the start (the same plan view, and the same relief wherever its
+    blend between two legs lies beyond the ground already built). Any edit
+    may add any kind of leg, rural legs included, up to 64 legs. Edits live
+    in the page: a reload drives the journey as configured. The test
+    console (`/api-test.html`, **Journey (live)**) shows the leg under the
+    car and edits the legs ahead.
+- **Traffic hand:** the engine's own roads are left-hand traffic. A highway,
+  suburban, urban or test world may instead be right-hand traffic: `;hand:right` at the end
+  of its spec, `hand: 'right'` in a config object, `world.hand: 'right'`
+  through `config.set`, or **Traffic** in the panel. The road and its
+  layout stay the same; what drives on it is mirrored:
+  - the ego's lane and the autopilot keep to the right of oncoming lanes.
+    The *Autodrive lane* setting keeps its meaning relative to the hand:
+    Left is the ego's own lane, None the road centre, Right the oncoming
+    lane, so in a right-hand world Left drives on the physical right;
+  - traffic spawns its forward lanes on the right and oncoming lanes on the
+    left, and each side keeps inside its own wall;
+  - the markings follow: the centre line between the two directions sits
+    left of the ego's lanes;
+  - turn and gradient warning signs stand on the right verge;
+  - the highway kit is the left-hand one reflected about the midline: the
+    median, its barrier and the mirrored carriageway on the driver's left,
+    the hard shoulder and guardrail on the right. `_walls` becomes
+    `{ left: w + 1.68, right: w + 3 }` (6.93 / 8.25 m on the highway) and
+    `scenery.features()` names noise walls by the driver's side;
+  - the lane-centre reading in `telemetry.metrics()` (lateral offset in the
+    ego lane) and the console's navigation app place the ego lane on the
+    right.
+
+  A right-hand world has its own id and progress key: the id gains `/rh`
+  (`highway/rh`, `test:turns/rh`), the key suffix `-rh`
+  (`_world-highway-rh_node`), and the label ends in "(right-hand traffic)".
+  A left-hand world keeps its old id. `hand: 'left'` is the default and is
+  not stored. The rural road takes no hand (`bad_config` for `right`). In a spec,
+  `;hand:` comes last and at most once and takes `left` or `right`
+  (`bad_spec` otherwise). Unchanged: the steer table, the lane table
+  (`forward` still counts the ego's direction), `LaneRoads` intent,
+  physical readings (`lateral`, `posX`/`posZ`, `heading`), and
+  `vehicle.side`, the driver's seat, which a right-hand world does not move.
+- **Behaviour:** a steer table ends in an endless straight run-out;
+  `routeEnd` fires once when the car reaches the last table node (never on
+  the highway, the suburb or the city, which have no end). Saved
+  progress is kept per world (`<seed>_<scene>_<topo>_world-<id>_node`), and
+  `config.set({'scene.startNode': n})` stages it for the stored world.
+  Fastest-mile records are neither broken nor submitted in a guided world. A
+  non-finite steer is logged once and the road continues straight.
+- **Lanes and speed limits:** a world may carry a lane table, run-length like
+  the steer table: `lanes: [[count, { forward, backward, width?, vmax? }], …]`
+  with forward 1-5, backward 0-5, `width` 2.4-3.75 m (absent: the terrain
+  profile's road width, 3 m) and `vmax` in m/s, 1-70 (absent: no limit).
+  The string form is `<count>x<forward>+<backward>`, optionally followed by
+  `w<width>` and `v<vmax>`, e.g.
+  `test:seg:100x0,40x0.5,200x0;lanes:60x1+1,120x2+2w3.2v25,1x2+1w3.5`. A `+`
+  may arrive as a space from a URL. Each node carries the stamp of its
+  segment; a layout change tapers over the first 9 nodes of the new segment,
+  as a `LaneRoads` change does on the rural road, and the last segment runs on
+  into the run-out. `test:lanes` is a built-in example (276 nodes: 1+1, a 2+2
+  at 90 km/h with two 90° turns, a 1+1 at 50 km/h, then 2+1).
+  - While such a world runs it owns the lanes. `LaneRoads.locked()` returns
+    `{ by: 'world', world }` and the **road lanes** panel is read-only.
+  - `LaneRoads.set()` stores the intent for roads without a table, but
+    nothing on this road changes. `LaneRoads.resolved()` describes the
+    topography's single carriageway; read `applied()` for the layout under
+    the car and `WorldRoads.stampAt(i)` for any node.
+  - `dynamic.lanes` and `config.apply({ mode: 'ahead' })` return
+    `world_controlled`. `config.set({ lanes })` does when the *stored* world
+    stamps lanes.
+  - The autopilot keeps to `vmax`, braking at about 2 m/s² ahead of a lower
+    limit. Traffic does the same: it spawns and cruises at most at the limit,
+    picks a lane that exists at its spawn point, and zip-merges where a lane
+    ends. A manual driver is not limited.
+- **Roadside decoration:** a world may carry a decoration table, run-length
+  over nodes like the lane table: `deco: [[count, profile], …]`, string form
+  `<count>x<profile>`, e.g. `test:seg:400x0;deco:100xrural,200xurban,1xsuburban`.
+  The last segment runs on into the run-out. A profile says what the engine
+  may put beside the road; distances are metres outside the carriageway edge:
+
+  | Profile | Walls, fences, guardrails | Warning signs | Grass and bushes from | Trees and field walls from |
+  | --- | --- | --- | --- | --- |
+  | `rural` | yes | yes | 0 | 0 |
+  | `motorway` | no (the highway kit has its own) | no | 20.5 | 27 |
+  | `suburban` | no | no | 12 | 45 |
+  | `urban` | no | no | 25 | 120 |
+  | `industrial` | no | no | 20 | 80 |
+
+  `rural` is the engine's own decoration. The other profiles drop road walls
+  (drystone, barriers, fences), their caps and end markers, and turn,
+  gradient and chevron signs, and clear the bands. A point belongs to the road
+  segment its projection falls on, and that segment to the zone of its first
+  node, as the engine measures it; a grass blade near a zone line takes the
+  stricter zone. `test:deco` is a built-in example (702 nodes: rural 2+2,
+  urban 2+2, suburban 1+1, rural 1+1, an 80° turn in 2 nodes in each).
+  Urban, suburban and industrial zones get kerbs and sidewalks (next item);
+  the suburb gets its houses (*Suburban*) and the city its street wall
+  (*Urban*). In every guided
+  world, drystone walls and their caps stand outside the node's own
+  carriageway, and no wall's collision distance is inside it.
+- **Kerbs and sidewalks:** each decoration profile has a street kit, swept
+  along both road edges from the carriageway edge outward:
+
+  | Profile | Kit | Cross-section | Flat ground beyond the engine's verge |
+  | --- | --- | --- | --- |
+  | `urban` | `street.urban` | kerb, 2.2 m sidewalk | 2.95 m |
+  | `suburban` | `street.suburban` | kerb, 1 m verge, 1.6 m sidewalk | 3.35 m |
+  | `industrial` | `industrial` | kerb, 2 m sidewalk | 2.75 m |
+  | `motorway` | `motorway` | the highway kit (next item) | `2w` + 9.35 m (19.85 m on the highway) |
+  | `rural` | none | the engine's own verge | 0 |
+
+  The kerb is 12 cm high and 15 cm wide; the pavement is level with its top.
+  The terrain under the pavement, plus 0.6 m, is held at road level, so the
+  ground never shows through it. Kerbs are built from the engine's own road
+  samples in 8-node chunks (one mesh each, at most 7 at a time), from about
+  100 m behind the car to at least 360 m ahead, and are dropped behind it; a kerb is
+  capped only where a zone starts or ends. They are lit, darkened at night,
+  lit by the headlights and fogged like the rest of the scene. Kerbs are
+  visual only: the car can drive over them.
+- **Highway kit:** a `motorway` zone gets a motorway around its engine
+  carriageway, which it treats as one way. Distances are from the
+  carriageway edge; from the mirrored carriageway on, add its width `2w`.
+  In left-hand traffic (right-hand traffic swaps the sides):
+
+  | Side | Cross-section |
+  | --- | --- |
+  | Driver's left | 2.5 m hard shoulder, guardrail (face at 3 m), noise wall (face at 4.5 m) where placed |
+  | Driver's right | 4 m paved median with a 0.85 m concrete barrier (centred at 2 m), the mirrored carriageway (`2w` wide, same lane count and markings), 2.5 m hard shoulder, guardrail, noise wall where placed |
+
+  The shoulders, the median and the mirrored carriageway are drawn in the
+  engine's own road material, so their asphalt and markings match the
+  road at any time of day. Overpasses (5.3 m clear, on abutments with earth
+  ramps), sign gantries and noise walls are laid out from the scene seed.
+  The first overpass is 0.6-1.1 km from the start, then one every
+  1.2-2.5 km. Between two overpasses each carriageway may get a gantry and
+  each side a noise wall of 0.3-1.1 km. The guardrail and the median barrier
+  stop the car: they set each node's wall distances, `w` + 3 m on the
+  guardrail side and `w` + 1.68 m on the median side. Nothing else does: the shoulders count as
+  off the road, like any verge. The kit streams in 20-node chunks of two
+  meshes each, from 120 m behind the car to 880 m ahead, at most 12 draw
+  calls.
+- **Scenery API:** `WorldRoads.scenery` reads and checks the layer.
+  - `state()` reports:
+    - `active`, `enabled`, `attached`, `failed`, and `three` (how each three.js class was found);
+    - `layout` (`{ chunkNodes, behind, ahead, buildsPerPass }`), `range` `{ from, to }` in nodes, `chunks`, `meshes`, `triangles`, `vertices`, `kits` (runs per kit in range), `objects` (overpasses and gantries in range), `paving` (where the paving material came from: `roadController`, or why it fell back to grey);
+    - `builds`, `rebuilds`, `disposed`, `resets`, `testBox`, and `env` (the scene's fog and lights);
+    - in a highway world, `highway: { version, seed, seedSource, layout }`;
+    - `violations`: kept buildings that come closer to the road than the clearance allows (0 when the plan holds, always 0 outside suburban and urban worlds);
+    - in a suburban world, `map` with `kind: 'suburb'`, and in an urban world with `kind: 'urban'`: the plan (`version`, `seed`, `chunkNodes`, `aligned` `{ node, theta }` (the live node the plan was placed from, and its rotation), `planned` `{ from, to }` chunks, `chunks` held, `buildings { kept }`, `streets { streets }`, `planMs`, `maxPlanMs`, `totals { chunks, buildings, houses, stubs, streets, pruned, violations }`; the city counts `buildings` and cross `streets`, the suburb `houses` and cul-de-sac `stubs`) and the layer (`layout`, `range`, `built` chunks, `meshes`, `triangles`, `vertices`, `inRange`, `windows` `{ panes, lit, share }` (the window panes on the facades built, and how many of them are lit at night), `building` (the chunk being built), `warm`, `atlas`, `night`, `sun`, `stats` with frame and item timings). `meshes`, `triangles` and `vertices` at the top include the building layer's.
+  - `features(from, to)` lists the highway kit's pieces between two nodes (at most 100,000 apart): `{ ok, from, to, seed, overpasses: [node], gantries: [{ node, far }], walls: [{ side: 'left' | 'right', from, to }] }`. `far` marks a gantry over the mirrored carriageway. It answers `no_highway` in a world without a motorway zone, and `bad_range` for a bad range.
+  - `hashes(from, to)` gives a suburban or urban world's chunk hashes: `{ ok, kind, seed, version, chunkNodes, from, to, hashes }`, with `kind` `'suburb'` or `'urban'`, one SHA-256 per chunk in the plan's own frame (centimetres): of the suburb's houses, cul-de-sac and kerb gaps, or of the city's buildings, cross streets, paving and kerb gaps. At most 256 chunks at a time. It answers `no_suburb` in any other world and `bad_range` for a bad range.
+  - `enabled(on?)` hides or shows the layer for this page.
+  - `testBox({ ahead, side, size, offset })` puts a grey box of `size` m (default 2) on the road `ahead` m from the car (default 30), `side` m to its right, in the kerb material, to check lighting and fog. `clearTestBox()` removes it.
+  - On the rural road, or in a world with no kerbed or highway zone, `state()` is `{ active: false, reason: 'rural' | 'no_kit' }` and `testBox` answers `no_scenery`. Before the car is placed it answers `not_attached`.
+  If the engine's three.js classes cannot be found the layer turns itself
+  off, logs `WorldRoads scenery disabled: …` once, and `state().failed`
+  says why (`testBox` answers `scenery_failed`); the road is unaffected.
+
 ---
 
 ## Validation & error codes
@@ -1161,10 +1702,15 @@ All mutating calls return `{ ok, … }`. Failures carry an `error` code:
 | --- | --- |
 | `unknown_key` | The path is not in the schema. |
 | `bad_value` | Wrong type, or an enum value outside the declared set. |
-| `requires_apply` | A static field was sent via `dynamic.set`; response includes `applyMode` (`"reload"`). Use `config.set` + `config.apply` instead. |
+| `requires_apply` | A static field was sent via `dynamic.set`, or `config.apply({ mode:'ahead' })` was called with a world staged; response includes `applyMode` (`"reload"`). Use `config.set` + `config.apply` instead. |
 | `engine_rejected` | The engine's own setter threw (e.g. a weather index past the active skin's list, or the sim isn't live yet). Includes `message`. |
 | `no_metrics` | A `run.*` call was made but the metrics subsystem is absent. |
 | `unavailable` | A dependency (e.g. `LaneRoads`, `localStorage`) is missing. |
+| `world_controlled` | The guided world sets this itself: `lanes` while a world with a lane table is active (or, for `config.set`, stored). Includes `path`, `world` and `message`. See *Guided worlds*. |
+| `kind_unavailable` | `world.kind` names a kind this build does not ship (this build ships every kind). |
+| `unknown_kind`, `unknown_test` | Not a world kind / not a built-in test table. |
+| `bad_spec`, `bad_table`, `bad_lanes`, `bad_deco`, `bad_pose`, `bad_config` | A world spec or config that does not parse or validate; `message` says why (e.g. `world.spec` given with other `world.*` keys, or the highway given a table, lanes, decoration or pose, is `bad_config`). |
+| `not_ready` | `world.position()` before the car is on the road. |
 | `disabled` | The feature is turned off — e.g. a `console.*` action while `vehicle.showConsole` is `false`. |
 | `unsupported_apply_mode` | `config.apply` was called with an unknown `mode`. |
 | `unknown_op` | (WebSocket transport) the requested `op` is not a facade method. |
@@ -1191,9 +1737,12 @@ telemetry/event streams, no game rendering.
 
 It is organised into six tabs plus a persistent live-feed footer:
 
-- **① Static config** — grouped to mirror the in-game settings: *World & launch*
-  (seed, node, scene, topography, **vehicle type** Roadster / Truck / Shuttle,
-  antialias, and the **Auto-start / bypass “begin”** toggle), *General
+- **① Static config** — grouped to mirror the in-game settings: *Map & world*
+  (seed with a **random** button, start node, road complexity, and the
+  **world**: rural, the highway, the suburb, the city or a journey; **As
+  text** keeps a journey's free field), *Launch*
+  (**Auto-start / bypass “begin”**, scene, **vehicle type** Roadster / Truck /
+  Shuttle, antialias), *General
   settings* (units, road worm, barriers, and the **Hide menu icons**
   participant-lockdown switch), *Graphics* (view distance, detail, render
   scale), *Atmosphere* (initial **season / time of day / weather**), *Vehicle*
@@ -1222,6 +1771,20 @@ It is organised into six tabs plus a persistent live-feed footer:
   API *Open* / *Close*; the feedback-layer switch and feature list.
 - **Footer** — a live telemetry readout (incl. vehicle, season / time of day /
   weather and agent state) and a scrolling event/response log.
+
+**Map & world in one click.** *Load map now* stages only the Map & world
+fields (`config.clear`, `config.set`, `config.apply`) and reloads the sim; a
+rejected field (a bad seed, `bad_spec`, …) is shown and nothing reloads.
+*Recover* stages the rural world on Hills, the `normal` road, a new random
+seed and start node 0, and reloads: use it when the sim is stuck on
+"Critical Error" or a bad seed. Both work whenever the sim page answers,
+even when its engine is not running. *World info* and *Position* call
+`world.info()` and `world.position()`; the line under the buttons shows the
+world running now.
+
+The badge also reports a broken sim: `sim error: use Recover` after the
+engine's Critical Error (`health()` / `simError`), and `sim answers, engine
+not running` when the page answers but never attached.
 
 Groups are **draggable** — grab a group's header (⠿) and drop it to reorder the
 cards within a tab; each drop snaps to the nearest grid position and the layout
@@ -1252,6 +1815,7 @@ straight into a live sim.
 | `src/wheel/` | Steering-wheel & pedal subsystem (`window.WheelControls`) behind `wheel.*`. |
 | `src/console/` | In-cabin center stack (`window.CenterConsole`) behind `console.*`. |
 | `src/feedback/` | Cabin feedback layer (`window.CabinFeedback`) behind `feedback.*`. |
+| `src/world/` | Guided worlds (`window.WorldRoads`) and the in-game world panel, behind `world.*`. |
 | `scripts/build-api.js` | Bundles `src/api/` → `static/js/api.js`. |
 | `scripts/build-vehicle.js` | Bundles `src/vehicle/` → `static/js/vehicle.js`. |
 | `scripts/test_socket.py`, `scripts/test-socket-sim.js` | WebSocket transport integration test. |

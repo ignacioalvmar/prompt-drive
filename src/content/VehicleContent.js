@@ -143,6 +143,13 @@ const VehicleContent = {
       if (!m) return vcErr('unknown_map', `No map ${mapId} ${mapVersion || ''} in this build`);
       const api = typeof window !== 'undefined' ? window.PromptDrive : null;
       if (!api || !api.config) return vcErr('unavailable', 'PromptDrive API not loaded');
+      // Registry maps are pinned on the native road: leave any guided world
+      // first, so the start node below lands under the right progress key.
+      const wr = typeof window !== 'undefined' ? window.WorldRoads : null;
+      if (wr && wr.set) {
+        const w = wr.set(m.world || 'rural');
+        if (!w.ok) return vcErr(w.code, w.message);
+      }
       // config.set takes flat dotted paths and answers per path.
       const staged = api.config.set({
         'scene.seed': m.scene.seed,
