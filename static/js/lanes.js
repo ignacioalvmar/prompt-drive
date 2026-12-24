@@ -45,6 +45,21 @@ const LANE_PRESETS = [
   { id: 'oneway3', label: 'One-way ×3', cfg: { forward: 3, backward: 0, width: 3.2 } },
 ];
 
+/**
+ * A guided world that stamps its own lanes owns the layout of every road node
+ * (window.WorldRoads, loaded after this bundle; worlds-plan.md seam S3). Read
+ * lazily. Returns { by: 'world', world: <id> } or null.
+ */
+function laneWorldLock() {
+  try {
+    const wr = typeof window !== 'undefined' ? window.WorldRoads : null;
+    const a = wr && wr.active ? wr.active() : null;
+    return a && a.lanes ? { by: 'world', world: a.id } : null;
+  } catch (_e) {
+    return null;
+  }
+}
+
 function clampInt(v, lo, hi, fallback) {
   v = Math.round(Number(v));
   if (!Number.isFinite(v)) return fallback;
@@ -74,9 +89,12 @@ function sanitise(cfg) {
  * relative to what is actually on the road under the car, so each change is a
  * single continuous transition (one lane added/dropped per stretch of road).
  * Before the car moves (initial configuration) any layout up to the caps is
- * allowed. The engine publishes the live state on `window.LaneRoads`.
+ * allowed. The engine publishes the live state on `window.LaneRoads`. On a
+ * world that stamps its own lanes the intent does not reach this road, so it
+ * is stored as asked.
  */
 function clampLive(req) {
+  if (laneWorldLock()) return req;
   let live = null;
   try {
     live =
@@ -205,6 +223,7 @@ const LP_CSS = `
 #${LP_CONTENT_ID} .pd-presets button.apply:disabled{opacity:.5;cursor:default}
 #${LP_CONTENT_ID} .pd-note{font-size:11px;color:#8aa0a0;margin-top:10px;line-height:1.4}
 #${LP_CONTENT_ID} .pd-note b{color:#cfe9e6}
+#${LP_CONTENT_ID}.locked .pd-step button,#${LP_CONTENT_ID}.locked .pd-presets button{opacity:.35;cursor:default;pointer-events:none}
 `;
 
 class LanePanel {
@@ -268,6 +287,7 @@ class LanePanel {
       const b = el('button', null, p.label);
       b.addEventListener('click', (e) => {
         e.stopPropagation();
+        if (laneWorldLock()) return;
         this.store.set(p.cfg);
       });
       presets.appendChild(b);
@@ -297,6 +317,7 @@ class LanePanel {
     // Optional immediate full rebuild from the origin. Day-to-day changes already
     // apply to the road ahead without this — set() persists and the engine picks
     // the new layout up as it generates road in front of the car.
+    if (laneWorldLock()) return;
     try {
       this.applyBtn.textContent = 'Rebuilding…';
       this.applyBtn.disabled = true;
@@ -323,11 +344,13 @@ class LanePanel {
   }
 
   _adjust(key, delta) {
+    if (laneWorldLock()) return;
     const cfg = this.store.get();
     this.store.set({ [key]: cfg[key] + delta });
   }
 
   _adjustWidth(delta) {
+    if (laneWorldLock()) return;
     const cfg = this.store.get();
     // First press out of "auto" snaps to 3.2, then steps.
     const base = cfg.width == null ? 3.2 : cfg.width;
@@ -351,6 +374,17 @@ class LanePanel {
     this.fwdRow.val.textContent = String(cfg.forward);
     this.bwdRow.val.textContent = String(cfg.backward);
     this.widthRow.val.textContent = cfg.width == null ? 'auto' : cfg.width.toFixed(1) + 'm';
+    const lock = laneWorldLock();
+    this.content.classList.toggle('locked', !!lock);
+    if (lock) {
+      // The guided world sets every node's lanes; the steppers show the stored
+      // intent, which applies again on a road without a lane table.
+      const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+      this.note.innerHTML =
+        `Lanes are set by the world <b>${esc(lock.world)}</b>: the layout and speed limit change along the road ` +
+        `as the world defines them, so they cannot be changed here. The values above apply on roads without a lane table.`;
+      return;
+    }
     const total = cfg.forward + cfg.backward;
     let driving = false;
     try {
@@ -405,7 +439,22 @@ function el(tag, cls, text) {
  *   LaneRoads.presets          -> [{ id, label, cfg }]
  *   LaneRoads.defaults         -> default config
  *   LaneRoads.resolved()       -> engine-published geometry, or null until set
- *                                 ({ halfWidth, laneWidth, forward, backward, ... })
+ *                                 ({ halfWidth, laneWidth, forward, backward, ...,
+ *                                 hand: 'left' | 'right', the traffic hand the
+ *                                 lane positions are measured for })
+ *   LaneRoads.locked()         -> null, or { by: 'world', world } when the
+ *                                 guided world this page runs stamps its own
+ *                                 lanes (window.WorldRoads, worlds-plan.md
+ *                                 seam S3). The road then keeps the world's
+ *                                 layout: set() still stores the intent (it
+ *                                 applies to worlds without a lane table, the
+ *                                 rural road included) but changes nothing on
+ *                                 this road, and the panel is read-only. The
+ *                                 engine ignores the intent there, so
+ *                                 resolved() describes the topography's single
+ *                                 carriageway; the layout under the car is
+ *                                 applied(), any node's is
+ *                                 WorldRoads.stampAt(i).
  */
 
 const store = new LaneStore();
@@ -440,6 +489,7 @@ const LaneRoads = {
   driving() {
     return !!this._driving;
   },
+  locked: () => laneWorldLock(),
   _panel: panel,
 };
 

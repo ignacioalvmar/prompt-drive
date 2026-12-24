@@ -39,6 +39,7 @@ const LP_CSS = `
 #${LP_CONTENT_ID} .pd-presets button.apply:disabled{opacity:.5;cursor:default}
 #${LP_CONTENT_ID} .pd-note{font-size:11px;color:#8aa0a0;margin-top:10px;line-height:1.4}
 #${LP_CONTENT_ID} .pd-note b{color:#cfe9e6}
+#${LP_CONTENT_ID}.locked .pd-step button,#${LP_CONTENT_ID}.locked .pd-presets button{opacity:.35;cursor:default;pointer-events:none}
 `;
 
 class LanePanel {
@@ -102,6 +103,7 @@ class LanePanel {
       const b = el('button', null, p.label);
       b.addEventListener('click', (e) => {
         e.stopPropagation();
+        if (laneWorldLock()) return;
         this.store.set(p.cfg);
       });
       presets.appendChild(b);
@@ -131,6 +133,7 @@ class LanePanel {
     // Optional immediate full rebuild from the origin. Day-to-day changes already
     // apply to the road ahead without this — set() persists and the engine picks
     // the new layout up as it generates road in front of the car.
+    if (laneWorldLock()) return;
     try {
       this.applyBtn.textContent = 'Rebuilding…';
       this.applyBtn.disabled = true;
@@ -157,11 +160,13 @@ class LanePanel {
   }
 
   _adjust(key, delta) {
+    if (laneWorldLock()) return;
     const cfg = this.store.get();
     this.store.set({ [key]: cfg[key] + delta });
   }
 
   _adjustWidth(delta) {
+    if (laneWorldLock()) return;
     const cfg = this.store.get();
     // First press out of "auto" snaps to 3.2, then steps.
     const base = cfg.width == null ? 3.2 : cfg.width;
@@ -185,6 +190,17 @@ class LanePanel {
     this.fwdRow.val.textContent = String(cfg.forward);
     this.bwdRow.val.textContent = String(cfg.backward);
     this.widthRow.val.textContent = cfg.width == null ? 'auto' : cfg.width.toFixed(1) + 'm';
+    const lock = laneWorldLock();
+    this.content.classList.toggle('locked', !!lock);
+    if (lock) {
+      // The guided world sets every node's lanes; the steppers show the stored
+      // intent, which applies again on a road without a lane table.
+      const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+      this.note.innerHTML =
+        `Lanes are set by the world <b>${esc(lock.world)}</b>: the layout and speed limit change along the road ` +
+        `as the world defines them, so they cannot be changed here. The values above apply on roads without a lane table.`;
+      return;
+    }
     const total = cfg.forward + cfg.backward;
     let driving = false;
     try {

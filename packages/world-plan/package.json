@@ -1,0 +1,16 @@
+{
+  "name": "@hcis/world-plan",
+  "version": "0.1.0",
+  "private": true,
+  "description": "World-plan core for Prompt Drive: the engine's midline recurrence, guided and synthetic worlds (highway, suburban, urban) and journeys, shared by Node tests and the browser bundle. Dependency-free; no I/O in src/.",
+  "type": "module",
+  "main": "index.js",
+  "files": [
+    "index.js",
+    "src"
+  ],
+  "scripts": {
+    "test": "node --test \"test/*.test.js\""
+  },
+  "license": "MIT"
+}

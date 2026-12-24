@@ -141,9 +141,62 @@ integration map are in
 - **Programmatic API** — `window.LaneRoads`: `get()`, `set({forward, backward, width})`
   (persists and applies ahead, ±1-clamped while driving), `apply()` (rebuild from start
   now), `subscribe(fn)`, `presets`, `resolved()` (the engine-published target geometry —
-  `{halfWidth, laneWidth, dividerOffset, egoCenterSigned, egoRatio, …}`, also read by the
-  metrics subsystem so lane metrics track the **ego lane**), `applied()` (the rounded
-  `{forward, backward}` layout currently under the car) and `driving()`.
+  `{halfWidth, laneWidth, dividerOffset, egoCenterSigned, egoRatio, …}`), `applied()`
+  (the rounded `{forward, backward}` layout currently under the car), `driving()` and
+  `locked()`. Lane metrics read the lane layout of the road under the car, so they track
+  the **ego lane** through a taper too.
+- **Guided worlds** — a guided world with its own lane table (`?world=test:lanes`, see
+  [`API.md`](API.md#guided-worlds-preview)) sets the lanes and speed limits of every road
+  node. The **road lanes** panel is then read-only and `LaneRoads.locked()` names the world;
+  changes made through the API are stored for roads without a table. A world can also
+  decorate its own roadside, zone by zone (`?world=test:deco`): urban, suburban, motorway
+  and industrial zones drop the engine's walls, guardrails and warning signs, and keep a
+  band beside the road free of grass and trees. Urban, suburban and industrial zones get
+  kerbs and sidewalks along both edges, streamed with the road and lit, darkened and fogged
+  like the rest of the scene (visual only: the car can drive over them;
+  `WorldRoads.scenery`, see [`API.md`](API.md#guided-worlds-preview)). The **highway**
+  (`?world=highway`) is an endless motorway laid out from the scene seed: long straights
+  and wide curves (radius 600-2,000 m) that never bring the road back on itself. You drive
+  one carriageway of 3 lanes at 130 km/h. Hard shoulders and guardrails line it, and a
+  concrete-barrier median separates it from the mirrored carriageway. Overpasses come every
+  1.2-2.5 km, with sign gantries and noise walls in between. The guardrails and the median
+  barrier stop the car, and the autopilot cruises its lane at about 128 km/h. The same seed
+  always gives the same highway. The **suburb** (`?world=suburban`) is an endless, curvy
+  collector laid out from the scene seed: straights of 80-300 m and curves of radius
+  40-200 m, one lane each way at 50 km/h, with kerbs and sidewalks. Detached houses stand on
+  20 m lots along it, most with gabled roofs, one or two storeys, some with a garage, and
+  about every other 160 m a cul-de-sac with a turning circle and houses of its own leaves
+  the road at rounded kerbs (scenery only: the car cannot turn into it). Trees and grass keep off the houses
+  and the paving. The same seed always gives the same streets and houses, chunk for chunk
+  (`WorldRoads.scenery.hashes()`). The **city** (`?world=urban`) is an endless walk through
+  a lattice of blocks laid out from the scene seed, on flat ground: it runs north and turns
+  east or west at about every other cross street, then back north, and never heads south,
+  so it never meets itself. One lane each way at 50 km/h between kerbs and 2.2 m sidewalks,
+  paved up to an unbroken street wall of 3-6 storey blocks (about one in eight an office),
+  with a cut-off corner building at every turn. Cross streets leave the road at rounded kerbs
+  for one block, joining it again further on or ending at closing buildings (scenery only). Every turn is a
+  tight 25 m corner, which the autopilot takes at the limit. At night about half of the
+  windows are lit, in a fixed pattern that changes from floor to floor; the facades glow,
+  and no light is added. The same seed always gives the same city, chunk for chunk. The
+  highway, the suburb, the city and the test worlds can also run
+  **right-hand traffic** (`?world=highway;hand:right`, or **Traffic** in the world section):
+  the ego, the autopilot, traffic, the lane markings, warning signs and the highway kit are
+  mirrored, on the same road. The rural road stays left-hand traffic. A **journey**
+  (`?world=journey:rural@3km>suburban@2km>urban@1km>highway`) is one continuous road through
+  several of these scenes, with no loading pause: each leg brings its own road, lanes, speed
+  limit, roadside, buildings and hills, and the last leg is endless. A `rural` leg is the
+  engine's own road; the next leg joins it once it has come far enough (its length counts
+  straight-line progress, so it drives longer), and a guided leg hands the road back to the
+  engine for a rural leg after it. A `country` leg is a planned road with the rural look. Build
+  one leg by leg under **World** in the settings, or with `world.journey`; a leg may take its own
+  road complexity (`suburban:hard@2km`). While driving, `world.journeyEdit()` changes the legs
+  ahead (from about 2 km past the car, where the engine's built road ends), and
+  `world.journeyStatus()` reports the leg under the car, its settings and the metres driven and
+  left; the test console's **Journey (live)** panel does both. The API reports each
+  boundary (`worldLeg`) and the leg under the car (telemetry `road.leg`). The **world** section of the settings
+  sidebar shows the world running now and loads another one (the highway, the suburb, the city, a journey, a test table
+  or a custom spec) or goes back to the rural road; agents use `PromptDrive.world.*` and the
+  `world.*` config keys ([`API.md`](API.md#worlds--world)).
 - **Width range** — very wide carriageways (≳18 m) forced onto hilly terrain bank steeply
   and look uneven, so lane width is capped to a well-behaved range; 1+1, 2+2 and one-way
   layouts render cleanly.
@@ -172,7 +225,10 @@ road with the ego vehicle. Design + engine integration map:
   per-node lane geometry from the lanes subsystem). A **front sensor** (~60 m,
   time-headway follower) slows a vehicle behind anything in its lane — another
   traffic vehicle or the ego — down to a **full stop**, and resumes when the
-  lane clears. Oncoming lanes are populated too (optional).
+  lane clears. Oncoming lanes are populated too (optional). Where a lane ends,
+  its vehicles keep to the narrowing carriageway and **zip-merge** with the
+  next lane, taking turns in road order. On a guided world with speed limits
+  ([`worlds-plan.md`](worlds-plan.md)), traffic keeps to the limit.
 - **Configuration** — settings panel → **traffic** section (below *road
   lanes*): enable, number of vehicles (density), speed, oncoming on/off; applies
   on reload (*Apply & restart*). Persists in `localStorage`
@@ -301,6 +357,53 @@ the same query against the same pack always gives the same answer.
 - **Effects** — call screen + ring-back + voice prompt, message banner,
   now-playing with a placeholder loop, route drawn on the map with ETA and
   arrival, and a roadside sign in the 3D world for every POI.
+- **Map** — bird's-eye view of the road ahead that follows the vehicle's
+  orientation (heading-up), with compass, speed chip, scale bar, and zoom.
+- **Nav** — close-follow bird view around the ego: the road's actual lane
+  geometry (boundaries, center divider, edges) rebuilt from the engine's road
+  nodes, other road actors as 3D boxes at their live poses, a curve-ahead
+  banner, and headway to the lead vehicle.
+- **Audio** — a music player with procedural cover art, seek/volume, and a
+  small library linking the repo's own ambience tracks. Follows the game's
+  master volume / mute and pauses with the sim.
+- **Phone** — a scrollable contacts agenda, incoming calls to accept/reject
+  (with ringtone and 30 s auto-miss), and an in-call screen showing the
+  caller's picture and a live timer.
+- **Comfort** — seat and climate controls (temperature, fan, seat heating)
+  for driver, passenger, and rear, with AUTO/SYNC modes.
+
+The console can be turned off from the game's own settings panel — **Interior:
+Show center console** in the vehicle section (next to *Show wheel*), or
+`vehicle.showConsole` via the API / static config. While it's off the console
+isn't rendered and its `console.*` API actions return `disabled`.
+
+Everything on the screen is operable two ways: **mouse/touch taps on the 3D
+screen itself** (pointer rays are cast onto the display plane) and the
+**integration API** — `PromptDrive.console.*` can open/split apps, drive the
+audio player, trigger/accept/end phone calls, set comfort zones, read the full
+state, and synthesize taps (`console.tap(u, v)`). State changes stream as
+`console*` events; layout, audio track/volume, and comfort settings persist in
+`localStorage`. See [`API.md`](API.md#center-console--console) and the **④
+Center console** tab of the API test console.
+
+## Content layer & vehicle-tools
+
+Contacts, media and places are a controlled, logged study variable: a frozen,
+hashed **content pack** (from WorlDrive) is loaded at session start and both the
+agent and the center-console HMI reach it only through the 12 functions of
+`vehicle-tools/1.0` (`search_contacts`, `call_contact`, `search_poi`,
+`navigate_to`, `end_task`, …). Lookups use one deterministic resolver shared
+with WorlDrive ([`packages/vehicle-content/`](packages/vehicle-content/)), so
+the same query against the same pack always gives the same answer.
+
+- **Fail closed** — a wrong hash, map version, road geometry or tools version
+  stops the session with a message; there is no default pack.
+- **HMI** — Phone, Audio (media library) and Nav (place search, route banner)
+  render only from the pack; every touch is a logged call with
+  `source: "hmi_touch"`, so human and agent runs are directly comparable.
+- **Effects** — call screen + ring-back + voice prompt, message banner,
+  now-playing with a placeholder loop, route drawn on the map with ETA and
+  arrival, and a roadside sign in the 3D world for every POI.
 - **Map** — `synth-town-01@2026.11` (Hills, seed `b4e6eba7`) has stable
   `road_node_id`s (`n_<i>`), an exported road graph and `slots.json`
   (`npm run content:slots`) under [`maps/`](maps/).
@@ -326,7 +429,9 @@ same extension pattern as the subsystems above: an IIFE bundle (`src/api/` →
 `scripts/build-main.js`.
 
 - **Facade** — `window.PromptDrive`: `schema()`, `get(path?)`, `config.*`
-  (static: `set`/`pending`/`apply`/`autostart`), `dynamic.*` (live: season,
+  (static: `set`/`pending`/`clear`/`apply`/`autostart`, including the `world.*`
+  keys), `world.*` (which world runs, which loads next, the car's position along
+  the road), `health()` (did the engine stop on "Critical Error"), `dynamic.*` (live: season,
   time of day, weather — three independent axes — plus lanes, drive mode,
   grip/speed, autodrive, headlights, camera, cruise, FOV, units, general
   settings, and programmatic drive `input`), `telemetry.*`,
@@ -341,7 +446,10 @@ same extension pattern as the subsystems above: an IIFE bundle (`src/api/` →
 - **Test console** — [`api-test.html`](api-test.html): a **standalone** page
   (configuration + telemetry only, no game rendering) that drives a simulation
   running normally at `localhost:3000` over the `BroadcastChannel` transport.
-  Six tabs: **static** config (incl. vehicle type Roadster/Truck/Shuttle,
+  Six tabs: **static** config (incl. a **Map & scene** group whose *Load map now*
+  loads a chosen seed, start node and scene (rural, highway, suburban, urban or
+  journey) in one click and whose *Recover*
+  restarts a sim stuck on "Critical Error", vehicle type Roadster/Truck/Shuttle,
   passenger seat, initial season/time of day/weather), **dynamic** config
   (atmosphere axes, steering-wheel card with live button view and push to
   talk), metrics & logs, center console, vehicle state, and **agent & cabin
@@ -361,7 +469,7 @@ Before publishing, update social meta tags in `index.html` (`og:url`, `twitter:u
 
 ## Known gaps
 
-The checked-in `static/media/` set is incomplete relative to the full game bundle. Summer/spring gameplay works. The upstream Bike / Coach / Debug vehicle meshes are missing, so those vehicles are not offered.
+The checked-in `static/media/` set is incomplete relative to the full game bundle. Summer/spring gameplay works. The upstream Bike / Coach / Debug vehicle meshes are missing, so those vehicles are not offered. The Off-world scene's meshes and textures are missing too (its loader hung on "Critical Error"), so the engine's own scene is always Hills (`scene.sceneName`), and a stored Off-world choice loads as Hills. The in-game scene menu lists world kinds instead: RURAL (that Hills road), HIGHWAY, SUBURBAN and URBAN.
 ## Cabin feedback layer (`src/feedback/`)
 
 Agent tool calls land in `VehicleState`, but most of the 31 fields have no visible or audible effect in the cabin. `src/feedback/` is the extension point for that feedback: a registry (`CabinFeedback`, `static/js/feedback.js`) plus one file per feature in `src/feedback/features/`. Each feature declares the `VehicleState` fields it listens to and renders them in its own full-screen DOM layer above the canvas, in the center console's status strip (`CenterConsole.registerOverlay`, a band reserved at the top of the screen) or over its app panes (`registerOverlay({ layer: 'content' })`, which reserves no space), or in the 3D scene through `PromptDriveBridge.handles`, with optional sound. Agent interaction states (idle, listening, thinking, speaking, confirm, action, error) reach features through `CabinFeedback.agent(state, detail)`, also exposed to the transports as `PromptDrive.feedback.agent(...)` (see [`API.md`](API.md#cabin-feedback--agent-states--feedback) and the **Agent & cabin feedback** tab of `api-test.html`).

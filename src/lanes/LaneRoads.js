@@ -16,7 +16,22 @@
  *   LaneRoads.presets          -> [{ id, label, cfg }]
  *   LaneRoads.defaults         -> default config
  *   LaneRoads.resolved()       -> engine-published geometry, or null until set
- *                                 ({ halfWidth, laneWidth, forward, backward, ... })
+ *                                 ({ halfWidth, laneWidth, forward, backward, ...,
+ *                                 hand: 'left' | 'right', the traffic hand the
+ *                                 lane positions are measured for })
+ *   LaneRoads.locked()         -> null, or { by: 'world', world } when the
+ *                                 guided world this page runs stamps its own
+ *                                 lanes (window.WorldRoads, worlds-plan.md
+ *                                 seam S3). The road then keeps the world's
+ *                                 layout: set() still stores the intent (it
+ *                                 applies to worlds without a lane table, the
+ *                                 rural road included) but changes nothing on
+ *                                 this road, and the panel is read-only. The
+ *                                 engine ignores the intent there, so
+ *                                 resolved() describes the topography's single
+ *                                 carriageway; the layout under the car is
+ *                                 applied(), any node's is
+ *                                 WorldRoads.stampAt(i).
  */
 
 const store = new LaneStore();
@@ -51,6 +66,7 @@ const LaneRoads = {
   driving() {
     return !!this._driving;
   },
+  locked: () => laneWorldLock(),
   _panel: panel,
 };
 
