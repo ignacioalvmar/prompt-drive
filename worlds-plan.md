@@ -1,6 +1,6 @@
 # Worlds plan — highway, suburban, urban and OpenStreetMap map worlds
 
-**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 (router and corridor) done on 2026-12-04, results in Appendix P. WP14 (Ingolstadt pack) done on 2026-12-04, results in Appendix Q. WP15 (map runtime) done on 2026-12-04, results in Appendix R. WP16 (map scenery, **Milestone B**) done on 2026-12-04, results in Appendix S. WP17 (content integration) done on 2026-12-04, results in Appendix T. WP18 (suburban) done on 2026-12-04, results in Appendix U. WP19 (urban, **Milestone C**) done on 2026-12-04, results in Appendix V. Every scheduled WP is done. After WP19: the world viewer and draft routes (2026-12-04), in Appendix W. WP20 (open-world spike: drive every street of a pack) done on 2026-12-05, results in Appendix X. WP21 (open core) done on 2026-12-05, results in Appendix Y. WP22 (edges and collisions) done on 2026-12-05, results in Appendix Z. WP23 (water and bridges) done on 2026-12-05 in both modes, results in Appendix AA. WP24 (network autopilot) done on 2026-12-05, results in Appendix AB. WP25's content half (content and the console apps on the open network) done on 2026-12-05, results in Appendix AC. WP25's traffic half (traffic on the open network) done on 2026-12-05, results in Appendix AD. WP26 (scale) done on 2026-12-06 except its frame target, results in Appendix AE.
+**Status:** design approved; WP0 (feasibility spike) done on 2026-12-03, results in Appendix E. WP1-WP3 (build hygiene, world-plan core, facade and guided road) done on 2026-12-03, results in Appendix F. WP4 (terrain) done on 2026-12-03, results in Appendix G. WP5 (stamps and lanes) done on 2026-12-03, results in Appendix H. WP6 (decoration gates) done on 2026-12-03, results in Appendix I. WP7 (API and panel) done on 2026-12-03, results in Appendix J. WP8 (scenery base) done on 2026-12-03, results in Appendix K. WP9 (synthetic framework and highway corridor) done on 2026-12-03, results in Appendix L. WP10 (highway kit, **Milestone A**) done on 2026-12-04, results in Appendix M. WP11 (right-hand traffic) done on 2026-12-04, results in Appendix N. WP12 (OSM importer and world packs) done on 2026-12-04, results in Appendix O. WP13 (router and corridor) done on 2026-12-04, results in Appendix P. WP14 (Ingolstadt pack) done on 2026-12-04, results in Appendix Q. WP15 (map runtime) done on 2026-12-04, results in Appendix R. WP16 (map scenery, **Milestone B**) done on 2026-12-04, results in Appendix S. WP17 (content integration) done on 2026-12-04, results in Appendix T. WP18 (suburban) done on 2026-12-04, results in Appendix U. WP19 (urban, **Milestone C**) done on 2026-12-04, results in Appendix V. Every scheduled WP is done. After WP19: the world viewer and draft routes (2026-12-04), in Appendix W. WP20 (open-world spike: drive every street of a pack) done on 2026-12-05, results in Appendix X. WP21 (open core) done on 2026-12-05, results in Appendix Y. WP22 (edges and collisions) done on 2026-12-05, results in Appendix Z. WP23 (water and bridges) done on 2026-12-05 in both modes, results in Appendix AA. WP24 (network autopilot) done on 2026-12-05, results in Appendix AB. WP25's content half (content and the console apps on the open network) done on 2026-12-05, results in Appendix AC. WP25's traffic half (traffic on the open network) done on 2026-12-05, results in Appendix AD. WP26 (scale) done on 2026-12-06 except its frame target, results in Appendix AE. WP27 (seamless journeys) stage T0a (the journey compiler) done on 2026-12-06, results in Appendix AF.
 **Audience:** AI coding agents implementing and verifying the work packages in §6. Every claim is anchored to a file (and line where load-bearing). `D` = `src-extracted/deobfuscated.js`. Verify anchors before patching — line numbers drift.
 
 Companion docs: [`AGENTS.md`](AGENTS.md) (build pipeline, extension pattern, engine symbol map), [`API.md`](API.md) (integration API), [`docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md`](docs/plans/worldrive-spec-content-packs-and-shared-vehicle-tools-v1.0-contract.md) (content packs; names `wgs84` / OSM as the future extension point).
@@ -457,6 +457,14 @@ Sizes are T-shirt sizes. Every WP ends with `npm run build`, the tests, and the 
 - **Acceptance:** no layer frame over 4 ms over 10 km, in either mode. A 10 × 10 km pack loads within route mode's time plus 1 s, with heap growth of at most 50 MB over 10 km.
 - **As built:** a 10 × 10 km pack (`ingolstadt-10k@2026.12`, 15,140 edges, 34,709 buildings) is committed and pinned `regional`. Its index is computed by region as the car comes near, in small steps the map layer runs within its budget, and is forgotten 1.8 km away (AE.3, AE.4). It loads as fast as the route (5.7-7.0 s), and over 10.13 km the heap stayed within +44 MB. The open ground is built in steps (AE.4). **Not met:** while the page was visible, 8 layer frames went over 4 ms in 3.5 km, items of 4-6 ms and pauses (AE.5). **Not built, by need:** the window by view distance with far tiles (the fog hides them), a Worker, and splitting buildings (the largest takes 0.53 ms); AE.1 says why.
 
+### WP27 — Seamless journeys — **L** — T0a done (AF)
+
+- **Goal:** one continuous road that moves from scene to scene with no loading pause: a guided world kind `journey`, an ordered list of legs `{ kind: rural | highway | suburban | urban, length }`, spec `journey:rural@4km>suburban@3km>urban@2km>highway[;hand:right]`. Leg boundaries are lines `u = U_i` across the heading of node 0, a pure function of (seed, spec), so terrain stays a pure function of (x, z).
+- **Stages:** T0a pure compiler and tests; T0b browser spike `test:journey` (highway > suburban, kerbs only, no engine patch); T1 guided ↔ guided with a composite scenery source and a terrain blend; T1.5 "country" legs (a guided road with rural decoration); T2 native rural legs (gates G1-G3, an offline harness first); T3 leg editor, API, `worldLeg` event, `road.leg` telemetry, docs.
+- **Files (new):** `packages/world-plan/src/journey/plan.js` (T0a); later `src/world/scenery/source-journey.js`. **Modified later:** `scripts/build-main.js` (G1-G4), `src/world/{WorldRoads,WorldPanel,registry}.js`, `src/api/{config,PromptDriveApi}.js`. **Depends on:** WP9, WP18, WP19.
+- **Acceptance (T0a):** `U_i` strictly increasing; the heading at every boundary within 1e-4 rad of the axis; self-proximity holds over 500 seeds for every guided pair; golden hashes for two fixed specs; the existing goldens and `test:world` unchanged.
+- **As built (T0a):** `compileJourney(seed, spec)` turns a spec into legs, boundaries `U_i`, one curvature profile and one steer corridor. A guided leg draws its generator's features from its own random stream, is cut at the first straight boundary past the length asked for, turns back to the axis heading on an exit arc (highway R 600 m, suburban 80 m, urban none) and runs a lead-out to `U_i`, ending on a whole node. Rural legs are placeholders (axis distance only) until T2. Over 500 seeds × 9 guided pairs no leg needed a redraw; the boundary heading is within 1e-14 rad (AF).
+
 ### Later (not scheduled)
 
 Junction choice by reload (open worlds, WP20-WP24, turn anywhere without one); position-based ground conform (relaxes the self-proximity rule); DEM through S4 (water and bridges are WP23); in-app location picker (researcher-only, off in sessions); functional signals (a red light as a virtual stopped vehicle); OSM amenity POIs and `wgs84` pack locations; ghost traffic on the opposite carriageway.
@@ -480,7 +488,7 @@ WP15 + WP16 ─► WP20 (open spike) ─► WP21 ─┬► WP22
                                           └► WP26
 ```
 
-WP12-WP13 are pure Node work and can run in parallel with WP3-WP10. WP23's route-mode half needs only WP15 and WP16; WP25 also needs WP17.
+WP12-WP13 are pure Node work and can run in parallel with WP3-WP10. WP27 builds on the three synthetic kinds (WP9, WP18, WP19); its T0a is pure Node work. WP23's route-mode half needs only WP15 and WP16; WP25 also needs WP17.
 
 ---
 
@@ -3572,3 +3580,76 @@ In Node, on the same pack, the tile steps have mean costs of 0.01-0.86 ms. The f
 - **Frames over 4 ms.** The acceptance is not met: items of 4-6 ms and pauses remain (AE.5). No 10 km run had the pane visible throughout, so the visible rate (8 in 3.5 km) is a sample.
 - **Pauses.** Part of the remaining frames over 4 ms are pauses of the collector or the page (AE.5). They occur in both modes, and did before WP26.
 - **No far view.** Beyond the window, the horizon plane and the fog (AE.1).
+
+## Appendix AF — WP27 results, stage T0a (journey compiler)
+
+T0a is the pure half of seamless journeys: a compiler that turns a seed and a spec into the journey's road. It touches no engine file, no bundle and no other package module, and nothing at run time uses it yet (T0b will). With no world, and in every existing world, the road is byte for byte what it was.
+
+### AF.1 Summary
+
+| Check | Result |
+| --- | --- |
+| `U_i` strictly increasing | **Pass** in every test spec, including a seven-leg spec with a rural leg in the middle |
+| Boundary heading within 1e-4 rad | **Pass.** The engine's heading at each guided leg's last node is within 1e-14 rad of node 0's (the exit arc ends at Θ = 0 to rounding, and the corridor quantises the cumulative steer) |
+| Proximity over 500 seeds, every guided pair | **Pass.** 9 pairs × 500 seeds (`journey-0` … `journey-499`), each a minimum-length first leg and an endless second leg: 0 redraws, 0 forced, 0 clamped steers |
+| Golden hashes for two specs | `journey:highway@3km>suburban@2km>urban@1km>highway` on `prompt drive` and `journey:rural@4km>suburban@3km>urban@2km>highway;hand:right` on `3b2f86cd`: steer chunks 0-3 and the boundaries are pinned in `test/journey.test.js` |
+| Existing goldens and `test:world` unchanged | **Pass.** `test:world` 372 of 373 pass; the one failure (the five-minute, 16-vehicle traffic test) fails on the base commit too. The base run also failed the suburb plan's timing test ("a chunk is planned in a few milliseconds"), which passed here |
+
+### AF.2 What changed
+
+| File | Change |
+| --- | --- |
+| `packages/world-plan/src/journey/plan.js` (new) | `JOURNEY_VERSION` 1, `JOURNEY_KINDS`, `JOURNEY_GUIDED`, `JOURNEY_RULES`, `parseJourneySpec`, `journeySpecString`, `compileJourney`, `journeyLegAt`. `JY_` / `jy` names. It imports the synth generators, `corridor/steer.js`, `corridor/proximity.js`, `recurrence.js` and `constants.js`; it is not bundled yet |
+| `packages/world-plan/index.js` | Exports the module (one line at the end) |
+| `packages/world-plan/test/journey.test.js` (new) | Parsing and limits, boundaries, the axis heading, how legs compose, rural placeholders, redraws, golden hashes |
+| `packages/world-plan/test/journey-proximity-{highway,suburban,urban}.test.js`, `journey-pairs.js` (new) | The 500-seed proximity sweep, one file per first kind so `node --test` runs them side by side (about 30 s of wall time on their own; the slowest pair takes 20 s inside `test:world`) |
+
+### AF.3 The spec
+
+`journey:<leg>(><leg>)*[;hand:left|right]`. A leg is `kind@length` (`4km`, `1.5km`, `800m`) or, for the last leg only, `kind` alone (endless). Kinds: `rural`, `highway`, `suburban`, `urban`. `parseJourneySpec` throws on:
+
+- a missing `journey:` prefix, or no legs;
+- an unknown kind;
+- a length on the last leg, or none on another;
+- a bad length, or more than one `@`;
+- a leg shorter than its minimum (highway 2 km, suburban 1 km, urban 0.6 km, rural 1.5 km) or longer than 200 km;
+- more than 12 legs;
+- a bad or repeated `hand`, or an unknown option.
+
+`journeySpecString` gives the canonical form: lengths in whole `km` where they are whole, otherwise in `m` (`1.5km` becomes `1500m`). The grammar has no per-leg level: `compileJourney(seed, spec, { level })` stamps one level, the menu's, on every leg.
+
+### AF.4 Geometry
+
+- **Axis frame.** `u` runs along node 0's heading (+z at the engine's node 0) and `v` to its left (+x). Every leg starts on the axis heading.
+- **Guided leg.** Features come from the generator on the stream `<generator stream>#journey/v1/leg<i>/draw<r>` (`createSynthRng`). A leg's road therefore depends on the seed, its kind, its index and its draw, but not on the lengths of the legs before it. The leg is cut at the first feature boundary past the requested road length where the curvature is zero: after a straight or a curve's last transition (highway, suburban), or after a whole corner with the heading north (urban). Then come:
+  - an **exit arc** back to Θ = 0: transition, arc and transition. Highway uses R 600 m with an 80 m transition (`highwayTransition`); suburban uses R 80 m with `suburbanTransition`. A turn too small for an arc gets two transitions with a gentler peak. Urban is already heading north and gets none;
+  - a **lead-out** straight of at least 200 m (highway), 60 m (suburban) or 30 m (urban). It is long enough that `U_i` lies at least 70 m (`clearance`) past the farthest point of the leg, and it ends on a whole node.
+- **`U_i`** is read off the engine's own nodes: the recurrence over the quantised steers of the leg's corridor, replayed from the leg's start. Every leg starts on a whole node and at Θ = 0, so its road inside the journey is a rigid translation of that replay. The test checks this: with no rural leg before it, the journey's node at a boundary lies within 1e-6 m of `U_i`.
+- **Rural leg** (a placeholder until T2): `U_i = U_{i-1} + length`. In the journey profile it is a straight of its length, rounded up to a whole node.
+- **One profile.** `plan.profile` (`thetaAt`, `kappaAt`, and `features`, each tagged with its `leg` index) joins the legs: Θ restarts at exactly 0 at the start of each leg. `plan.corridor` is `createSteerCorridor(plan.profile)`. The endless last leg serves exactly the plain generator's steers on its stream (tested over 3,000 nodes).
+
+Measured over 200 seeds (min / median / max), for a first leg of the minimum length and of 5 km:
+
+| Leg | Axis progress ÷ road length | Road past the length asked for (m) | Exit arc (m) | Lead-out (m) |
+| --- | --- | --- | --- | --- |
+| highway 2 km | 0.86 / 0.99 / 1.00 | 15 / 544 / 2,686 | 0 / 237 / 550 | 200 / 206 / 210 |
+| highway 5 km | 0.79 / 0.94 / 0.99 | 21 / 710 / 2,797 | 160 / 315 / 695 | 200 / 205 / 210 |
+| suburban 1 km | 0.40 / 0.79 / 0.97 | 1 / 82 / 288 | 0 / 89 / 170 | 70 / 75 / 80 |
+| suburban 5 km | 0.43 / 0.69 / 0.86 | 2 / 84 / 321 | 0 / 82 / 170 | 70 / 75 / 80 |
+| urban 0.6 km | 0.18 / 0.58 / 1.00 | 0 / 80 / 1,210 | 0 | 70 |
+| urban 5 km | 0.35 / 0.51 / 0.75 | 0 / 70 / 1,090 | 0 | 70 |
+
+No leg in these runs went behind its own start in `u` (`uMin = u0`).
+
+### AF.5 Self-proximity
+
+Each guided leg is replayed together with the leg before it, when that leg is guided too. The nodes are checked with both `SELF_PROXIMITY` rules, turn-aware (`checkSelfProximity(..., { excursion: true })`, as in the suburban tests). An endless last leg is checked over its first 400 nodes (`horizon`). A pair closer than a rule's `minNodes` (at most 320) cannot reach further into it, and beyond that the generator's own rules hold. A failing leg is drawn again on the next stream (`draw1`, `draw2`, …), up to 8 times. If every draw fails, the last one is used and the leg is marked `forced`.
+
+With the default rules, no leg was redrawn in 4,500 compiles. The test exercises the redraw path with a stricter rule passed through `opts.rules` (400 m within 320 nodes), which makes `seed47`'s second suburban leg redraw once.
+
+### AF.6 Known limits
+
+- **The road length is a lower bound.** A highway leg can run up to one whole straight (3 km) past the length asked for, and an urban leg up to about 1.2 km while it waits for a north leg (AF.4). T1 may want to cut a highway straight short instead.
+- **Rural legs are placeholders.** Their path, the latch onto `U_i`, the entry arc and the rural → guided proximity check belong to T2. A guided leg after a rural leg is checked on its own.
+- **Not bundled.** `journey/plan.js` imports other package modules. Bundling it into `world.js` (T0b/T1) needs those imports covered by `scripts/build-world.js`, or its helpers inlined.
+- **Proximity is checked between neighbours only.** Legs two apart are not checked against each other. Every leg moves forward past a 70 m clearance, so this has not mattered, but suburban legs can regress in `u`.

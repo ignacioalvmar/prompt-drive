@@ -139,6 +139,17 @@ corridor. A change to a generator's output needs a new `HIGHWAY_VERSION` /
 `SUBURBAN_VERSION` / `URBAN_VERSION` (and stream name), and the golden hashes in
 `packages/world-plan/test/synth.test.js` / `suburban.test.js` / `urban.test.js`
 change with it.
+**Journeys** (WP27, worlds-plan Appendix AF; stage T0a, not wired into the
+runtime yet): `packages/world-plan/src/journey/plan.js` compiles a spec such
+as `journey:rural@4km>suburban@3km>urban@2km>highway;hand:right` and a seed
+into legs, boundary lines `U_i` (across node 0's heading), one curvature
+profile and one steer corridor. Each guided leg draws from its own stream
+(`<generator stream>#journey/v1/leg<i>/draw<r>`), so a generator change moves
+journeys too. A change to what a (seed, spec) produces needs a new
+`JOURNEY_VERSION`, and the golden hashes in
+`packages/world-plan/test/journey.test.js` change with it. The 500-seed
+proximity sweep is split over `journey-proximity-*.test.js` so the files run
+in parallel.
 **Suburban worlds** (WP18, worlds-plan Appendix U): beside the collector
 (`synth/suburban.js`, which replays every curve on the engine's nodes and
 redraws it if it comes back near the road) stand detached houses and
@@ -203,7 +214,7 @@ atlas together (`mapkit.test.js` checks the panes against the bands).
 `packages/world-plan/` holds the pure math
 (recurrence, WGS84 projection, terrain profiles, lane stamps, decoration
 profiles and raster, street and highway kits, synthetic generators, steer
-corridors and the self-proximity check) shared by tools and tests: plain ES
+corridors, the self-proximity check and the journey compiler) shared by tools and tests: plain ES
 modules, no dependencies, no I/O. `scripts/build-world.js` also bundles
 `packages/world-plan/src/terrain.js`, `stamps.js`, `deco.js`, `kits.js`,
 `hwkit.js`, `synth/rng.js`, `synth/profile.js`, `synth/highway.js`,
@@ -226,7 +237,7 @@ their top-level names distinct
 `WP_` / `wp`; the scenery files use `SC_` / `sc`, `source-suburb.js`
 `SC_SUBURB_` / `scSuburb`, `source-open.js` `SC_OPEN_` / `scOpen`; `hwkit.js` uses `HK_` / `hk`; `synth/suburban.js`
 uses `SU_` / `su`; `suburb/plan.js` uses `SB_` / `sb`; `synth/urban.js` uses
-`UR_` / `ur`; `urban/plan.js` uses `UB_` / `ub`; `pack/` uses `pk` /
+`UR_` / `ur`; `urban/plan.js` uses `UB_` / `ub`; `journey/plan.js` uses `JY_` / `jy` (not bundled yet); `pack/` uses `pk` /
 `PK_`; `chain/draft.js` uses `DR_` / `dr`; `mapkit/` uses `MK_` / `mk`; `open/tiles.js` uses `OW_` / `ow`; `open/drive.js` uses `OD_` / `od`; `open/places.js` uses `OP_` / `op`; `open/traffic.js` uses `OT_` / `ot`; `water/carve.js` uses `WC_` / `wc`; `src/world/loader.js` uses `LD_` / `ld`). The API side
 (`world.*` config keys, `PromptDrive.world.*`, world events) delegates to the
 facade: validation lives in `src/world/registry.js` (`WorldRoads.check`), not
