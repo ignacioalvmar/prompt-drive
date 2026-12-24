@@ -167,7 +167,11 @@ function bestScore(q, fields) {
 
 // ---------------------------------------------------------------- status
 
-function finishLookup(scored, limit, compare) {
+/**
+ * `collapse(band)` may settle an ambiguous band on its first entry (POIs: a
+ * clearly nearer place). Without it, ordering never turns ambiguous into ok.
+ */
+function finishLookup(scored, limit, compare, collapse) {
   scored.sort(compare);
   const accepted = scored.filter((c) => c.score >= THRESHOLDS.accept);
   if (!accepted.length) {
@@ -183,6 +187,7 @@ function finishLookup(scored, limit, compare) {
   let band;
   if (accepted.length === 1 || round4(top.score - accepted[1].score) >= THRESHOLDS.ambiguityGap) band = [top];
   else band = accepted.filter((c) => round4(top.score - c.score) < THRESHOLDS.ambiguityGap);
+  if (band.length > 1 && collapse && collapse(band)) band = [band[0]];
   return {
     status: band.length > 1 ? 'ambiguous' : 'ok',
     candidates: band.slice(0, limit).map((c) => Object.assign({}, c.summary, { score: c.score, matched_on: c.matched_on })),
@@ -446,8 +451,12 @@ export function createResolver(pack, options) {
     const scope = a.scope || 'near_vehicle';
     if (['near_vehicle', 'along_route', 'near_destination'].indexOf(scope) === -1) return invalid('Unknown scope: ' + scope);
     if ((scope === 'along_route' || scope === 'near_destination') && !c.routeActive) return invalid('No route active');
-    const radius = a.radius_m == null ? THRESHOLDS.defaultRadiusM : Number(a.radius_m);
-    if (!isFinite(radius) || radius <= 0) return invalid('radius_m must be a positive number');
+    // near_vehicle has no default radius: a pack is one map, and a place the
+    // driver names must be found wherever it is on it (nearest first).
+    // radius_m narrows on request; near_destination keeps a default.
+    const radius = a.radius_m != null ? Number(a.radius_m)
+      : scope === 'near_destination' ? THRESHOLDS.nearDestinationM : null;
+    if (radius != null && (!isFinite(radius) || radius <= 0)) return invalid('radius_m must be a positive number');
 
     const summaries = new Map();
     const sum = (rec) => {
@@ -459,13 +468,13 @@ export function createResolver(pack, options) {
       if (category && p.category !== category && (p.subcategories || []).indexOf(category) === -1) return false;
       if (scope === 'near_vehicle') {
         const d = sum(rec).distance_m;
-        if (d != null && d > radius) return false;
+        if (radius != null && d != null && d > radius) return false;
       } else if (scope === 'along_route') {
         const d = c.routeCorridorDistance ? c.routeCorridorDistance(p) : null;
         if (d == null || d > THRESHOLDS.alongRouteM) return false;
       } else if (scope === 'near_destination') {
         const d = c.destinationDistance ? c.destinationDistance(p) : null;
-        if (d == null || d > radius) return false;
+        if (d == null || (radius != null && d > radius)) return false;
       }
       if (a.open_now && sum(rec).open_now !== true) return false;
       return true;
@@ -493,7 +502,24 @@ export function createResolver(pack, options) {
       if (!q && category) s = { score: SCORES.category, matched_on: 'category' };
       if (s) scored.push({ score: s.score, matched_on: s.matched_on, summary: sum(rec), id: p.id });
     }
-    return finishLookup(scored, limit, order);
+    return finishLookup(scored, limit, order, nearerWins);
+  }
+
+  /**
+   * An ambiguous POI match settles on the nearest candidate when it is the
+   * best-scored one and every rival is both nearerWinsRatio times as far and
+   * nearerWinsMinGapM farther. Unknown distances (no vehicle context, e.g. the
+   * labeler and pack validation) never settle anything.
+   */
+  function nearerWins(band) {
+    const first = band[0];
+    const d1 = first.summary.distance_m;
+    if (d1 == null) return false;
+    return band.slice(1).every((c) => {
+      const d = c.summary.distance_m;
+      return c.score <= first.score && d != null
+        && d >= d1 * THRESHOLDS.nearerWinsRatio && d - d1 >= THRESHOLDS.nearerWinsMinGapM;
+    });
   }
 
   function getPoi(id, ctx) {

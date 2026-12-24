@@ -11,7 +11,10 @@ export const PACKAGE_VERSION = '1.0.0';
 export const SCHEMA_VERSION = '1.0';
 export const TOOLS_VERSION = 'vehicle-tools/1.0';
 export const SUPPORTED_TOOLS_VERSIONS = ['vehicle-tools/1.0'];
-export const RESOLVER_VERSION = '1.0.0';
+// 2.0.0: near_vehicle search_poi has no default radius (the whole map unless
+// radius_m is given; 1.0.0 filtered to 3000 m), and a clearly nearer POI wins
+// an otherwise ambiguous match (nearerWins*; 1.0.0 never broke ties into ok).
+export const RESOLVER_VERSION = '2.0.0';
 
 export const THRESHOLDS = Object.freeze({
   accept: 0.6, // entries below are not candidates
@@ -19,7 +22,9 @@ export const THRESHOLDS = Object.freeze({
   suggestion: 0.4, // near misses returned with not_found
   maxSuggestions: 3,
   alongRouteM: 300, // along_route corridor, network metres
-  defaultRadiusM: 3000,
+  nearDestinationM: 3000, // near_destination default radius; near_vehicle has none
+  nearerWinsRatio: 2, // POI ambiguity: the nearest wins if every rival is >= 2x as far
+  nearerWinsMinGapM: 1000, // ...and >= 1000 m farther (network metres)
   defaultLimit: 5,
   maxLimit: 10,
   maxBrowseLimit: 50, // HMI-only empty-query paging

@@ -903,7 +903,7 @@ PromptDrive.content.tools.callBatch([{ fn, args, call_id }, …], { source: 'age
 | `search_media(query, types?, limit?)` | lookup | title, artist, station frequency, genre |
 | `play_media(item_id, options?)` | action | now-playing + placeholder loop; artist/album/playlist expand to tracks |
 | `get_playback_state()` | lookup | `{ playing, item_id, current_track_id, … }` |
-| `search_poi(query?, category?, scope?, radius_m?, open_now?, limit?)` | lookup | network distance (m), `open_now` at the session's local time; `along_route` / `near_destination` → `invalid_argument` "No route active" without a route |
+| `search_poi(query?, category?, scope?, radius_m?, open_now?, limit?)` | lookup | network distance (m), `open_now` at the session's local time; `near_vehicle` searches the whole map, nearest first, unless `radius_m` is given (resolver 2.0.0; 1.0.0 cut off at 3000 m); `near_destination` defaults to 3000 m; an ambiguous match settles on the nearest place when every rival is at least 2× as far and 1000 m farther; `along_route` / `near_destination` → `invalid_argument` "No route active" without a route |
 | `get_poi(poi_id)` | lookup | full record + distance/open_now |
 | `navigate_to(poi_id)` | action | route on the road graph, ETA/length, arrival detection |
 | `add_waypoint(poi_id)` | action | `no_route` without an active route |
